@@ -119,6 +119,7 @@ pub fn run_export(
     blend: f32,
     start_secs: f32,
     end_secs: f32,
+    keep_segments: Option<Vec<(f32, f32)>>,
     autocam: AutocamUiConfig,
     app_weak: slint::Weak<RecoApp>,
     interrupted: &AtomicBool,
@@ -168,7 +169,17 @@ pub fn run_export(
         } else {
             full_total
         };
-        let range_total = end_frames.saturating_sub(start_frames);
+        let range_total = match keep_segments {
+            // Same per-bound rounding as StitchJob's frame ranges.
+            Some(ref segments) => segments
+                .iter()
+                .map(|&(a, b)| {
+                    ((b as f64 * fps).round() as u64)
+                        .saturating_sub((a as f64 * fps).round() as u64)
+                })
+                .sum(),
+            None => end_frames.saturating_sub(start_frames),
+        };
         let weak = app_weak.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
@@ -234,15 +245,30 @@ pub fn run_export(
         });
     });
 
-    if start_secs > 0.0 {
-        let skip_frames = (start_secs as f64 * fps) as u64;
-        post_status(format!(
-            "Seeking to {start_secs:.0}s (skipping ~{skip_frames} frames)..."
-        ));
-        job = job.start_time(start_secs as f64);
-    }
-    if end_secs > 0.0 {
-        job = job.end_time(end_secs as f64);
+    if let Some(segments) = keep_segments {
+        // Start/end window minus the timeline cuts.
+        if let Some(&(first, _)) = segments.first()
+            && first > 0.0
+        {
+            post_status(format!("Seeking to {first:.0}s..."));
+        }
+        job = job.segments(
+            segments
+                .into_iter()
+                .map(|(a, b)| reco_io::TimeRange::new(a as f64, b as f64))
+                .collect(),
+        );
+    } else {
+        if start_secs > 0.0 {
+            let skip_frames = (start_secs as f64 * fps) as u64;
+            post_status(format!(
+                "Seeking to {start_secs:.0}s (skipping ~{skip_frames} frames)..."
+            ));
+            job = job.start_time(start_secs as f64);
+        }
+        if end_secs > 0.0 {
+            job = job.end_time(end_secs as f64);
+        }
     }
 
     if replay_enabled {

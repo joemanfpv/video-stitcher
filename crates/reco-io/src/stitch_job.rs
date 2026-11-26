@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::output::{AudioMode, Bitrate, Codec, Format, Quality};
+use crate::segments::{self, SegmentedSource, TimeRange};
 use reco_core::session::StitchSession;
 use reco_core::session::types::FrameProgress;
 use reco_core::source::FrameSource;
@@ -51,6 +52,7 @@ pub struct StitchJob {
     // Processing window
     start_time: Option<f64>,
     end_time: Option<f64>,
+    segments: Option<Vec<TimeRange>>,
     max_frames: Option<u64>,
     sync_offset: Option<i64>,
     blend_width: f32,
@@ -193,6 +195,101 @@ fn audio_sync_skip_frames(audio: &AudioMode, sync_offset: i64) -> u64 {
     }
 }
 
+/// Audio passthrough ranges (source seconds) matching the video frame
+/// ranges, shifted by the audio source's sync skip.
+///
+/// Returns an empty list (copy all audio) when the video is unwindowed
+/// and no sync skip applies.
+fn audio_ranges(frame_ranges: &[std::ops::Range<u64>], fps: f64, sync_secs: f64) -> Vec<TimeRange> {
+    let whole_source = frame_ranges.len() == 1 && frame_ranges[0] == (0..u64::MAX);
+    if whole_source && sync_secs <= 0.0 {
+        return Vec::new();
+    }
+    let secs = |frame: u64| {
+        if frame == u64::MAX {
+            f64::INFINITY
+        } else {
+            frame as f64 / fps + sync_secs
+        }
+    };
+    frame_ranges
+        .iter()
+        .map(|r| TimeRange::new(secs(r.start), secs(r.end)))
+        .collect()
+}
+
+/// Source frame ranges for the processing window, before `max_frames`.
+///
+/// Either the validated keep-segments, or the single start/end window
+/// (`0..u64::MAX` when neither is set). `total` is the source length,
+/// when known, used to reject windows that start past the end.
+fn resolve_frame_ranges(
+    segments: Option<&[TimeRange]>,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    fps: f64,
+    total: Option<u64>,
+) -> Result<Vec<std::ops::Range<u64>>, StitchError> {
+    if let Some(segs) = segments {
+        if start_time.is_some() || end_time.is_some() {
+            return Err(StitchError::Other(
+                "segments cannot be combined with start_time / end_time".into(),
+            ));
+        }
+        segments::validate_segments(segs)
+            .map_err(|e| StitchError::Other(format!("segments: {e}")))?;
+        let ranges = segments::to_frame_ranges(segs, fps);
+        if ranges.is_empty() {
+            return Err(StitchError::Other(
+                "segments: every segment is shorter than one frame".into(),
+            ));
+        }
+        if let Some(total) = total
+            && let Some(r) = ranges.iter().find(|r| r.start >= total)
+        {
+            return Err(StitchError::Other(format!(
+                "segment starting at {:.2}s (frame {}) is past the end of the source ({total} frames)",
+                r.start as f64 / fps,
+                r.start
+            )));
+        }
+        log::info!(
+            "keep segments: {} range(s), {} frames ({:.1}s)",
+            ranges.len(),
+            segments::total_frames(&ranges),
+            segments::total_frames(&ranges) as f64 / fps
+        );
+        return Ok(ranges);
+    }
+
+    let start_secs = start_time
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .unwrap_or(0.0);
+    let skip_frames = (start_secs * fps).round() as u64;
+    let end_frame = match end_time {
+        Some(end) => {
+            let len = ((end - start_secs) * fps).round() as i64;
+            if len <= 0 {
+                return Err(StitchError::Other(format!(
+                    "end_time ({end:.2}s) must be greater than start_time ({start_secs:.2}s)"
+                )));
+            }
+            log::info!("frame limit: {len} (from end_time {end:.2}s)");
+            skip_frames + len as u64
+        }
+        None => u64::MAX,
+    };
+    if let Some(total) = total
+        && skip_frames >= total
+    {
+        return Err(StitchError::Other(format!(
+            "start_time ({start_secs:.2}s = frame {skip_frames}) is past the end of the source ({total} frames)"
+        )));
+    }
+    // One range: the start/end window.
+    Ok(std::iter::once(skip_frames..end_frame).collect())
+}
+
 /// Errors from [`StitchJob::run`].
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -253,6 +350,7 @@ impl StitchJob {
             preset: None,
             start_time: None,
             end_time: None,
+            segments: None,
             max_frames: None,
             sync_offset: None,
             blend_width: 0.15,
@@ -353,6 +451,26 @@ impl StitchJob {
     /// Must be greater than `start_time` when both are set.
     pub fn end_time(mut self, secs: f64) -> Self {
         self.end_time = Some(secs);
+        self
+    }
+
+    /// Export only these time ranges of the input, back to back.
+    ///
+    /// Each [`TimeRange`] is in seconds from the start of the (chained)
+    /// input; frames between ranges are skipped, and audio passthrough is
+    /// cut at the same frame boundaries. Ranges must be sorted and
+    /// non-overlapping (see [`segments::validate_segments`]). Use this to
+    /// drop downtime (half-time, stoppages) from a match.
+    ///
+    /// Replaces the start/end window: combining it with
+    /// [`start_time`](Self::start_time) or [`end_time`](Self::end_time)
+    /// is an error at [`run`](Self::run). Replay recording, when enabled,
+    /// records only the kept frames.
+    ///
+    /// The camera director (autocam) is not reset at the cuts: it keeps
+    /// its state across a gap and re-acquires the action from there.
+    pub fn segments(mut self, segments: Vec<TimeRange>) -> Self {
+        self.segments = Some(segments);
         self
     }
 
@@ -685,10 +803,33 @@ impl StitchJob {
         } else {
             30.0
         };
-        let start_secs = self
-            .start_time
-            .filter(|secs| secs.is_finite() && *secs > 0.0)
-            .unwrap_or(0.0);
+        // Resolve the processing window (keep-segments or start/end, then
+        // max_frames) into source frame ranges. Audio is cut at the same
+        // frame boundaries, so this happens before the encoder opens.
+        let mut frame_ranges = resolve_frame_ranges(
+            self.segments.as_deref(),
+            self.start_time,
+            self.end_time,
+            fps,
+            source.total_frames(),
+        )?;
+        if let Some(mf) = self.max_frames {
+            segments::cap_frame_ranges(&mut frame_ranges, mf);
+            log::info!("frame limit: {mf} (from max_frames)");
+        }
+        if frame_ranges.is_empty() {
+            return Err(StitchError::Other(
+                "processing window is empty (max_frames is 0?)".into(),
+            ));
+        }
+        let frame_limit = segments::total_frames(&frame_ranges);
+        if frame_limit != u64::MAX {
+            log::info!(
+                "processing {frame_limit} frames ({:.2}s) in {} range(s)",
+                frame_limit as f64 / fps,
+                frame_ranges.len()
+            );
+        }
 
         // Resolve audio source paths from AudioMode. All chained segments are
         // included so passthrough spans the whole recording, not just file 1.
@@ -702,7 +843,7 @@ impl StitchJob {
             AudioMode::Disabled => None,
         };
         let audio_sync_skip = audio_sync_skip_frames(&self.audio, effective_sync);
-        let audio_start_time = start_secs + audio_sync_skip as f64 / fps;
+        let audio_ranges = audio_ranges(&frame_ranges, fps, audio_sync_skip as f64 / fps);
         if audio_sync_skip > 0 {
             log::info!(
                 "Audio sync: skipping {audio_sync_skip} frames ({:.3}s) from the selected audio source",
@@ -717,7 +858,7 @@ impl StitchJob {
             quality: self.quality_value,
             preset: self.preset.clone(),
             audio_source,
-            audio_start_time,
+            audio_ranges,
             container: self.format.into(),
             gop_size: None,
             stream_url: None,
@@ -750,66 +891,32 @@ impl StitchJob {
             }
         }
 
-        // Resolve processing window (start_time / end_time / max_frames).
-        let skip_frames = (start_secs * fps).round() as u64;
-
-        if let Some(end) = self.end_time {
-            let end_frames = ((end - start_secs) * fps).round() as i64;
-            if end_frames <= 0 {
-                return Err(StitchError::Other(format!(
-                    "end_time ({end:.2}s) must be greater than start_time ({start_secs:.2}s)"
-                )));
-            }
-        }
-
-        use reco_core::source::FrameSource as _;
-        if let Some(total) = source.total_frames()
-            && skip_frames >= total
-        {
-            return Err(StitchError::Other(format!(
-                "start_time ({start_secs:.2}s = frame {skip_frames}) \
-                 is past the end of the source ({total} frames)"
-            )));
-        }
-
-        // Skip frames to reach start position.
+        // Skip to the first kept frame up front (as before, outside the
+        // timed run). With more than one range, the remaining gaps are
+        // skipped by a SegmentedSource wrapper during the run.
+        let skip_frames = frame_ranges[0].start;
         if skip_frames > 0 {
-            log::info!("skipping {skip_frames} frames (start_time={start_secs:.2}s)");
+            log::info!(
+                "skipping {skip_frames} frames (start at {:.2}s)",
+                skip_frames as f64 / fps
+            );
             let skipped = source.skip_frames(skip_frames)?;
             if skipped < skip_frames {
                 log::warn!("source ended during skip at frame {skipped}/{skip_frames}");
             }
         }
-
-        // Compute frame limit from end_time and max_frames.
-        let end_limit = self
-            .end_time
-            .map(|end| ((end - start_secs) * fps).round() as u64);
-        let frame_limit = match (end_limit, self.max_frames) {
-            (Some(el), Some(mf)) => {
-                let limit = el.min(mf);
-                if limit == mf {
-                    log::info!("frame limit: {limit} (from max_frames)");
-                } else {
-                    log::info!(
-                        "frame limit: {limit} (from end_time {:.2}s)",
-                        self.end_time.unwrap()
-                    );
-                }
-                limit
-            }
-            (Some(el), None) => {
-                log::info!(
-                    "frame limit: {el} (from end_time {:.2}s)",
-                    self.end_time.unwrap()
-                );
-                el
-            }
-            (None, Some(mf)) => {
-                log::info!("frame limit: {mf} (from max_frames)");
-                mf
-            }
-            (None, None) => u64::MAX,
+        let mut source: Box<dyn FrameSource> = if frame_ranges.len() > 1 {
+            log::info!(
+                "keep segments: {} ranges, gaps skipped during the run",
+                frame_ranges.len()
+            );
+            Box::new(SegmentedSource::new(
+                Box::new(source),
+                frame_ranges.clone(),
+                skip_frames,
+            ))
+        } else {
+            Box::new(source)
         };
 
         // Optional replay recording: wrap the source with a
@@ -902,7 +1009,7 @@ impl StitchJob {
                     cfg.path.display(),
                 );
                 frame_count = session.run(
-                    &mut source,
+                    source.as_mut(),
                     frame_limit,
                     interrupted,
                     self.on_progress.take(),
@@ -924,7 +1031,7 @@ impl StitchJob {
                     info.height,
                     cfg.path.display(),
                 );
-                let inner: Box<dyn FrameSource> = Box::new(source);
+                let inner: Box<dyn FrameSource> = source;
                 let mut replay = crate::stacked_video::replay::ReplayRecordingSource::wrap(
                     inner,
                     &cfg.path,
@@ -941,7 +1048,7 @@ impl StitchJob {
             }
         } else {
             frame_count = session.run(
-                &mut source,
+                source.as_mut(),
                 frame_limit,
                 interrupted,
                 self.on_progress.take(),
@@ -953,7 +1060,7 @@ impl StitchJob {
             // is unavailable and `replay_cfg` is always None.
             let _ = replay_cfg;
             frame_count = session.run(
-                &mut source,
+                source.as_mut(),
                 frame_limit,
                 interrupted,
                 self.on_progress.take(),
@@ -1046,6 +1153,50 @@ mod tests {
         );
         // first_path stays the first segment; all_paths must not drop the rest.
         assert_eq!(chained.first_path(), std::path::Path::new("a.mp4"));
+    }
+
+    #[test]
+    fn frame_ranges_default_to_the_whole_source() {
+        let r = resolve_frame_ranges(None, None, None, 30.0, Some(900)).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0], 0..u64::MAX);
+        assert!(audio_ranges(&r, 30.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn frame_ranges_from_start_end_window() {
+        let r = resolve_frame_ranges(None, Some(10.0), Some(20.0), 30.0, Some(900)).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0], 300..600);
+        // Start past the end of the source and an inverted window are errors.
+        assert!(resolve_frame_ranges(None, Some(40.0), None, 30.0, Some(900)).is_err());
+        assert!(resolve_frame_ranges(None, Some(10.0), Some(5.0), 30.0, None).is_err());
+    }
+
+    #[test]
+    fn frame_ranges_from_keep_segments() {
+        let segs = [TimeRange::new(0.0, 2.0), TimeRange::new(10.0, 12.5)];
+        let r = resolve_frame_ranges(Some(&segs), None, None, 30.0, Some(900)).unwrap();
+        assert_eq!(r, vec![0..60, 300..375]);
+        // Audio follows the video cuts, shifted by the sync skip.
+        let a = audio_ranges(&r, 30.0, 0.5);
+        assert_eq!(
+            a,
+            vec![TimeRange::new(0.5, 2.5), TimeRange::new(10.5, 13.0)]
+        );
+    }
+
+    #[test]
+    fn keep_segments_reject_bad_input() {
+        let segs = [TimeRange::new(0.0, 2.0)];
+        // Can't be combined with the start/end window.
+        assert!(resolve_frame_ranges(Some(&segs), Some(1.0), None, 30.0, None).is_err());
+        // Overlapping segments.
+        let overlap = [TimeRange::new(0.0, 5.0), TimeRange::new(4.0, 6.0)];
+        assert!(resolve_frame_ranges(Some(&overlap), None, None, 30.0, None).is_err());
+        // A segment past the end of the source.
+        let late = [TimeRange::new(0.0, 1.0), TimeRange::new(40.0, 41.0)];
+        assert!(resolve_frame_ranges(Some(&late), None, None, 30.0, Some(900)).is_err());
     }
 
     #[test]

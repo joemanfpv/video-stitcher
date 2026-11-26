@@ -252,6 +252,12 @@ impl FfmpegFileSource {
         }
     }
 
+    /// Index of the next frame this source will return (frames read or
+    /// skipped so far, or the last seek target).
+    pub fn current_frame(&self) -> u64 {
+        self.current_frame
+    }
+
     /// Returns the frame rate as `(numerator, denominator)` for encoder setup.
     ///
     /// Re-probes the left file. Call once during setup, not per-frame.
@@ -563,7 +569,7 @@ pub fn create_encoder(
         quality: quality_value,
         preset,
         audio_source: None,
-        audio_start_time: 0.0,
+        audio_ranges: Vec::new(),
         container: ffmpeg::encoder::Container::default(),
         gop_size: None,
         stream_url: None,

@@ -73,3 +73,17 @@ The GUI cannot tell the difference, so it can't warn the user that
 export timing is a guess (wrong speed, wrong trim). Surfacing it needs
 the probe result to carry provenance (e.g. an
 `fps_is_estimated` flag on `SourceInfo`).
+
+### N21. No way to tell the session a cut happened (autocam state crosses cuts)
+
+**Impact**: Medium. Timeline cuts export as keep-segments
+(`StitchJob::segments`): reco-io skips the frames between kept parts,
+but `StitchSession` sees one continuous stream. The director, trajectory
+smoother and lookahead buffer keep their state across the gap, so after
+half-time the camera eases from where the first half ended instead of
+re-acquiring the play, and lookahead mixes frames from both sides of a
+cut. A consumer can't fix this: `FrameSource` has no way to flag a
+discontinuity and the session has no reset hook. Needs a
+discontinuity marker on frames (or a `StitchSession::reset_tracking()`
+the segmented source can trigger) that clears director/smoother state
+and flushes lookahead.

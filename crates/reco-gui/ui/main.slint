@@ -2,7 +2,7 @@
 // Material dark theme (configured via build.rs)
 
 import { Button, VerticalBox, HorizontalBox, Slider, ProgressIndicator, LineEdit, ComboBox, CheckBox, ScrollView, TabWidget, Palette, StyleMetrics } from "std-widgets.slint";
-import { Timeline } from "timeline.slint";
+import { Timeline, CutRange } from "timeline.slint";
 
 /// One labeled slider row for the controls panel.
 component LabeledSlider inherits VerticalLayout {
@@ -771,6 +771,20 @@ export component RecoApp inherits Window {
     in-out property <float> export-start-secs: 0.0;
     in-out property <float> export-end-secs: 0.0;
     in-out property <float> clip-duration-secs: 0.0;
+    // Parts of the clip cut out of the export (owned by Rust), and the
+    // seconds kept: the start/end window minus the cuts.
+    in-out property <[CutRange]> export-cuts: [];
+    in-out property <float> export-kept-secs: 0.0;
+    callback add-export-cut(float, float) -> int;
+    callback move-export-cut-edge(int, int, float) -> float;
+    callback remove-export-cut(int);
+    callback clear-export-cuts();
+    pure callback export-cut-hit(float, float) -> int;
+    // Fired when the start/end window changes so Rust can update the
+    // kept duration.
+    callback export-window-changed();
+    changed export-start-secs => { root.export-window-changed(); }
+    changed export-end-secs => { root.export-window-changed(); }
     in-out property <string> export-model-path: "";
     in-out property <string> export-tracking-mode: "field";
     in-out property <int> export-detection-interval: 3;
@@ -1062,6 +1076,15 @@ export component RecoApp inherits Window {
         if (text == "\\") { timeline.fit(); return true; }
         // Esc : deselect the trim handle (falls through when none is selected)
         if (text == Key.Escape) { return timeline.deselect(); }
+        return root.timeline-cut-key(text);
+    }
+
+    // Cut shortcuts (split from `timeline-key` to keep each chain short).
+    function timeline-cut-key(text: string) -> bool {
+        // X : mark a cut start at the playhead; X again marks its end
+        if (text == "x" || text == "X") { timeline.mark-cut(); return true; }
+        // Delete / Backspace : remove the selected cut
+        if (text == Key.Delete || text == Key.Backspace) { return timeline.delete-selected-cut(); }
         return false;
     }
 
@@ -1895,6 +1918,13 @@ export component RecoApp inherits Window {
                     enabled: root.files-loaded && !root.export-in-progress;
                     in-secs <=> root.export-start-secs;
                     out-secs <=> root.export-end-secs;
+                    cuts: root.export-cuts;
+                    kept-secs: root.export-kept-secs;
+                    add-cut(a, b) => { return root.add-export-cut(a, b); }
+                    move-cut-edge(index, edge, t) => { return root.move-export-cut-edge(index, edge, t); }
+                    remove-cut(index) => { root.remove-export-cut(index); }
+                    clear-cuts => { root.clear-export-cuts(); }
+                    cut-hit(t, tolerance) => { return root.export-cut-hit(t, tolerance); }
                     seek(fraction) => { root.seek(fraction); }
                     request-focus => { root.refocus(); }
                 }
@@ -2252,6 +2282,8 @@ export component RecoApp inherits Window {
                         { k: "<  /  >", v: "Nudge selected trim handle 1 second" },
                         { k: "Wheel", v: "Over the timeline: zoom (Shift: pan). Double-click a handle to zoom to it" },
                         { k: "\\", v: "Zoom timeline out to the whole clip" },
+                        { k: "X", v: "Mark a cut start at the playhead; X again marks its end (cut parts are left out of the export)" },
+                        { k: "Delete", v: "Remove the selected cut" },
                         { k: "R", v: "Reset camera view (yaw, pitch, FOV)" },
                     ]: HorizontalLayout {
                         spacing: 12px;
@@ -2708,10 +2740,12 @@ export component RecoApp inherits Window {
                     }
 
                     Text {
-                        property <float> range-dur: root.export-end-secs - root.export-start-secs;
+                        property <float> range-dur: root.export-kept-secs;
+                        property <int> cut-count: root.export-cuts.length;
                         text: range-dur <= 0
                             ? "Duration: 0s (nothing to export)"
-                            : "Duration: " + round(range-dur * 10) / 10 + "s";
+                            : "Duration: " + round(range-dur * 10) / 10 + "s"
+                                + (cut-count == 0 ? "" : cut-count == 1 ? " (1 cut removed)" : " (" + cut-count + " cuts removed)");
                         color: range-dur <= 0 ? #ff6666 : #888;
                         font-size: 11px;
                     }

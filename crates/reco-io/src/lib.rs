@@ -32,6 +32,10 @@ pub mod adapters;
 pub mod jsonl_sink;
 pub mod output;
 
+/// Keep-segments: export only selected time ranges of the input
+/// (cutting downtime out of a match), video and audio.
+pub mod segments;
+
 #[cfg(feature = "ffmpeg")]
 pub mod smart_source;
 
@@ -60,6 +64,8 @@ pub use smart_source::SmartFileSource;
 
 #[cfg(feature = "ffmpeg")]
 pub use stitch_job::{InputPath, StitchJob, StitchResult};
+
+pub use segments::TimeRange;
 
 /// Initialize enabled backends. Call once at program start.
 ///

@@ -26,6 +26,8 @@ pub struct StitchArgs<'a> {
     pub blend: f32,
     pub start_time: Option<f64>,
     pub end_time: Option<f64>,
+    /// Keep-segments (`--keep`); empty = use the start/end window.
+    pub keep: Vec<reco_io::TimeRange>,
     pub max_frames: Option<u64>,
     pub encoder_name: Option<String>,
     pub codec: &'a str,
@@ -136,6 +138,9 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     }
     if let Some(t) = args.end_time {
         job = job.end_time(t);
+    }
+    if !args.keep.is_empty() {
+        job = job.segments(args.keep.clone());
     }
     if let Some(n) = args.max_frames {
         job = job.max_frames(n);

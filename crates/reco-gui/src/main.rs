@@ -15,6 +15,7 @@
 //! so reco-core renders stitched frames directly into Slint-owned
 //! textures with no CPU readback.
 
+mod cuts;
 mod export;
 mod playback;
 mod preview;
@@ -235,6 +236,14 @@ struct AppState {
     /// The timer tick executes the seek once the fraction has stopped
     /// changing for `SEEK_DEBOUNCE_MS`.
     pending_seek: Option<(f32, Instant)>,
+    /// Parts of the clip cut out of the export. Shared with the Slint
+    /// cut callbacks through its own `Rc<RefCell>` so the timeline's
+    /// hit-test (evaluated during rendering) never contends with a
+    /// borrow of the whole `AppState`.
+    cuts: Rc<RefCell<cuts::CutList>>,
+    /// Frame index seen on the previous playback tick, so playback can
+    /// tell it ran into a cut (and jump past it) from a scrub into one.
+    last_play_frame: Option<u64>,
     /// Last time we pushed a rendered frame to Slint. Used to cap the
     /// smoothing-driven render rate.
     last_render_at: Option<Instant>,
@@ -488,6 +497,8 @@ impl AppState {
                 ..PoseControlConfig::default()
             }),
             pending_seek: None,
+            cuts: Rc::new(RefCell::new(cuts::CutList::default())),
+            last_play_frame: None,
             last_render_at: None,
             preview_dirty: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
@@ -2692,6 +2703,9 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    let cuts_rc = Rc::clone(&state.borrow().cuts);
+    register_cut_callbacks(&app, &cuts_rc);
+
     let state_ref = Rc::clone(&state);
     app.on_seek(move |fraction| {
         let mut s = state_ref.borrow_mut();
@@ -3451,6 +3465,34 @@ fn main() -> anyhow::Result<()> {
         let start_secs = app.get_export_start_secs();
         let end_secs = app.get_export_end_secs();
         log::info!("Export range: start={start_secs:.1}s, end={end_secs:.1}s");
+        // With cuts, export the start/end window minus the cuts as
+        // keep-segments instead of the plain window.
+        let keep_segments = {
+            let cuts = s.cuts.borrow();
+            if cuts.is_empty() {
+                None
+            } else {
+                let (start, end) = export_window(&app);
+                Some(cuts.keep_ranges(start, end))
+            }
+        };
+        if let Some(ref segments) = keep_segments {
+            if segments.is_empty() {
+                app.set_export_error_text(
+                    "Nothing to export: the cuts cover the whole start/end range.".into(),
+                );
+                return;
+            }
+            log::info!(
+                "Export keep segments ({} cut(s)): {}",
+                s.cuts.borrow().len(),
+                segments
+                    .iter()
+                    .map(|(a, b)| format!("{a:.2}-{b:.2}s"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let autocam = crate::export::AutocamUiConfig {
             enabled: app.get_export_autocam_enabled(),
             model_path: app.get_export_model_path().to_string(),
@@ -3534,6 +3576,7 @@ fn main() -> anyhow::Result<()> {
                 blend,
                 start_secs,
                 end_secs,
+                keep_segments,
                 autocam,
                 app_weak_bg,
                 &interrupted,
@@ -3994,6 +4037,117 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The export start/end window in seconds (end defaults to the clip end).
+fn export_window(app: &RecoApp) -> (f32, f32) {
+    let start = app.get_export_start_secs().max(0.0);
+    let end = app.get_export_end_secs();
+    let end = if end > 0.0 {
+        end
+    } else {
+        app.get_clip_duration_secs()
+    };
+    (start, end)
+}
+
+/// Shortest allowed cut: one source frame.
+fn frame_secs(app: &RecoApp) -> f32 {
+    let fps = app.get_fps();
+    if fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 }
+}
+
+/// Refresh the kept-duration readout (window minus cuts).
+fn update_kept_secs(app: &RecoApp, cuts: &cuts::CutList) {
+    let (start, end) = export_window(app);
+    app.set_export_kept_secs(cuts.kept_secs(start, end).max(0.0));
+}
+
+/// Push the cut list to the timeline and refresh the kept duration.
+fn sync_cuts(app: &RecoApp, cuts: &cuts::CutList) {
+    let model: Vec<CutRange> = cuts
+        .as_slice()
+        .iter()
+        .map(|&(start, end)| CutRange { start, end })
+        .collect();
+    app.set_export_cuts(slint::ModelRc::new(slint::VecModel::from(model)));
+    update_kept_secs(app, cuts);
+}
+
+/// Wire the timeline's cut callbacks to the shared cut list.
+fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
+    let app_weak = app.as_weak();
+    let list = Rc::clone(cuts);
+    app.on_add_export_cut(move |a, b| {
+        let Some(app) = app_weak.upgrade() else {
+            return -1;
+        };
+        let mut list = list.borrow_mut();
+        let index = list.add(a, b, app.get_clip_duration_secs(), frame_secs(&app));
+        sync_cuts(&app, &list);
+        index.map_or(-1, |i| i as i32)
+    });
+
+    let app_weak = app.as_weak();
+    let list = Rc::clone(cuts);
+    app.on_move_export_cut_edge(move |index, edge, t| {
+        let Some(app) = app_weak.upgrade() else {
+            return t;
+        };
+        let mut list = list.borrow_mut();
+        let Ok(index) = usize::try_from(index) else {
+            return t;
+        };
+        let moved = list.move_edge(
+            index,
+            edge.clamp(0, 1) as u8,
+            t,
+            app.get_clip_duration_secs(),
+            frame_secs(&app),
+        );
+        sync_cuts(&app, &list);
+        moved.unwrap_or(t)
+    });
+
+    let app_weak = app.as_weak();
+    let list = Rc::clone(cuts);
+    app.on_remove_export_cut(move |index| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut list = list.borrow_mut();
+        if let Ok(index) = usize::try_from(index) {
+            list.remove(index);
+        }
+        sync_cuts(&app, &list);
+    });
+
+    let app_weak = app.as_weak();
+    let list = Rc::clone(cuts);
+    app.on_clear_export_cuts(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut list = list.borrow_mut();
+        list.clear();
+        sync_cuts(&app, &list);
+    });
+
+    let list = Rc::clone(cuts);
+    app.on_export_cut_hit(move |t, tolerance| {
+        // Evaluated from Slint bindings (cursor shape); never block.
+        list.try_borrow()
+            .map(|l| cuts::CutHit::encode(l.hit(t, tolerance)))
+            .unwrap_or(-1)
+    });
+
+    let app_weak = app.as_weak();
+    let list = Rc::clone(cuts);
+    app.on_export_window_changed(move || {
+        if let (Some(app), Ok(list)) = (app_weak.upgrade(), list.try_borrow()) {
+            update_kept_secs(&app, &list);
+        }
+    });
+}
+
 /// Vsync-aligned playback tick. Called from Slint's `BeforeRendering`
 /// notifier so render submissions land at deterministic phase
 /// relative to the compositor's 60 Hz cycle. Returns `true` when a
@@ -4033,6 +4187,43 @@ fn vsync_render_tick(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoA
             false
         }
     };
+
+    // Playback runs past cuts: when consecutive frames move into a cut,
+    // jump to its end. Scrubbing (or starting playback) inside a cut
+    // still shows it, so cut edges can be checked.
+    if video_advanced && s.playback.state() == PlayState::Playing {
+        let frame = s.playback.frame_index();
+        let prev = s.last_play_frame.replace(frame);
+        let fps = s.playback.fps();
+        let total = s.playback.total_frames().unwrap_or(0);
+        if let Some(prev) = prev
+            && frame > prev
+            && frame - prev <= 3
+            && fps > 0.0
+            && total > 0
+        {
+            let (t, prev_t) = (frame as f32 / fps as f32, prev as f32 / fps as f32);
+            let cut_end = {
+                let cuts = s.cuts.borrow();
+                cuts.containing(t)
+                    .map(|i| cuts.as_slice()[i])
+                    .filter(|&(start, _)| prev_t < start)
+                    .map(|(_, end)| end)
+            };
+            if let Some(end) = cut_end {
+                log::debug!("Playback: skipping cut {t:.2}s -> {end:.2}s");
+                let fraction = (end * fps as f32 / total as f32).min(1.0);
+                // Backdate so the timer runs the seek on its next tick.
+                s.pending_seek = Some((
+                    fraction,
+                    Instant::now() - Duration::from_millis(SEEK_DEBOUNCE_MS),
+                ));
+                s.last_play_frame = None;
+            }
+        }
+    } else if s.playback.state() != PlayState::Playing {
+        s.last_play_frame = None;
+    }
 
     let was_dirty = s.preview_dirty;
     if !(camera_changed || video_advanced || was_dirty) {
@@ -4312,8 +4503,11 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     app.set_clip_duration_secs(clip_secs);
                     app.set_export_start_secs(0.0);
                     app.set_export_end_secs(clip_secs);
+                    // Cuts are times in the old input; drop them too.
+                    s.cuts.borrow_mut().clear();
+                    sync_cuts(&app, &s.cuts.borrow());
                     log::info!(
-                        "Export trim reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
+                        "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
                     );
                 }
                 if let Some(img) = img {

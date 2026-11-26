@@ -435,12 +435,15 @@ pub struct EncoderConfig {
     /// output; passing a single file copies just that one. The first audio
     /// stream of each file is used.
     pub audio_source: Option<Vec<std::path::PathBuf>>,
-    /// Start copying audio at this source timestamp, in seconds.
+    /// Source time ranges to copy audio from, in seconds of the (chained)
+    /// audio source, sorted and non-overlapping. An infinite `end` copies
+    /// to the end of the source. Empty copies everything.
     ///
-    /// Used when the video export starts from a later processing window
-    /// (`--start-time`, GUI export start). Copied audio packets are
-    /// rebased so the selected timestamp lands at output time zero.
-    pub audio_start_time: f64,
+    /// Packets outside the ranges are dropped and the kept ranges are
+    /// rebased back to back from output time zero, matching a video export
+    /// that skips the same ranges (`--start-time`, GUI export window, keep
+    /// segments, camera sync skip).
+    pub audio_ranges: Vec<crate::segments::TimeRange>,
     /// Output container format. Defaults to plain MP4 to match the
     /// existing stitch-output behavior; opt in to fragmented MP4 or
     /// Matroska for streamable / write-while-read workflows (e.g.,
@@ -540,9 +543,11 @@ struct AudioPassthrough {
     input_time_base: Rational,
     /// Output audio stream time base.
     output_time_base: Rational,
-    /// Source timestamp where audio passthrough starts, in seconds. Applies to
-    /// the first segment only (the start-time trim is within file 1).
-    start_time_secs: f64,
+    /// Kept source ranges in seconds (sanitized); empty copies everything.
+    ranges_secs: Vec<crate::segments::TimeRange>,
+    /// `ranges_secs` in the output time base, built on the first read (the
+    /// muxer may change the time base in `write_header`).
+    range_map: Option<AudioRangeMap>,
     /// Whether all segments have been read.
     exhausted: bool,
     /// Remaining chained segments to copy after the current one ends.
@@ -558,8 +563,79 @@ struct AudioPassthrough {
     /// When set, the next packet read is the first of a freshly opened segment;
     /// its timestamp is rebased so the segment starts at this output position.
     pending_start: Option<i64>,
-    /// True only while copying the first segment (start-time trim applies there).
-    first_segment: bool,
+}
+
+/// What to do with an audio packet, from [`AudioRangeMap::map`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioRangeAction {
+    /// Outside every kept range: skip it.
+    Drop,
+    /// Inside a kept range: add this shift to its pts / dts.
+    Keep(i64),
+    /// Past the last kept range: stop reading.
+    Done,
+}
+
+/// Maps audio packet timestamps on the source timeline (output ticks)
+/// through the kept ranges, so the ranges play back to back from output
+/// time zero, in step with a video export that skips the same ranges.
+#[derive(Debug, Clone)]
+struct AudioRangeMap {
+    /// Kept ranges in output ticks, sorted; `i64::MAX` end = open.
+    ranges: Vec<(i64, i64)>,
+    /// Range the last packet was checked against.
+    index: usize,
+    /// Total output ticks of the ranges before `index`.
+    out_offset: i64,
+}
+
+impl AudioRangeMap {
+    fn new(ranges: &[crate::segments::TimeRange], time_base: Rational) -> Self {
+        let ticks = |secs: f64| {
+            if secs == f64::INFINITY {
+                i64::MAX
+            } else {
+                seconds_to_pts(secs, time_base)
+            }
+        };
+        Self::from_ticks(
+            ranges
+                .iter()
+                .map(|r| (ticks(r.start), ticks(r.end)))
+                .collect(),
+        )
+    }
+
+    fn from_ticks(ranges: Vec<(i64, i64)>) -> Self {
+        Self {
+            ranges,
+            index: 0,
+            out_offset: 0,
+        }
+    }
+
+    /// Decide for a packet starting at source tick `start`. Packets must
+    /// arrive in (roughly) increasing order; a packet that straddles a
+    /// range end is kept whole.
+    fn map(&mut self, start: i64) -> AudioRangeAction {
+        if self.ranges.is_empty() {
+            return AudioRangeAction::Keep(0);
+        }
+        loop {
+            let Some(&(range_start, range_end)) = self.ranges.get(self.index) else {
+                return AudioRangeAction::Done;
+            };
+            if start >= range_end {
+                self.out_offset += range_end - range_start;
+                self.index += 1;
+                continue;
+            }
+            if start < range_start {
+                return AudioRangeAction::Drop;
+            }
+            return AudioRangeAction::Keep(self.out_offset - range_start);
+        }
+    }
 }
 
 // SAFETY: VideoEncoder is only used from a single thread. The raw pointers
@@ -686,7 +762,7 @@ impl VideoEncoder {
 
                     // Set up audio passthrough before writing the header.
                     let audio = if let Some(ref audio_paths) = config.audio_source {
-                        Self::setup_audio_stream(&mut octx, audio_paths, config.audio_start_time)?
+                        Self::setup_audio_stream(&mut octx, audio_paths, &config.audio_ranges)?
                     } else {
                         None
                     };
@@ -905,13 +981,14 @@ impl VideoEncoder {
     fn setup_audio_stream(
         octx: &mut format::context::Output,
         sources: &[PathBuf],
-        start_time_secs: f64,
+        ranges: &[crate::segments::TimeRange],
     ) -> Result<Option<AudioPassthrough>, EncodeError> {
         let Some((source_path, rest)) = sources.split_first() else {
             return Ok(None);
         };
         let mut ictx = format::input(source_path)?;
-        let start_time_secs = sanitize_audio_start_time(start_time_secs);
+        let ranges_secs = sanitize_audio_ranges(ranges);
+        let start_time_secs = ranges_secs.first().map_or(0.0, |r| r.start);
 
         let audio_stream = ictx.streams().best(ffmpeg::media::Type::Audio);
 
@@ -936,7 +1013,11 @@ impl VideoEncoder {
         let output_stream_index = ost.index();
         let output_time_base = ost.time_base();
 
-        if start_time_secs > 0.0 {
+        // Seek the first file to the first kept range. Only when the range
+        // starts inside that file: seeking past its end would lose the
+        // timeline position used to continue into chained files.
+        let first_file_secs = ictx.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
+        if start_time_secs > 0.0 && (first_file_secs <= 0.0 || start_time_secs < first_file_secs) {
             let seek_ts = (start_time_secs * f64::from(ffmpeg::ffi::AV_TIME_BASE)).round() as i64;
             match ictx.seek(seek_ts, ..seek_ts) {
                 Ok(()) => {
@@ -970,13 +1051,13 @@ impl VideoEncoder {
             output_stream_index,
             input_time_base,
             output_time_base,
-            start_time_secs,
+            ranges_secs,
+            range_map: None,
             exhausted: false,
             remaining_segments: rest.iter().cloned().collect(),
             segment_offset: 0,
             next_offset: 0,
             pending_start: None,
-            first_segment: true,
         }))
     }
 
@@ -1001,7 +1082,6 @@ impl VideoEncoder {
             audio.ictx = ictx;
             // Rebase from this segment's first packet (computed in the loop).
             audio.pending_start = Some(audio.next_offset);
-            audio.first_segment = false;
             log::info!(
                 "Chained audio: continuing from {} at +{:.2}s",
                 next.display(),
@@ -1094,8 +1174,13 @@ impl VideoEncoder {
         if audio.exhausted {
             return Ok(());
         }
-        // Start-time trim is expressed in the (fixed) output time base.
-        let start_pts = seconds_to_pts(audio.start_time_secs, audio.output_time_base);
+        // Kept ranges are expressed in the (now fixed) output time base.
+        if audio.range_map.is_none() {
+            audio.range_map = Some(AudioRangeMap::new(
+                &audio.ranges_secs,
+                audio.output_time_base,
+            ));
+        }
 
         loop {
             let mut packet = ffmpeg::Packet::empty();
@@ -1107,25 +1192,6 @@ impl VideoEncoder {
                     packet.set_stream(audio.output_stream_index);
                     packet.rescale_ts(audio.input_time_base, audio.output_time_base);
 
-                    // The start-time trim applies to the first segment only.
-                    if audio.first_segment && start_pts > 0 {
-                        let packet_start = match (packet.pts(), packet.dts()) {
-                            (Some(pts), Some(dts)) => Some(pts.min(dts)),
-                            (Some(pts), None) => Some(pts),
-                            (None, Some(dts)) => Some(dts),
-                            (None, None) => None,
-                        };
-                        if packet_start.is_some_and(|ts| ts < start_pts) {
-                            continue;
-                        }
-                        if let Some(pts) = packet.pts() {
-                            packet.set_pts(Some(pts - start_pts));
-                        }
-                        if let Some(dts) = packet.dts() {
-                            packet.set_dts(Some(dts - start_pts));
-                        }
-                    }
-
                     // First packet of a continuation segment: rebase it so the
                     // segment starts exactly where the previous one ended,
                     // regardless of the segment's own (possibly negative) start.
@@ -1136,6 +1202,7 @@ impl VideoEncoder {
                     }
 
                     // Shift later segments so audio is gapless across the chain.
+                    // After this, timestamps are on the continuous source timeline.
                     if audio.segment_offset != 0 {
                         if let Some(pts) = packet.pts() {
                             packet.set_pts(Some(pts + audio.segment_offset));
@@ -1150,6 +1217,37 @@ impl VideoEncoder {
                         let end = pts + packet.duration().max(0);
                         if end > audio.next_offset {
                             audio.next_offset = end;
+                        }
+                    }
+
+                    // Keep only packets inside the kept ranges, rebased so the
+                    // ranges play back to back from output time zero.
+                    let packet_start = match (packet.pts(), packet.dts()) {
+                        (Some(pts), Some(dts)) => Some(pts.min(dts)),
+                        (Some(pts), None) => Some(pts),
+                        (None, Some(dts)) => Some(dts),
+                        (None, None) => None,
+                    };
+                    let map = audio.range_map.as_mut().expect("built above");
+                    let shift = match packet_start {
+                        Some(ts) => match map.map(ts) {
+                            AudioRangeAction::Keep(shift) => shift,
+                            AudioRangeAction::Drop => continue,
+                            AudioRangeAction::Done => {
+                                audio.exhausted = true;
+                                break;
+                            }
+                        },
+                        // Untimed packets can't be placed in a cut timeline.
+                        None if !map.ranges.is_empty() => continue,
+                        None => 0,
+                    };
+                    if shift != 0 {
+                        if let Some(pts) = packet.pts() {
+                            packet.set_pts(Some(pts + shift));
+                        }
+                        if let Some(dts) = packet.dts() {
+                            packet.set_dts(Some(dts + shift));
                         }
                     }
 
@@ -1536,16 +1634,25 @@ impl VideoEncoder {
     }
 }
 
-fn sanitize_audio_start_time(secs: f64) -> f64 {
-    if secs.is_finite() && secs > 0.0 {
+/// Drop unusable audio ranges: a non-finite start, a NaN end, or an end
+/// at or before the start. Negative starts clamp to 0; an infinite end is
+/// kept (copy to the end of the source).
+fn sanitize_audio_ranges(ranges: &[crate::segments::TimeRange]) -> Vec<crate::segments::TimeRange> {
+    ranges
+        .iter()
+        .filter(|r| r.start.is_finite() && !r.end.is_nan())
+        .map(|r| crate::segments::TimeRange::new(r.start.max(0.0), r.end))
+        .filter(|r| r.end > r.start)
+        .collect()
+}
+
+/// Seconds to ticks of `time_base`; non-positive or non-finite input is 0.
+fn seconds_to_pts(secs: f64, time_base: Rational) -> i64 {
+    let secs = if secs.is_finite() && secs > 0.0 {
         secs
     } else {
         0.0
-    }
-}
-
-fn seconds_to_pts(secs: f64, time_base: Rational) -> i64 {
-    let secs = sanitize_audio_start_time(secs);
+    };
     if secs == 0.0 {
         return 0;
     }
@@ -1928,15 +2035,56 @@ fn build_encoder_opts(
 mod tests {
     use super::*;
 
-    /// Only a positive, finite start time should shift audio; anything else
-    /// (default exports, garbage values) must leave the soundtrack untouched.
+    /// Garbage ranges are dropped, negative starts clamp to 0, and an
+    /// open (infinite) end is kept.
     #[test]
-    fn sanitize_audio_start_time_keeps_only_valid_offsets() {
-        assert_eq!(sanitize_audio_start_time(12.5), 12.5);
-        assert_eq!(sanitize_audio_start_time(0.0), 0.0);
-        assert_eq!(sanitize_audio_start_time(-4.0), 0.0);
-        assert_eq!(sanitize_audio_start_time(f64::NAN), 0.0);
-        assert_eq!(sanitize_audio_start_time(f64::INFINITY), 0.0);
+    fn sanitize_audio_ranges_keeps_only_usable_ranges() {
+        use crate::segments::TimeRange;
+        let out = sanitize_audio_ranges(&[
+            TimeRange::new(-2.0, 5.0),
+            TimeRange::new(f64::NAN, 9.0),
+            TimeRange::new(10.0, f64::NAN),
+            TimeRange::new(12.0, 12.0),
+            TimeRange::new(20.0, f64::INFINITY),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                TimeRange::new(0.0, 5.0),
+                TimeRange::new(20.0, f64::INFINITY)
+            ]
+        );
+    }
+
+    /// No ranges: every packet is kept unshifted (plain exports).
+    #[test]
+    fn audio_range_map_without_ranges_keeps_everything() {
+        let mut map = AudioRangeMap::from_ticks(Vec::new());
+        assert_eq!(map.map(-1024), AudioRangeAction::Keep(0));
+        assert_eq!(map.map(1_000_000), AudioRangeAction::Keep(0));
+    }
+
+    /// Kept ranges play back to back: [100, 200) then [500, 600) in the
+    /// source become [0, 100) and [100, 200) in the output.
+    #[test]
+    fn audio_range_map_cuts_and_rebases() {
+        let mut map = AudioRangeMap::from_ticks(vec![(100, 200), (500, 600)]);
+        assert_eq!(map.map(50), AudioRangeAction::Drop);
+        assert_eq!(map.map(100), AudioRangeAction::Keep(-100));
+        assert_eq!(map.map(199), AudioRangeAction::Keep(-100));
+        assert_eq!(map.map(300), AudioRangeAction::Drop);
+        assert_eq!(map.map(500), AudioRangeAction::Keep(100 - 500));
+        assert_eq!(map.map(599), AudioRangeAction::Keep(100 - 500));
+        assert_eq!(map.map(600), AudioRangeAction::Done);
+    }
+
+    /// A single open-ended range is the old start-time trim.
+    #[test]
+    fn audio_range_map_open_range_is_a_start_trim() {
+        let mut map = AudioRangeMap::from_ticks(vec![(44_100, i64::MAX)]);
+        assert_eq!(map.map(0), AudioRangeAction::Drop);
+        assert_eq!(map.map(44_100), AudioRangeAction::Keep(-44_100));
+        assert_eq!(map.map(10_000_000), AudioRangeAction::Keep(-44_100));
     }
 
     /// The audio rebase offset must equal the requested start time expressed

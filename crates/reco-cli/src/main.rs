@@ -153,6 +153,14 @@ enum Commands {
         #[arg(long)]
         end_time: Option<f64>,
 
+        /// Keep only this part of the input: START-END, each as seconds,
+        /// m:ss or h:mm:ss (e.g. --keep 5:00-47:30). Repeat to keep several
+        /// parts back to back and cut the downtime between them (half-time,
+        /// stoppages). Parts must be in order and not overlap. Video and
+        /// audio are cut together.
+        #[arg(long = "keep", value_name = "START-END", conflicts_with_all = ["start_time", "end_time"])]
+        keep: Vec<reco_io::TimeRange>,
+
         /// Hard cap on the number of output frames.
         #[arg(long)]
         max_frames: Option<u64>,
@@ -755,6 +763,7 @@ fn main() -> anyhow::Result<()> {
             height,
             start_time,
             end_time,
+            keep,
             max_frames,
             encoder,
             codec,
@@ -787,6 +796,7 @@ fn main() -> anyhow::Result<()> {
                 blend,
                 start_time,
                 end_time,
+                keep,
                 max_frames,
                 encoder_name: encoder,
                 codec: &codec,

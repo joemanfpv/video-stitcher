@@ -705,9 +705,19 @@ impl FrameSource for SmartFileSource {
                 Ok(count)
             }
             SourceMode::Cpu(source) => {
-                source.seek(count)?;
-                log::debug!("CPU seek: jumped to frame {count}");
-                Ok(count)
+                // Skip relative to the current position (seek is
+                // absolute): a keep-segments export skips mid-stream.
+                let from = source.current_frame();
+                let mut target = from.saturating_add(count);
+                if let Some(total) = source.total_frames() {
+                    target = target.min(total);
+                }
+                source.seek(target)?;
+                log::debug!(
+                    "CPU seek: skipped {} frames ({from} -> {target})",
+                    target - from
+                );
+                Ok(target - from)
             }
             #[cfg(target_os = "macos")]
             SourceMode::MetalZeroCopy(_) => {
