@@ -1,0 +1,512 @@
+// Zoomable transport timeline with draggable in/out trim handles.
+//
+// Replaces the plain seek slider. The in/out handles are two-way bound
+// to the export processing range, so dragging them, pressing I / O, or
+// typing in the Export panel all edit the same window.
+//
+// Interaction:
+//   - Click / drag on the track: scrub the playhead.
+//   - Drag a handle: move the in or out point (snapped to frames). The
+//     preview follows the handle so the cut frame is visible.
+//   - Wheel: zoom around the cursor. Shift+wheel or horizontal wheel: pan.
+//   - Double-click a handle: zoom to +/-10 s around it.
+//   - Overview strip (top): click or drag to move the zoomed view.
+//
+// All times are in seconds of the (possibly chained) input clip. The
+// playhead position is derived from `current-frame / total-frames`, the
+// same mapping the `seek(fraction)` callback uses.
+
+/// Small flat text button for the zoom controls.
+component MiniButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: max(22px, label.preferred-width + 10px);
+    height: 20px;
+    border-radius: 3px;
+    background: !root.enabled ? transparent
+        : touch.pressed ? #ffffff30
+        : touch.has-hover ? #ffffff1c
+        : #ffffff0c;
+
+    label := Text {
+        text: root.text;
+        color: root.enabled ? #cccccc : #555555;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Timeline inherits Rectangle {
+    /// Total clip length in seconds (0 when nothing is loaded).
+    in property <float> duration-secs;
+    /// Current decoded frame index and total frame count (playhead source).
+    in property <int> current-frame;
+    in property <int> total-frames;
+    /// Source frame rate, used to snap handles to whole frames.
+    in property <float> fps;
+    /// True while playback runs; the zoomed view then follows the playhead.
+    in property <bool> playing;
+    in property <bool> enabled: true;
+
+    /// Trim in / out points in seconds (bound to the export range).
+    in-out property <float> in-secs;
+    in-out property <float> out-secs;
+
+    /// 0 = none, 1 = in handle, 2 = out handle. `,` / `.` nudge the
+    /// selected handle; with nothing selected they step frames.
+    out property <int> selected-handle: 0;
+    /// True while the user drags the playhead or a handle.
+    out property <bool> dragging: root.drag-mode != 0;
+    /// Precise time of whatever is being dragged (for the time readout).
+    out property <string> readout:
+        root.drag-mode == 1 ? root.fmt-precise(root.in-secs)
+        : root.drag-mode == 2 ? root.fmt-precise(root.out-secs)
+        : root.fmt-precise(root.scrub-secs);
+
+    /// Seek to a normalized position (0..1). Debounced on the Rust side.
+    callback seek(float);
+    /// Give keyboard focus back to the window so shortcuts keep working.
+    callback request-focus();
+
+    // ── View state ──
+    // Raw values; `vs` / `vspan` are the clamped values everything uses.
+    private property <float> view-start: 0;
+    private property <float> view-span: 0;
+    private property <float> min-span: min(root.duration-secs, 2.0);
+    private property <float> vspan: root.duration-secs <= 0 ? 1.0
+        : root.view-span <= 0 ? root.duration-secs
+        : clamp(root.view-span, root.min-span, root.duration-secs);
+    private property <float> vs: clamp(root.view-start, 0, max(0, root.duration-secs - root.vspan));
+    private property <bool> zoomed: root.duration-secs > 0 && root.vspan < root.duration-secs - 0.001;
+    private property <bool> trimmed: root.duration-secs > 0
+        && (root.in-secs > 0.001 || root.out-secs < root.duration-secs - 0.001);
+
+    private property <float> frame-secs: root.fps > 0 ? 1.0 / root.fps : 1.0 / 30.0;
+    private property <float> playhead-secs: root.total-frames > 0
+        ? 1.0 * root.current-frame / root.total-frames * root.duration-secs : 0;
+
+    // ── Drag state ──
+    // 0 = idle, 1 = in handle, 2 = out handle, 3 = scrubbing playhead.
+    private property <int> drag-mode: 0;
+    private property <float> scrub-secs: 0;
+    // After a scrub release the debounced seek lands a little later;
+    // keep drawing the playhead at the release point until it does so
+    // it doesn't snap back to the old frame for a moment.
+    private property <bool> hold-scrub: false;
+    private property <float> shown-playhead: (root.drag-mode == 3 || root.hold-scrub)
+        ? root.scrub-secs : root.playhead-secs;
+
+    private property <length> grab: 7px;
+
+    // ── Ticks ──
+    // Pick the smallest "nice" step that keeps labels ~70 px apart.
+    private property <float> min-step: 70 * root.vspan / max(1, track.width / 1px);
+    // Index into the step table = how many steps are too small.
+    private property <[float]> steps: [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+    private property <int> step-index:
+        (root.min-step > 0.1 ? 1 : 0) + (root.min-step > 0.2 ? 1 : 0) + (root.min-step > 0.5 ? 1 : 0)
+        + (root.min-step > 1 ? 1 : 0) + (root.min-step > 2 ? 1 : 0) + (root.min-step > 5 ? 1 : 0)
+        + (root.min-step > 10 ? 1 : 0) + (root.min-step > 15 ? 1 : 0) + (root.min-step > 30 ? 1 : 0)
+        + (root.min-step > 60 ? 1 : 0) + (root.min-step > 120 ? 1 : 0) + (root.min-step > 300 ? 1 : 0)
+        + (root.min-step > 600 ? 1 : 0) + (root.min-step > 900 ? 1 : 0) + (root.min-step > 1800 ? 1 : 0);
+    private property <float> tick-step: root.steps[root.step-index];
+    private property <int> tick-first: floor(root.vs / root.tick-step);
+    private property <int> tick-count: root.duration-secs <= 0 ? 0
+        : min(80, ceil(root.vspan / root.tick-step) + 2);
+
+    // ── Formatting ──
+    pure function two(n: int) -> string {
+        return n < 10 ? "0" + n : "" + n;
+    }
+    pure function fmt-time(t: float) -> string {
+        return t >= 3600
+            ? floor(t / 3600) + ":" + root.two(floor((t - floor(t / 3600) * 3600) / 60)) + ":" + root.two(floor(t - floor(t / 60) * 60))
+            : floor(t / 60) + ":" + root.two(floor(t - floor(t / 60) * 60));
+    }
+    // `tenths` is a rounded count of 0.1 s, which avoids float drift
+    // printing 0:01.9 for a tick at 2.0 s.
+    pure function fmt-tenths(tenths: int) -> string {
+        return root.fmt-time(floor(tenths / 10)) + "." + (tenths - floor(tenths / 10) * 10);
+    }
+    pure function fmt-precise(t: float) -> string {
+        return root.fmt-tenths(round(max(0, t) * 10));
+    }
+    pure function fmt-tick(t: float) -> string {
+        return root.tick-step < 1 ? root.fmt-tenths(round(t * 10)) : root.fmt-time(round(t));
+    }
+
+    // ── Coordinate mapping ──
+    pure function x-of(t: float) -> length {
+        return (t - root.vs) / root.vspan * track.width;
+    }
+    pure function t-at(mx: length) -> float {
+        return clamp(root.vs + mx / max(1px, track.width) * root.vspan, 0, root.duration-secs);
+    }
+    // Which handle (if any) is under the pointer; the closer one wins
+    // when the two overlap.
+    pure function hit(mx: length) -> int {
+        return abs((mx - root.x-of(root.in-secs)) / 1px) <= root.grab / 1px
+                && abs((mx - root.x-of(root.in-secs)) / 1px) <= abs((mx - root.x-of(root.out-secs)) / 1px) ? 1
+            : abs((mx - root.x-of(root.out-secs)) / 1px) <= root.grab / 1px ? 2
+            : 0;
+    }
+    pure function snap(t: float) -> float {
+        return round(t / root.frame-secs) * root.frame-secs;
+    }
+
+    // ── View control ──
+    function set-view(start: float, span: float) {
+        root.view-span = clamp(span, root.min-span, max(root.min-span, root.duration-secs));
+        root.view-start = clamp(start, 0, max(0, root.duration-secs - root.view-span));
+    }
+    // Zoom by `factor` (<1 zooms in) keeping time `anchor` under the same pixel.
+    function zoom-at(factor: float, anchor: float) {
+        root.set-view(anchor - (anchor - root.vs) * factor, root.vspan * factor);
+    }
+    function ensure-visible(t: float) {
+        if (t < root.vs || t > root.vs + root.vspan) {
+            root.set-view(t - root.vspan / 2, root.vspan);
+        }
+    }
+    function zoom-anchor() -> float {
+        return root.shown-playhead >= root.vs && root.shown-playhead <= root.vs + root.vspan
+            ? root.shown-playhead : root.vs + root.vspan / 2;
+    }
+
+    // ── Trim edits ──
+    function set-in(t: float) {
+        root.in-secs = clamp(root.snap(t), 0, max(0, root.out-secs - root.frame-secs));
+    }
+    function set-out(t: float) {
+        root.out-secs = clamp(root.snap(t), min(root.duration-secs, root.in-secs + root.frame-secs), root.duration-secs);
+    }
+    function seek-secs(t: float) {
+        if (root.duration-secs > 0) {
+            root.seek(clamp(t / root.duration-secs, 0, 1));
+        }
+    }
+
+    /// Set the in point at the playhead (I key). If the playhead is at
+    /// or past the out point, the out point resets to the clip end.
+    public function set-in-here() {
+        if (!root.enabled || root.duration-secs <= 0) { return; }
+        if (root.snap(root.shown-playhead) >= root.out-secs) {
+            root.out-secs = root.duration-secs;
+        }
+        root.set-in(root.shown-playhead);
+        root.selected-handle = 1;
+    }
+    /// Set the out point at the playhead (O key). If the playhead is at
+    /// or before the in point, the in point resets to the clip start.
+    public function set-out-here() {
+        if (!root.enabled || root.duration-secs <= 0) { return; }
+        if (root.snap(root.shown-playhead) <= root.in-secs) {
+            root.in-secs = 0;
+        }
+        root.set-out(root.shown-playhead);
+        root.selected-handle = 2;
+    }
+    /// Move the selected handle by `frames` frames and show that frame.
+    /// Returns false when no handle is selected.
+    public function nudge-frames(frames: float) -> bool {
+        if (root.selected-handle == 1) {
+            root.set-in(root.in-secs + frames * root.frame-secs);
+            root.ensure-visible(root.in-secs);
+            root.seek-secs(root.in-secs);
+            return true;
+        }
+        if (root.selected-handle == 2) {
+            root.set-out(root.out-secs + frames * root.frame-secs);
+            root.ensure-visible(root.out-secs);
+            root.seek-secs(root.out-secs);
+            return true;
+        }
+        return false;
+    }
+    /// Move the selected handle by `secs` seconds. Returns false when
+    /// no handle is selected.
+    public function nudge-secs(secs: float) -> bool {
+        return root.nudge-frames(secs / root.frame-secs);
+    }
+    /// Deselect the handle. Returns false when nothing was selected.
+    public function deselect() -> bool {
+        if (root.selected-handle == 0) { return false; }
+        root.selected-handle = 0;
+        return true;
+    }
+    /// Zoom out to show the whole clip.
+    public function fit() {
+        root.view-start = 0;
+        root.view-span = 0;
+    }
+    /// Zoom in / out around the playhead (or view centre).
+    public function zoom-in() { root.zoom-at(0.5, root.zoom-anchor()); }
+    public function zoom-out() { root.zoom-at(2.0, root.zoom-anchor()); }
+
+    changed current-frame => {
+        if (root.hold-scrub && abs(root.playhead-secs - root.scrub-secs) <= 2 * root.frame-secs) {
+            root.hold-scrub = false;
+        }
+        // Page the zoomed view along with playback.
+        if (root.playing && root.zoomed && root.drag-mode == 0
+            && (root.playhead-secs > root.vs + root.vspan || root.playhead-secs < root.vs)) {
+            root.set-view(root.playhead-secs - root.vspan * 0.05, root.vspan);
+        }
+    }
+    changed duration-secs => {
+        root.fit();
+        root.selected-handle = 0;
+    }
+
+    Timer {
+        interval: 600ms;
+        running: root.hold-scrub;
+        triggered => { root.hold-scrub = false; }
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            alignment: center;
+
+            // ── Overview strip: whole clip, with the zoomed view boxed ──
+            overview := Rectangle {
+                height: 8px;
+                border-radius: 2px;
+                background: #ffffff10;
+                opacity: root.zoomed ? 1.0 : 0.4;
+
+                if root.duration-secs > 0: Rectangle {
+                    x: root.in-secs / root.duration-secs * parent.width;
+                    width: max(1px, (root.out-secs - root.in-secs) / root.duration-secs * parent.width);
+                    background: #4a8a4a;
+                    border-radius: 2px;
+                }
+                if root.zoomed: Rectangle {
+                    x: root.vs / root.duration-secs * parent.width;
+                    width: max(4px, root.vspan / root.duration-secs * parent.width);
+                    background: #ffffff30;
+                    border-width: 1px;
+                    border-color: #e0e0e0;
+                    border-radius: 2px;
+                }
+                if root.duration-secs > 0: Rectangle {
+                    x: clamp(root.shown-playhead / root.duration-secs, 0, 1) * parent.width;
+                    width: 1px;
+                    background: #ffffff;
+                }
+
+                TouchArea {
+                    enabled: root.enabled && root.zoomed;
+                    mouse-cursor: root.zoomed ? MouseCursor.pointer : MouseCursor.default;
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down) {
+                            root.request-focus();
+                            root.set-view(clamp(self.mouse-x / max(1px, overview.width), 0, 1) * root.duration-secs - root.vspan / 2, root.vspan);
+                        }
+                    }
+                    moved => {
+                        if (self.pressed) {
+                            root.set-view(clamp(self.mouse-x / max(1px, overview.width), 0, 1) * root.duration-secs - root.vspan / 2, root.vspan);
+                        }
+                    }
+                }
+            }
+
+            // ── Main track ──
+            track := Rectangle {
+                height: 26px;
+                clip: true;
+                border-radius: 3px;
+                background: #1c1c1c;
+                border-width: 1px;
+                border-color: #333333;
+
+                // Time ruler
+                for i in root.tick-count: Rectangle {
+                    property <float> t: (root.tick-first + i) * root.tick-step;
+                    x: root.x-of(self.t);
+                    y: 0;
+                    width: 1px;
+                    height: 6px;
+                    background: #5a5a5a;
+                    Text {
+                        x: 3px;
+                        y: 0;
+                        text: root.fmt-tick(parent.t);
+                        color: #6e6e6e;
+                        font-size: 9px;
+                    }
+                }
+
+                // Kept range
+                if root.duration-secs > 0: Rectangle {
+                    x: clamp(root.x-of(root.in-secs), 0px, track.width);
+                    width: max(0px, clamp(root.x-of(root.out-secs), 0px, track.width) - self.x);
+                    y: parent.height - 8px;
+                    height: 6px;
+                    background: #4a8a4a88;
+                }
+                // Dim what will be cut
+                if root.duration-secs > 0: Rectangle {
+                    x: 0;
+                    width: clamp(root.x-of(root.in-secs), 0px, track.width);
+                    background: #000000a0;
+                }
+                if root.duration-secs > 0: Rectangle {
+                    x: clamp(root.x-of(root.out-secs), 0px, track.width);
+                    width: track.width - self.x;
+                    background: #000000a0;
+                }
+
+                // In handle "["
+                if root.duration-secs > 0: Rectangle {
+                    property <bool> active: root.selected-handle == 1 || root.drag-mode == 1;
+                    property <color> c: self.active ? #c8ffc8 : #6fc86f;
+                    x: root.x-of(root.in-secs) - 1px;
+                    width: 8px;
+                    Rectangle { x: 0; width: parent.active ? 3px : 2px; background: parent.c; }
+                    Rectangle { x: 0; y: 0; width: 7px; height: 2px; background: parent.c; }
+                    Rectangle { x: 0; y: parent.height - 2px; width: 7px; height: 2px; background: parent.c; }
+                }
+                // Out handle "]"
+                if root.duration-secs > 0: Rectangle {
+                    property <bool> active: root.selected-handle == 2 || root.drag-mode == 2;
+                    property <color> c: self.active ? #c8ffc8 : #6fc86f;
+                    x: root.x-of(root.out-secs) - 7px;
+                    width: 8px;
+                    Rectangle { x: parent.width - self.width; width: parent.active ? 3px : 2px; background: parent.c; }
+                    Rectangle { x: 1px; y: 0; width: 7px; height: 2px; background: parent.c; }
+                    Rectangle { x: 1px; y: parent.height - 2px; width: 7px; height: 2px; background: parent.c; }
+                }
+
+                // Playhead
+                if root.duration-secs > 0: Rectangle {
+                    x: root.x-of(root.shown-playhead) - 1px;
+                    width: 2px;
+                    background: #ffffff;
+                    Rectangle { x: -3px; y: 0; width: 8px; height: 4px; background: #ffffff; border-radius: 1px; }
+                }
+
+                TouchArea {
+                    enabled: root.enabled && root.duration-secs > 0;
+                    mouse-cursor: root.drag-mode == 1 || root.drag-mode == 2
+                            || (self.has-hover && root.drag-mode == 0 && root.hit(self.mouse-x) != 0)
+                        ? MouseCursor.ew-resize : MouseCursor.default;
+
+                    pointer-event(e) => {
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            root.request-focus();
+                            root.drag-mode = root.hit(self.mouse-x);
+                            if (root.drag-mode != 0) {
+                                root.selected-handle = root.drag-mode;
+                            } else {
+                                root.drag-mode = 3;
+                                root.selected-handle = 0;
+                                root.scrub-secs = root.t-at(self.mouse-x);
+                                root.seek-secs(root.scrub-secs);
+                            }
+                        }
+                        if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                            if (root.drag-mode == 3) {
+                                root.seek-secs(root.scrub-secs);
+                                root.hold-scrub = true;
+                            }
+                            root.drag-mode = 0;
+                        }
+                    }
+
+                    moved => {
+                        if (!self.pressed || root.drag-mode == 0) { return; }
+                        // Dragging past either edge of a zoomed view pans it.
+                        if (self.mouse-x < 0) {
+                            root.set-view(root.vs + self.mouse-x / max(1px, track.width) * root.vspan * 0.25, root.vspan);
+                        }
+                        if (self.mouse-x > track.width) {
+                            root.set-view(root.vs + (self.mouse-x - track.width) / max(1px, track.width) * root.vspan * 0.25, root.vspan);
+                        }
+                        if (root.drag-mode == 1) {
+                            root.set-in(root.t-at(self.mouse-x));
+                            root.seek-secs(root.in-secs);
+                        } else if (root.drag-mode == 2) {
+                            root.set-out(root.t-at(self.mouse-x));
+                            root.seek-secs(root.out-secs);
+                        } else {
+                            root.scrub-secs = root.t-at(self.mouse-x);
+                            root.seek-secs(root.scrub-secs);
+                        }
+                    }
+
+                    double-clicked => {
+                        if (root.hit(self.mouse-x) == 1) {
+                            root.set-view(root.in-secs - 10, 20);
+                        } else if (root.hit(self.mouse-x) == 2) {
+                            root.set-view(root.out-secs - 10, 20);
+                        }
+                    }
+
+                    scroll-event(e) => {
+                        if (root.duration-secs <= 0) { return reject; }
+                        if (e.modifiers.shift || abs(e.delta-x / 1px) > abs(e.delta-y / 1px)) {
+                            root.set-view(
+                                root.vs - (e.modifiers.shift ? e.delta-y : e.delta-x) / max(1px, track.width) * root.vspan,
+                                root.vspan);
+                        } else {
+                            root.zoom-at(Math.pow(0.85, clamp(e.delta-y / 40px, -4, 4)), root.t-at(self.mouse-x));
+                        }
+                        return accept;
+                    }
+                }
+            }
+        }
+
+        // ── Zoom controls and kept duration ──
+        HorizontalLayout {
+            spacing: 3px;
+            alignment: center;
+
+            if root.trimmed: Text {
+                text: "Keep " + root.fmt-time(round(root.out-secs - root.in-secs));
+                color: #8fcf8f;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            if root.trimmed: MiniButton {
+                text: "✕";
+                enabled: root.enabled;
+                clicked => {
+                    root.in-secs = 0;
+                    root.out-secs = root.duration-secs;
+                    root.selected-handle = 0;
+                    root.request-focus();
+                }
+            }
+            MiniButton {
+                text: "−";
+                enabled: root.enabled && root.zoomed;
+                clicked => { root.zoom-out(); root.request-focus(); }
+            }
+            MiniButton {
+                text: "+";
+                enabled: root.enabled && root.duration-secs > 0 && root.vspan > root.min-span + 0.001;
+                clicked => { root.zoom-in(); root.request-focus(); }
+            }
+            MiniButton {
+                text: "Fit";
+                enabled: root.enabled && root.zoomed;
+                clicked => { root.fit(); root.request-focus(); }
+            }
+        }
+    }
+}

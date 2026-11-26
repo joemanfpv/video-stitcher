@@ -2,6 +2,7 @@
 // Material dark theme (configured via build.rs)
 
 import { Button, VerticalBox, HorizontalBox, Slider, ProgressIndicator, LineEdit, ComboBox, CheckBox, ScrollView, TabWidget, Palette, StyleMetrics } from "std-widgets.slint";
+import { Timeline } from "timeline.slint";
 
 /// One labeled slider row for the controls panel.
 component LabeledSlider inherits VerticalLayout {
@@ -1044,6 +1045,26 @@ export component RecoApp inherits Window {
     forward-focus: key-scope;
     public function refocus() { key-scope.focus(); }
 
+    // Timeline trim shortcuts, kept out of `key-pressed` so its chain of
+    // early returns stays short: the Slint compiler nests each one inside
+    // the previous, and a long chain overflows the build script's stack.
+    function timeline-key(text: string) -> bool {
+        // I / O : set the export in / out point at the playhead
+        if (text == "i" || text == "I") { timeline.set-in-here(); return true; }
+        if (text == "o" || text == "O") { timeline.set-out-here(); return true; }
+        // , / . : nudge the selected trim handle one frame (step a frame
+        // when no handle is selected); < / > nudge it by 1 s.
+        if (text == ",") { if (!timeline.nudge-frames(-1)) { root.step-backward(); } return true; }
+        if (text == ".") { if (!timeline.nudge-frames(1)) { root.step-forward(); } return true; }
+        if (text == "<") { return timeline.nudge-secs(-1); }
+        if (text == ">") { return timeline.nudge-secs(1); }
+        // \ : zoom the timeline out to the whole clip
+        if (text == "\\") { timeline.fit(); return true; }
+        // Esc : deselect the trim handle (falls through when none is selected)
+        if (text == Key.Escape) { return timeline.deselect(); }
+        return false;
+    }
+
     key-scope := FocusScope {
         // FocusScope doesn't fill its Window parent by default; the
         // VerticalBox below would render at its preferred height and
@@ -1069,6 +1090,8 @@ export component RecoApp inherits Window {
             // [ / ] : seek by 5s
             if (event.text == "[") { root.seek-relative(-5); return accept; }
             if (event.text == "]") { root.seek-relative(5);  return accept; }
+            // Timeline trim keys (I / O / , / . / < / > / \ / Esc).
+            if (root.timeline-key(event.text)) { return accept; }
             // R : reset view
             if (event.text == "r" || event.text == "R") { root.reset-view(); return accept; }
             // F or F11 : toggle fullscreen
@@ -1836,7 +1859,7 @@ export component RecoApp inherits Window {
         // ── Transport bar (single inline row) ──
         Rectangle {
             background: root.bg-bar;
-            height: 44px;
+            height: 50px;
 
             HorizontalLayout {
                 padding-left: 8px;
@@ -1851,42 +1874,29 @@ export component RecoApp inherits Window {
                 Button { text: ">|"; enabled: root.files-loaded; clicked => { root.step-forward(); } }
 
                 Text {
-                    text: root.current-time-text;
-                    color: #aaa;
+                    // While dragging the playhead or a trim handle, show
+                    // the precise time under the pointer instead.
+                    text: timeline.dragging ? timeline.readout : root.current-time-text;
+                    color: timeline.dragging ? #c8ffc8 : #aaa;
                     font-size: 11px;
                     vertical-alignment: center;
-                    width: 44px;
+                    width: 52px;
                     horizontal-alignment: right;
                 }
 
-                Rectangle {
+                // Zoomable timeline; its in/out handles edit the export range.
+                timeline := Timeline {
                     horizontal-stretch: 1;
-                    height: 24px;
-
-                    // Export range indicator (green tint behind the slider)
-                    if root.export-start-secs > 0 || root.export-end-secs < root.clip-duration-secs: Rectangle {
-                        property <float> start-frac: root.clip-duration-secs > 0
-                            ? root.export-start-secs / root.clip-duration-secs : 0;
-                        property <float> end-frac: root.clip-duration-secs > 0
-                            ? root.export-end-secs / root.clip-duration-secs : 1.0;
-
-                        x: parent.width * start-frac;
-                        width: parent.width * (end-frac - start-frac);
-                        height: parent.height;
-                        background: #4a7a4a33;
-                        border-radius: 2px;
-                    }
-
-                    Slider {
-                        width: 100%;
-                        minimum: 0;
-                        maximum: root.total-frames == 0 ? 1.0 : 1.0 * root.total-frames;
-                        value: 1.0 * root.current-frame;
-                        enabled: root.files-loaded;
-                        released(val) => {
-                            if root.total-frames > 0 { root.seek(val / root.total-frames); }
-                        }
-                    }
+                    duration-secs: root.clip-duration-secs;
+                    current-frame: root.current-frame;
+                    total-frames: root.total-frames;
+                    fps: root.fps;
+                    playing: root.playing;
+                    enabled: root.files-loaded && !root.export-in-progress;
+                    in-secs <=> root.export-start-secs;
+                    out-secs <=> root.export-end-secs;
+                    seek(fraction) => { root.seek(fraction); }
+                    request-focus => { root.refocus(); }
                 }
 
                 Text {
@@ -2237,6 +2247,11 @@ export component RecoApp inherits Window {
                         { k: "Scroll", v: "Zoom in / out" },
                         { k: "Drag", v: "Pan preview with mouse" },
                         { k: "[  /  ]", v: "Seek backward / forward 5 seconds" },
+                        { k: "I  /  O", v: "Set export start / end at the playhead" },
+                        { k: ",  /  .", v: "Nudge selected trim handle 1 frame (or step 1 frame)" },
+                        { k: "<  /  >", v: "Nudge selected trim handle 1 second" },
+                        { k: "Wheel", v: "Over the timeline: zoom (Shift: pan). Double-click a handle to zoom to it" },
+                        { k: "\\", v: "Zoom timeline out to the whole clip" },
                         { k: "R", v: "Reset camera view (yaw, pitch, FOV)" },
                     ]: HorizontalLayout {
                         spacing: 12px;
