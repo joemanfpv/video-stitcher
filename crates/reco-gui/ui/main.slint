@@ -48,6 +48,242 @@ component LabeledSlider inherits VerticalLayout {
     }
 }
 
+/// Slider with left/right step buttons (default 0.2% of range) and
+/// direct numeric input while preserving the slider itself.
+component NumericSlider inherits VerticalLayout {
+    in property <string> label;
+    in property <float> minimum;
+    in property <float> maximum;
+    in-out property <float> value;
+    in property <string> suffix: "";
+    in property <int> decimals: 4;
+    // 0.2% of (maximum - minimum) = 0.002
+    in property <float> step-fraction: 0.002;
+    callback changed(float);
+
+    private property <string> draft-text: "";
+    private property <bool> editing: false;
+
+    function clamp-val(v: float) -> float {
+        return v < root.minimum ? root.minimum : (v > root.maximum ? root.maximum : v);
+    }
+
+    function step-size() -> float {
+        return (root.maximum - root.minimum) * root.step-fraction;
+    }
+
+    private property <float> display-scale:
+        root.decimals <= 0 ? 1
+      : root.decimals == 1 ? 10
+      : root.decimals == 2 ? 100
+      : root.decimals == 3 ? 1000
+      : root.decimals == 4 ? 10000
+      : 100000;
+
+    function format-num(v: float) -> string {
+        if (root.decimals <= 0) {
+            return "" + (round(v) == 0 ? 0 : round(v));
+        }
+        return "" + ((round(v * root.display-scale) / root.display-scale) == 0
+            ? 0
+            : (round(v * root.display-scale) / root.display-scale));
+    }
+
+    function sync-display(v: float) {
+        root.draft-text = root.format-num(v);
+        input.text = root.draft-text;
+    }
+
+    function apply-value(next: float) {
+        root.value = root.clamp-val(next);
+        root.sync-display(root.value);
+        root.changed(root.value);
+    }
+
+    function commit-or-restore() {
+        root.editing = false;
+        if (input.text != "" && input.text.is-float()) {
+            root.apply-value(input.text.to-float());
+        } else {
+            root.sync-display(root.value);
+        }
+    }
+
+    // Keep text synchronized even when `value` is updated externally (e.g. from Rust)
+    changed value => {
+        if (!root.editing) {
+            root.sync-display(root.value);
+        }
+    }
+
+    spacing: 2px;
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        Text {
+            text: root.label;
+            color: #bbb;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        // Direct value input box (custom TextInput without LineEdit's 'x' clear icon)
+        Rectangle {
+            width: 62px;
+            height: 22px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: input.has-focus ? #8ae68a : #3a3a3a;
+            background: #242424;
+            clip: true;
+
+            input := TextInput {
+                x: 6px;
+                width: parent.width - 12px;
+                height: parent.height;
+                font-size: 11px;
+                color: #eee;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+                single-line: true;
+                input-type: decimal;
+                text: root.format-num(root.value);
+
+                changed has-focus => {
+                    if (self.has-focus) {
+                        root.draft-text = root.format-num(root.value);
+                        root.editing = true;
+                    } else if (root.editing) {
+                        root.commit-or-restore();
+                    }
+                }
+
+                edited => {
+                    root.editing = true;
+                    root.draft-text = self.text;
+                }
+
+                accepted => {
+                    root.commit-or-restore();
+                    self.clear-focus();
+                }
+
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.editing = false;
+                        root.sync-display(root.value);
+                        self.clear-focus();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        if root.suffix != "": Text {
+            text: root.suffix;
+            color: #888;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        // Left button: -0.2% of slider range (-0.0006 on 0..0.3)
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: left-btn.has-hover ? #555 : #3a3a3a;
+            background: left-btn.pressed ? #1f1f1f : left-btn.has-hover ? #363636 : #282828;
+
+            Path {
+                width: 10px;
+                height: 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 10;
+                viewbox-height: 10;
+                commands: "M 6.5 2 L 3.5 5 L 6.5 8";
+                stroke: left-btn.has-hover ? #fff : #ccc;
+                stroke-width: 1.6px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
+
+            left-btn := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (root.editing) {
+                        root.commit-or-restore();
+                    }
+                    input.clear-focus();
+                    root.apply-value(root.value - root.step-size());
+                }
+            }
+        }
+
+        Slider {
+            horizontal-stretch: 1;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            value <=> root.value;
+            changed(v) => {
+                root.editing = false;
+                input.clear-focus();
+                root.sync-display(v);
+                root.changed(v);
+            }
+        }
+
+        // Right button: +0.2% of slider range (+0.0006 on 0..0.3)
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: right-btn.has-hover ? #555 : #3a3a3a;
+            background: right-btn.pressed ? #1f1f1f : right-btn.has-hover ? #363636 : #282828;
+
+            Path {
+                width: 10px;
+                height: 10px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 10;
+                viewbox-height: 10;
+                commands: "M 3.5 2 L 6.5 5 L 3.5 8";
+                stroke: right-btn.has-hover ? #fff : #ccc;
+                stroke-width: 1.6px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
+
+            right-btn := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if (root.editing) {
+                        root.commit-or-restore();
+                    }
+                    input.clear-focus();
+                    root.apply-value(root.value + root.step-size());
+                }
+            }
+        }
+    }
+}
+
 /// Lookahead slider with VRAM risk colouring. Green/yellow/red zones show
 /// where the chosen lookahead stops fitting GPU memory for the loaded source
 /// resolution, so the user sees the risk and stays in control instead of
@@ -919,6 +1155,11 @@ export component RecoApp inherits Window {
                 background: root.bg-panel;
                 width: root.left-panel-width;
 
+                // Clicking empty space in the panel unfocuses active text inputs
+                TouchArea {
+                    clicked => { root.refocus(); }
+                }
+
                 // Resize handle on the right edge
                 Rectangle {
                     x: parent.width - 4px;
@@ -1108,32 +1349,32 @@ export component RecoApp inherits Window {
 
                         if root.files-loaded: Text { text: "Stitching"; color: #aaa; font-size: 12px; font-weight: 600; }
 
-                        if root.files-loaded: LabeledSlider {
+                        if root.files-loaded: NumericSlider {
                             label: "Seam blend";
                             minimum: 0;
                             maximum: 0.3;
                             value <=> root.blend-width;
-                            decimals: 2;
+                            decimals: 4;
                             changed(v) => { root.changed-blend-width(v); }
                         }
 
-                        if root.files-loaded: LabeledSlider {
+                        if root.files-loaded: NumericSlider {
                             label: "Rig tilt";
                             minimum: -30;
                             maximum: 30;
                             value <=> root.rig-tilt;
                             suffix: "°";
-                            decimals: 1;
+                            decimals: 2;
                             changed(v) => { root.changed-rig-tilt(v); }
                         }
 
-                        if root.files-loaded: LabeledSlider {
+                        if root.files-loaded: NumericSlider {
                             label: "Rig roll";
                             minimum: -15;
                             maximum: 15;
                             value <=> root.rig-roll;
                             suffix: "°";
-                            decimals: 1;
+                            decimals: 2;
                             changed(v) => { root.changed-rig-roll(v); }
                         }
 
@@ -1309,6 +1550,7 @@ export component RecoApp inherits Window {
 
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down) {
+                            root.refocus();
                             self.last-x = self.mouse-x;
                             self.last-y = self.mouse-y;
                         }
@@ -1338,6 +1580,11 @@ export component RecoApp inherits Window {
             if root.controls-open: Rectangle {
                 background: root.bg-panel;
                 width: root.right-panel-width;
+
+                // Clicking empty space in the controls panel unfocuses active text inputs
+                TouchArea {
+                    clicked => { root.refocus(); }
+                }
 
                 // Resize handle on the left edge
                 Rectangle {
@@ -1470,27 +1717,27 @@ export component RecoApp inherits Window {
                             }
 
                             if root.lens-selected-camera == "left" || root.lens-selected-camera == "both": VerticalLayout {
-                                spacing: 3px;
-                                LabeledSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-left-fx; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-left-fy; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-left-cx; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-left-cy; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k1; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k2; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k3; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k4; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                spacing: 4px;
+                                NumericSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-left-fx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-left-fy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-left-cx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-left-cy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k1; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k2; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k3; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k4; decimals: 4; changed(v) => { root.changed-lens-param(); } }
                             }
 
                             if root.lens-selected-camera == "right": VerticalLayout {
-                                spacing: 3px;
-                                LabeledSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-right-fx; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-right-fy; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-right-cx; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-right-cy; decimals: 0; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k1; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k2; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k3; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                LabeledSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k4; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                spacing: 4px;
+                                NumericSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-right-fx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-right-fy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-right-cx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-right-cy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k1; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k2; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k3; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k4; decimals: 4; changed(v) => { root.changed-lens-param(); } }
                             }
 
                             Button { text: "Reset Lens"; enabled: root.lens-dirty; clicked => { root.reset-lens(); } }
@@ -1508,30 +1755,31 @@ export component RecoApp inherits Window {
                     if cal-section.expanded: VerticalLayout {
                         spacing: 8px;
 
-                        LabeledSlider {
+                        NumericSlider {
                             label: "Intersect";
                             minimum: -1.0;
                             maximum: 1.0;
                             value <=> root.cal-intersect;
-                            decimals: 3;
+                            decimals: 4;
+                            step-fraction: 0.0005;
                             changed(v) => { root.changed-cal-intersect(v); }
                         }
 
-                        LabeledSlider {
+                        NumericSlider {
                             label: "Camera axis offset";
                             minimum: -0.6;
                             maximum: 0.6;
                             value <=> root.cal-camera-axis-offset;
-                            decimals: 3;
+                            decimals: 4;
                             changed(v) => { root.changed-cal-camera-axis-offset(v); }
                         }
 
-                        LabeledSlider {
+                        NumericSlider {
                             label: "x_ty";
                             minimum: -0.1;
                             maximum: 0.1;
                             value <=> root.cal-x-ty;
-                            decimals: 3;
+                            decimals: 4;
                             changed(v) => { root.changed-cal-x-ty(v); }
                         }
 
