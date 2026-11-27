@@ -905,19 +905,20 @@ impl StitchJob {
                 log::warn!("source ended during skip at frame {skipped}/{skip_frames}");
             }
         }
-        let mut source: Box<dyn FrameSource> = if frame_ranges.len() > 1 {
+        // Always wrapped, even for one range: the wrapper also reports
+        // each frame's position on the source timeline, which time-based
+        // detector settings (field mask changes) rely on.
+        if frame_ranges.len() > 1 {
             log::info!(
                 "keep segments: {} ranges, gaps skipped during the run",
                 frame_ranges.len()
             );
-            Box::new(SegmentedSource::new(
-                Box::new(source),
-                frame_ranges.clone(),
-                skip_frames,
-            ))
-        } else {
-            Box::new(source)
-        };
+        }
+        let mut source: Box<dyn FrameSource> = Box::new(SegmentedSource::new(
+            Box::new(source),
+            frame_ranges.clone(),
+            skip_frames,
+        ));
 
         // Optional replay recording: wrap the source with a
         // decorator that writes pre-stitch frames to a stacked-video

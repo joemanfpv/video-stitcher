@@ -365,6 +365,16 @@ pub trait UnifiedDetector: Send {
     fn class_names(&self) -> Option<&[String]> {
         None
     }
+
+    /// Time, in seconds on the source timeline, of the frame the next
+    /// [`detect`](Self::detect) calls belong to. The session calls this
+    /// before detecting on each frame whose position the source reports
+    /// (see [`FrameSource::frame_position`](crate::source::FrameSource::frame_position)).
+    ///
+    /// Backends ignore it (the default); wrappers whose behaviour
+    /// depends on time (a field mask that changes during the video)
+    /// use it, and must forward it to the detectors they wrap.
+    fn set_frame_time(&mut self, _secs: f64) {}
 }
 
 /// A GPU-resident NV12 frame described by CUDA device pointers.

@@ -78,12 +78,18 @@ fn solid_frame() -> StereoFrame {
 /// Mock frame source that returns N solid-color YUV420P frame pairs.
 struct MockSource {
     remaining: u64,
+    /// When set, the position reported for the next frame
+    /// (`FrameSource::frame_position`).
+    next_position: Option<u64>,
+    last_position: Option<u64>,
 }
 
 impl MockSource {
     fn new(frame_count: u64) -> Self {
         Self {
             remaining: frame_count,
+            next_position: None,
+            last_position: None,
         }
     }
 }
@@ -104,7 +110,13 @@ impl FrameSource for MockSource {
             return Ok(None);
         }
         self.remaining -= 1;
+        self.last_position = self.next_position;
+        self.next_position = self.next_position.map(|p| p + 1);
         Ok(Some(solid_frame()))
+    }
+
+    fn frame_position(&self) -> Option<u64> {
+        self.last_position
     }
 }
 
@@ -481,4 +493,55 @@ fn compute_frame_limit_negative_fps_uses_fallback() {
     // Negative fps should also trigger the 30.0 fallback.
     let result = compute_frame_limit(Some(10.0), None, -1.0);
     assert_eq!(result, 300);
+}
+
+/// Detector that records the frame times the session reports.
+struct TimeRecorder {
+    times: Arc<Mutex<Vec<f64>>>,
+}
+
+impl UnifiedDetector for TimeRecorder {
+    fn name(&self) -> &'static str {
+        "time-recorder"
+    }
+
+    fn detect(
+        &mut self,
+        _camera: CameraId,
+        _frame: &DetectorFrame<'_>,
+    ) -> Result<Vec<Detection>, DetectorError> {
+        Ok(Vec::new())
+    }
+
+    fn set_frame_time(&mut self, secs: f64) {
+        self.times.lock().unwrap().push(secs);
+    }
+}
+
+#[test]
+#[ignore] // requires GPU
+fn frame_time_reaches_detector() {
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let detector = TimeRecorder {
+        times: Arc::clone(&times),
+    };
+    let submitted = Arc::new(AtomicU64::new(0));
+    let encoder = MockEncoder::new(Arc::clone(&submitted));
+    let mut session = build_test_session(Some(Box::new(encoder)), Some(Box::new(detector)), 1)
+        .expect("session build");
+
+    // A source positioned 90 frames (3 s at 30 fps) into the video.
+    let mut source = MockSource::new(3);
+    source.next_position = Some(90);
+    let interrupted = AtomicBool::new(false);
+    session
+        .run(&mut source, u64::MAX, &interrupted, None)
+        .expect("run");
+    session.finish().expect("finish");
+
+    let times = times.lock().unwrap().clone();
+    assert_eq!(times.len(), 3, "one report per frame: {times:?}");
+    for (t, expect) in times.iter().zip([3.0, 3.0 + 1.0 / 30.0, 3.0 + 2.0 / 30.0]) {
+        assert!((t - expect).abs() < 1e-9, "{times:?}");
+    }
 }

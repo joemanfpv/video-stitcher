@@ -423,6 +423,20 @@ pub trait FrameSource: Send {
         })
     }
 
+    /// Position, on the source's frame timeline, of the frame most
+    /// recently returned by [`next_frame`](Self::next_frame) /
+    /// [`try_next_frame`](Self::try_next_frame), when the source knows
+    /// it.
+    ///
+    /// The session turns this into the frame's time (`position / fps`)
+    /// and hands it to the detector, so time-dependent detector settings
+    /// (e.g. a field mask that changes at half-time) follow the video
+    /// rather than the wall clock, across trims, cuts and lookahead.
+    /// Decorators must forward it. Default: unknown.
+    fn frame_position(&self) -> Option<u64> {
+        None
+    }
+
     /// Total number of frames in the source, if known.
     ///
     /// File-based sources should return the frame count from container metadata.

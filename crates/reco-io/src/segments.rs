@@ -192,6 +192,8 @@ pub struct SegmentedSource {
     current: usize,
     /// Set once the last range is done or the inner source ended.
     done: bool,
+    /// Position of the frame most recently yielded.
+    last_position: Option<u64>,
 }
 
 impl SegmentedSource {
@@ -214,6 +216,7 @@ impl SegmentedSource {
             position,
             current: 0,
             done,
+            last_position: None,
         }
     }
 
@@ -272,6 +275,7 @@ impl SegmentedSource {
         };
         match frame {
             Some(f) => {
+                self.last_position = Some(self.position);
                 self.position += 1;
                 Ok(Some(f))
             }
@@ -333,6 +337,10 @@ impl FrameSource for SegmentedSource {
 
     fn is_exhausted(&self) -> bool {
         self.done || self.inner.is_exhausted()
+    }
+
+    fn frame_position(&self) -> Option<u64> {
+        self.last_position
     }
 
     fn start_decoding(&mut self) {
@@ -456,6 +464,19 @@ mod tests {
             StereoFrame::Yuv420p(pair) => u64::from(pair.left.y[0]),
             _ => panic!("unexpected frame variant"),
         }
+    }
+
+    #[test]
+    fn reports_the_position_of_each_yielded_frame() {
+        let inner = Box::new(Counting { len: 20, next: 0 });
+        let mut src = SegmentedSource::new(inner, vec![2..4, 7..9], 0);
+        assert_eq!(src.frame_position(), None);
+        let mut seen = Vec::new();
+        while let Some(f) = src.next_frame().unwrap() {
+            assert_eq!(src.frame_position(), Some(frame_index(&f)));
+            seen.push(src.frame_position().unwrap());
+        }
+        assert_eq!(seen, vec![2, 3, 7, 8]);
     }
 
     fn collect(src: &mut SegmentedSource) -> Vec<u64> {

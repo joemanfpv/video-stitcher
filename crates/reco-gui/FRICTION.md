@@ -87,3 +87,17 @@ discontinuity and the session has no reset hook. Needs a
 discontinuity marker on frames (or a `StitchSession::reset_tracking()`
 the segmented source can trigger) that clears director/smoother state
 and flushes lookahead.
+
+### N22. Detectors can't tell which point in the video a frame is from
+
+**Impact**: Medium. **Status**: addressed alongside field-mask changes.
+A field mask that changes partway through a match (camera moved at
+half-time) has to switch at a video time, but detectors only ever saw
+pixels, and the session's only clock was time since the export started -
+wrong after a trimmed start, across cuts, and ahead of the playhead with
+lookahead. Counting `detect()` calls in a wrapper breaks for the same
+reasons. Resolved in reco-core with `FrameSource::frame_position()`
+(reported by reco-io's `SegmentedSource`, which `StitchJob` now always
+uses) and `UnifiedDetector::set_frame_time()`, which the session calls
+before detecting on each frame. Sources that don't report a position
+(live cameras) leave detectors on their earliest setting.

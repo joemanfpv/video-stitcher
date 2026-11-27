@@ -70,6 +70,14 @@ impl DetectionPipeline {
         self.detector = Some(detector);
     }
 
+    /// Tell the detector the source time of the frame about to be
+    /// detected (see [`UnifiedDetector::set_frame_time`]).
+    pub fn set_frame_time(&mut self, secs: f64) {
+        if let Some(detector) = self.detector.as_mut() {
+            detector.set_frame_time(secs);
+        }
+    }
+
     /// Set the detection interval (run detection every N frames).
     ///
     /// Clamped to a minimum of 1 (every frame).

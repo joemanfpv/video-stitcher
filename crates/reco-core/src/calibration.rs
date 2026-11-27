@@ -226,7 +226,7 @@ pub struct PlaneLayout {
 ///     "right": [[0.63, 0.85], [0.78, 0.68], [0.55, 0.60]]
 /// }
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FieldRoi {
     /// Polygon vertices for the left camera, in normalized `[0,1]` coordinates.
     #[serde(default)]
@@ -234,6 +234,39 @@ pub struct FieldRoi {
     /// Polygon vertices for the right camera, in normalized `[0,1]` coordinates.
     #[serde(default)]
     pub right: Vec<[f64; 2]>,
+}
+
+/// A field mask that takes effect partway through a video, e.g. after
+/// the camera was moved at half-time.
+///
+/// A list of these is a schedule: each mask applies from its
+/// `start_secs` until the next one starts, and the earliest also covers
+/// the time before it (see [`active_field_roi`]).
+///
+/// ```json
+/// { "start_secs": 1830.0, "left": [[0.1, 0.9], ...], "right": [...] }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldRoiChange {
+    /// Seconds on the source timeline from which this mask applies.
+    pub start_secs: f64,
+    /// The mask itself.
+    #[serde(flatten)]
+    pub roi: FieldRoi,
+}
+
+/// The mask in effect at `secs` in a schedule sorted by `start_secs`:
+/// the last one starting at or before `secs`, or the first one when
+/// `secs` is before all of them. `None` for an empty schedule.
+pub fn active_field_roi(changes: &[FieldRoiChange], secs: f64) -> Option<(usize, &FieldRoi)> {
+    if changes.is_empty() {
+        return None;
+    }
+    let idx = changes
+        .iter()
+        .rposition(|c| c.start_secs <= secs)
+        .unwrap_or(0);
+    Some((idx, &changes[idx].roi))
 }
 
 /// Complete calibration data for a stereo match.
@@ -618,6 +651,35 @@ fn validate_layout(l: &PlaneLayout) -> Result<(), CalibrationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_field_roi_follows_the_schedule() {
+        let mask = |x: f64| FieldRoi {
+            left: vec![[x, 0.0]],
+            right: Vec::new(),
+        };
+        let changes = vec![
+            FieldRoiChange {
+                start_secs: 60.0,
+                roi: mask(0.1),
+            },
+            FieldRoiChange {
+                start_secs: 1800.0,
+                roi: mask(0.2),
+            },
+        ];
+        // Before the first change the first mask applies.
+        assert_eq!(active_field_roi(&changes, 0.0).unwrap().0, 0);
+        assert_eq!(active_field_roi(&changes, 1799.9).unwrap().0, 0);
+        assert_eq!(active_field_roi(&changes, 1800.0).unwrap().0, 1);
+        assert_eq!(active_field_roi(&[], 5.0), None);
+        // Serialized flat: start_secs next to left/right.
+        let json = serde_json::to_value(&changes[1]).unwrap();
+        assert_eq!(json["start_secs"], 1800.0);
+        assert_eq!(json["left"][0][0], 0.2);
+        let back: FieldRoiChange = serde_json::from_value(json).unwrap();
+        assert_eq!(back, changes[1]);
+    }
 
     #[test]
     fn parse_v1_calibration_json() {

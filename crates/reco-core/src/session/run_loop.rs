@@ -367,6 +367,7 @@ impl StitchSession {
             };
             let decode_time = frame_t0.elapsed();
             let elapsed = start.elapsed();
+            session.note_frame_position(source);
 
             // Stage GPU frames to persistent slots BEFORE detection,
             // so detection can use the staged textures.
@@ -537,6 +538,17 @@ impl StitchSession {
         Ok(self.frame_count)
     }
 
+    /// Pass the source time of the frame just pulled from `source` to the
+    /// detector, when the source reports its position.
+    fn note_frame_position(&mut self, source: &dyn FrameSource) {
+        let fps = source.info().fps;
+        if let Some(position) = source.frame_position()
+            && fps > 0.0
+        {
+            self.detection.set_frame_time(position as f64 / fps);
+        }
+    }
+
     /// Standard frame loop. Handles CPU-resident and GPU-resident
     /// frames transparently via [`process_frame_any`](Self::process_frame_any).
     fn run_immediate(
@@ -564,6 +576,7 @@ impl StitchSession {
                 }
             };
             let decode_time = frame_t0.elapsed();
+            self.note_frame_position(source);
 
             if let Some(sink) = self.event_sink.as_deref_mut() {
                 sink.emit(crate::detect::pipeline_event::PipelineEvent::FrameStart {

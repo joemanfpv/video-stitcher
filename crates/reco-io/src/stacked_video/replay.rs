@@ -177,6 +177,10 @@ impl FrameSource for ReplayRecordingSource {
         self.inner.is_gpu_resident()
     }
 
+    fn frame_position(&self) -> Option<u64> {
+        self.inner.frame_position()
+    }
+
     fn gpu_pixel_format(&self) -> reco_core::render::renderer::GpuPixelFormat {
         self.inner.gpu_pixel_format()
     }
