@@ -9,7 +9,10 @@
 //!
 //! Each frame's detections pass through:
 //!
-//! 1. **Class filter** — only the tracker's `class_id` survives.
+//! 1. **Class filter** — only the tracker's `class_id` survives, plus
+//!    the optional continuation class
+//!    ([`with_continuation_class`](BallTracker::with_continuation_class),
+//!    e.g. a ball outside the field mask).
 //! 2. **Position required** — detections whose
 //!    [`MappedDetection::position`] is `None` (failed panorama
 //!    projection) are dropped.
@@ -19,6 +22,12 @@
 //!    one player in panorama yaw/pitch space to survive. When no
 //!    players have been supplied (no player provider attached, or a
 //!    ball-only model), the filter is a no-op.
+//!
+//!    Detections of the continuation class, and detections that fail
+//!    the player anchor (a ball high in the air), are not dropped but
+//!    marked *weak*: they may only continue an existing track (while
+//!    tracking or coasting), never start one, and only when no strong
+//!    candidate is within the jump gate.
 //! 4. **Nearest-to-last with max-jump** — among survivors, pick the
 //!    one whose panorama position is closest to the last accepted
 //!    tracked position, provided the jump is below `max_jump_rad`.
@@ -73,6 +82,8 @@ pub const DEFAULT_PLAYER_ANCHOR_RAD: f32 = 0.20;
 /// and hand to the session as a `Box<dyn Tracker>`.
 pub struct BallTracker {
     class_id: u16,
+    /// Class accepted only to continue a track (see module docs).
+    continuation_class: Option<u16>,
     coaster: Coaster,
     last: Option<LastKnown>,
     max_jump_rad: f32,
@@ -100,6 +111,7 @@ impl BallTracker {
     pub fn new(class_id: u16) -> Self {
         Self {
             class_id,
+            continuation_class: None,
             coaster: Coaster::new(DEFAULT_COAST_FRAMES),
             last: None,
             max_jump_rad: DEFAULT_MAX_JUMP_RAD,
@@ -118,6 +130,15 @@ impl BallTracker {
     /// yaw/pitch coordinate system is camera-agnostic.
     pub fn with_max_jump_rad(mut self, rad: f32) -> Self {
         self.max_jump_rad = rad.max(0.0);
+        self
+    }
+
+    /// Also accept detections of `class_id` (e.g. the ball outside the
+    /// field mask), but only to continue an existing track: they never
+    /// start one, and lose to any regular candidate within the jump
+    /// gate. The tracked entity keeps this tracker's own class.
+    pub fn with_continuation_class(mut self, class_id: u16) -> Self {
+        self.continuation_class = Some(class_id);
         self
     }
 
@@ -173,6 +194,15 @@ impl BallTracker {
         }
     }
 
+    /// The best-scoring candidate within the jump gate.
+    fn pick<'a>(&self, cands: &[&'a MappedDetection]) -> Option<&'a MappedDetection> {
+        cands
+            .iter()
+            .filter_map(|d| self.score(d).map(|s| (s, *d)))
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(_, d)| d)
+    }
+
     /// Decide whether this detection survives the player-anchor gate.
     fn passes_player_anchor(&self, pos_yaw: f32, pos_pitch: f32) -> bool {
         if self.current_players.is_empty() {
@@ -188,10 +218,13 @@ impl BallTracker {
 
 impl Tracker for BallTracker {
     fn update(&mut self, detections: &[MappedDetection], timestamp_ms: f64) -> Vec<TrackedEntity> {
-        // Step 1-4: filter candidates down to survivors.
+        // Step 1-4: filter candidates down to survivors. Weak ones may
+        // only continue a track.
         let mut survivors: Vec<&MappedDetection> = Vec::with_capacity(detections.len());
+        let mut weak: Vec<&MappedDetection> = Vec::new();
         for det in detections {
-            if det.class_id != self.class_id {
+            let continuation = self.continuation_class == Some(det.class_id);
+            if det.class_id != self.class_id && !continuation {
                 continue;
             }
             let Some(pos) = det.position else {
@@ -202,24 +235,25 @@ impl Tracker for BallTracker {
                 );
                 continue;
             };
-            if !self.passes_player_anchor(pos.yaw, pos.pitch) {
-                log::trace!(
-                    "BallTracker: drop off-player — yaw={:.3} pitch={:.3} nearest player > {:.3}rad",
-                    pos.yaw,
-                    pos.pitch,
-                    self.player_anchor_max_rad
-                );
+            if continuation || !self.passes_player_anchor(pos.yaw, pos.pitch) {
+                if self.last.is_some() {
+                    weak.push(det);
+                } else {
+                    log::trace!(
+                        "BallTracker: drop — outside field or off-player, no track to continue \
+                         (yaw={:.3} pitch={:.3})",
+                        pos.yaw,
+                        pos.pitch
+                    );
+                }
                 continue;
             }
             survivors.push(det);
         }
 
-        // Step 5: nearest-to-last selection.
-        let best: Option<&MappedDetection> = survivors
-            .iter()
-            .filter_map(|d| self.score(d).map(|s| (s, *d)))
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(_, d)| d);
+        // Step 5: nearest-to-last selection; weak candidates only when
+        // no regular one passes the jump gate.
+        let best: Option<&MappedDetection> = self.pick(&survivors).or_else(|| self.pick(&weak));
 
         // Step 6: lifecycle.
         if let Some(det) = best {
@@ -569,5 +603,73 @@ mod tests {
             "expected near, got {}",
             out[0].yaw
         );
+    }
+
+    fn outside(yaw: f32, conf: f32) -> MappedDetection {
+        MappedDetection {
+            class_id: 2,
+            ..det(CameraId::Left, yaw, 0.0, conf, 0.5, 0.5)
+        }
+    }
+
+    #[test]
+    fn continuation_class_never_starts_a_track() {
+        let mut t = BallTracker::new(0).with_continuation_class(2);
+        assert!(t.update(&[outside(0.0, 0.9)], 0.0).is_empty());
+    }
+
+    #[test]
+    fn continuation_class_continues_a_track_out_of_the_field() {
+        let mut t = BallTracker::new(0)
+            .with_continuation_class(2)
+            .with_max_jump_rad(0.3);
+        t.update(&[det(CameraId::Left, 0.0, 0.0, 0.9, 0.5, 0.5)], 0.0);
+        let out = t.update(&[outside(0.1, 0.6)], 33.0);
+        assert_eq!(out[0].state, TrackState::Tracking);
+        assert_eq!(out[0].class_id, 0, "keeps the ball class");
+        assert!((out[0].yaw - 0.1).abs() < 1e-6);
+        // Beyond the jump gate it is ignored (coasting instead).
+        let out = t.update(&[outside(0.9, 0.9)], 66.0);
+        assert_eq!(out[0].state, TrackState::Coasting);
+    }
+
+    #[test]
+    fn regular_candidate_beats_continuation_candidate() {
+        let mut t = BallTracker::new(0)
+            .with_continuation_class(2)
+            .with_max_jump_rad(0.5);
+        t.update(&[det(CameraId::Left, 0.0, 0.0, 0.9, 0.5, 0.5)], 0.0);
+        // The outside one is closer, but a regular one is in the gate.
+        let regular = det(CameraId::Left, 0.3, 0.0, 0.5, 0.5, 0.5);
+        let out = t.update(&[outside(0.05, 0.9), regular], 33.0);
+        assert!((out[0].yaw - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn off_player_ball_continues_but_does_not_start_a_track() {
+        let player = TrackedEntity {
+            id: 1,
+            class_id: 1,
+            yaw: 0.0,
+            pitch: 0.0,
+            confidence: 0.9,
+            state: TrackState::Tracking,
+            age_frames: 5,
+            origin: CameraId::Left,
+        };
+        let mut t = BallTracker::new(0)
+            .with_player_anchor_rad(0.1)
+            .with_max_jump_rad(0.5);
+        t.set_players(&[player]);
+        // 0.3 rad from the only player: cannot start a track.
+        assert!(
+            t.update(&[det(CameraId::Left, 0.3, 0.0, 0.9, 0.5, 0.5)], 0.0)
+                .is_empty()
+        );
+        // Start next to the player, then the ball goes up and away.
+        t.update(&[det(CameraId::Left, 0.05, 0.0, 0.9, 0.5, 0.5)], 33.0);
+        let out = t.update(&[det(CameraId::Left, 0.3, -0.1, 0.9, 0.5, 0.5)], 66.0);
+        assert_eq!(out[0].state, TrackState::Tracking);
+        assert!((out[0].yaw - 0.3).abs() < 1e-6);
     }
 }

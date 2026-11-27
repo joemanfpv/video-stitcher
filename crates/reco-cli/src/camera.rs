@@ -37,6 +37,8 @@ pub struct CameraRunConfig<'a> {
     pub capture_fps: u32,
     pub model_path: Option<&'a str>,
     pub detection_interval: u64,
+    /// Player model and per-class confidence (`--player-model`, ...).
+    pub detection: &'a crate::DetectionArgs,
     pub quality_value: Option<u8>,
     pub preset: Option<String>,
     /// Output container (`mp4` / `fmp4` / `mkv`). None -> `mp4`.
@@ -87,6 +89,7 @@ pub fn run_camera(
         capture_fps,
         model_path,
         detection_interval,
+        detection,
         quality_value,
         preset,
         container,
@@ -174,9 +177,11 @@ pub fn run_camera(
             model_path.unwrap_or("")
         };
         if !effective_model.is_empty() || tracking_mode == reco_autocam::TrackingMode::Sweep {
-            let autocam_config = reco_autocam::AutocamConfig::new(effective_model)
-                .with_tracking_mode(tracking_mode)
-                .with_detection_interval(detection_interval);
+            let autocam_config = detection.apply(
+                reco_autocam::AutocamConfig::new(effective_model)
+                    .with_tracking_mode(tracking_mode)
+                    .with_detection_interval(detection_interval),
+            );
             let autocam_config = if let Some(roi) = field_roi.as_ref() {
                 autocam_config.with_field_roi(roi.clone())
             } else {
@@ -199,7 +204,7 @@ pub fn run_camera(
         }
     }
     #[cfg(not(feature = "autocam"))]
-    if model_path.is_some() {
+    if model_path.is_some() || detection.player_model.is_some() {
         log::warn!("--model specified but autocam feature is disabled");
     }
 

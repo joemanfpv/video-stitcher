@@ -84,4 +84,8 @@ impl UnifiedDetector for WgpuPreprocessingDetector {
     fn class_names(&self) -> Option<&[String]> {
         self.inner.class_names()
     }
+
+    fn set_frame_time(&mut self, secs: f64) {
+        self.inner.set_frame_time(secs);
+    }
 }

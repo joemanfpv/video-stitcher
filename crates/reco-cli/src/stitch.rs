@@ -35,6 +35,8 @@ pub struct StitchArgs<'a> {
     pub sync_offset: i64,
     pub model_path: Option<&'a str>,
     pub detection_interval: u64,
+    /// Player model and per-class confidence (`--player-model`, ...).
+    pub detection: &'a crate::DetectionArgs,
     pub lookahead: f64,
     pub tracking_mode: &'a str,
     pub quality_value: Option<u8>,
@@ -69,6 +71,35 @@ pub struct StitchArgs<'a> {
     pub panner_config_path: Option<&'a str>,
     /// Named panner preset (base config); JSON overlays on top.
     pub panner_preset: Option<&'a str>,
+    /// Field mask schedule JSON (`--field-masks`).
+    pub field_masks_path: Option<&'a str>,
+}
+
+/// Read a `--field-masks` file: a JSON list of mask changes, or a GUI
+/// edit file whose `field_masks` are used. Sorted by start time.
+pub fn load_field_masks(path: &str) -> anyhow::Result<Vec<reco_core::calibration::FieldRoiChange>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("reading field masks {path}: {e}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| anyhow::anyhow!("parsing field masks {path}: {e}"))?;
+    let list = match value {
+        serde_json::Value::Object(mut obj) => obj
+            .remove("field_masks")
+            .ok_or_else(|| anyhow::anyhow!("{path} has no \"field_masks\" list"))?,
+        other => other,
+    };
+    let mut masks: Vec<reco_core::calibration::FieldRoiChange> =
+        serde_json::from_value(list).map_err(|e| anyhow::anyhow!("field masks in {path}: {e}"))?;
+    anyhow::ensure!(!masks.is_empty(), "{path} lists no field masks");
+    anyhow::ensure!(
+        masks
+            .iter()
+            .all(|m| m.start_secs.is_finite() && m.start_secs >= 0.0),
+        "{path}: every start_secs must be a time >= 0"
+    );
+    masks.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    Ok(masks)
 }
 
 /// Run the stitch subcommand.
@@ -86,6 +117,11 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         && let Some(model_path) = args.model_path
     {
         reco_autocam::validate_model_path(Path::new(model_path))?;
+        if args.tracking_mode == "field"
+            && let Some(p) = &args.detection.player_model
+        {
+            reco_autocam::validate_model_path(Path::new(p))?;
+        }
     }
 
     let progress = crate::helpers::ProgressReporter::new(30);
@@ -97,6 +133,15 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     let cal = reco_core::calibration::MatchCalibration::from_file(Path::new(args.calibration))?;
     #[cfg_attr(not(feature = "autocam"), allow(unused_variables))]
     let field_roi = cal.field_roi.clone();
+    #[cfg_attr(not(feature = "autocam"), allow(unused_variables))]
+    let field_masks = match args.field_masks_path {
+        Some(p) => {
+            let masks = load_field_masks(p)?;
+            log::info!("{} field mask(s) from {p}", masks.len());
+            masks
+        }
+        None => Vec::new(),
+    };
 
     // Accept `a.mp4;b.mp4;c.mp4` to chain segments via the concat demuxer
     // (mirrors the GUI's multi-segment selection). A single path stays Single.
@@ -264,6 +309,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     {
         let model_path = model_path.to_owned();
         let interval = args.detection_interval;
+        let detection = args.detection.clone();
         let mode_str = args.tracking_mode.to_owned();
         let allow_fallback = args.allow_no_tracking;
         let tracking_failed = Arc::clone(&tracking_failed);
@@ -317,17 +363,17 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             };
             let is_10bit =
                 source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
-            let mut autocam_config = reco_autocam::AutocamConfig::new(&model_path)
-                .with_tracking_mode(mode)
-                .with_detection_interval(interval)
-                .with_10bit(is_10bit);
-            if mode == reco_autocam::TrackingMode::Ball {
-                autocam_config.confidence_threshold = Some(0.25);
-            }
+            let mut autocam_config = detection.apply(
+                reco_autocam::AutocamConfig::new(&model_path)
+                    .with_tracking_mode(mode)
+                    .with_detection_interval(interval)
+                    .with_10bit(is_10bit),
+            );
             if let Some(ref cfg) = panner_cfg {
                 autocam_config.field_panner_config = Some(cfg.clone());
             }
-            let autocam_config = if let Some(roi) = field_roi {
+            let autocam_config = autocam_config.with_field_roi_changes(field_masks.clone());
+            let autocam_config = if let Some(roi) = field_roi.clone() {
                 autocam_config.with_field_roi(roi)
             } else {
                 autocam_config

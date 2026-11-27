@@ -352,11 +352,7 @@ pub fn run_export(
                 .with_detection_interval(ac.detection_interval as u64)
                 .with_10bit(is_10bit);
             autocam_config.field_panner_config = Some(panner_cfg);
-            // Ball-only models need a higher floor than the 0.10 field
-            // default (matches the CLI's ball-mode override).
-            if mode == reco_autocam::TrackingMode::Ball {
-                autocam_config.confidence_threshold = Some(0.25);
-            }
+            // Ball mode's higher confidence floor is reco-autocam's default.
             let autocam_config = if let Some(roi) = field_roi.as_ref() {
                 autocam_config.with_field_roi(roi.clone())
             } else {

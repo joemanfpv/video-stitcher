@@ -16,6 +16,21 @@
 //!   the sideline whose feet are just inside the boundary but whose
 //!   body is mostly outside gets rejected.
 //! - [`RoiAnchor::Top`] is the upside-down mirror of `Bottom`.
+//! - [`RoiAnchor::Feet`] tests only the feet (bottom center). Players
+//!   on the far touchline stand inside the field while their bodies
+//!   rise above its outline in the image; this keeps them.
+//!
+//! Every test allows an edge tolerance
+//! ([`with_edge_tolerance`](RoiFilteredDetector::with_edge_tolerance)):
+//! a point that far outside the outline still counts as inside, for
+//! masks drawn slightly tight.
+//!
+//! Optionally one class (the ball) is not dropped outside the field
+//! but re-labelled ([`with_outside_class`](RoiFilteredDetector::with_outside_class))
+//! while it is within a band around the field: above it (a high ball
+//! on the far side) or just beside it (a throw-in). The ball tracker
+//! uses that class only to continue a track, never to start one, so a
+//! spare ball by the sideline cannot take over.
 //!
 //! One decorator covers every residency (CPU / CUDA / Metal) because
 //! [`UnifiedDetector`] dispatches internally on the
@@ -23,7 +38,7 @@
 
 use std::collections::HashMap;
 
-use reco_core::calibration::FieldRoi;
+use reco_core::calibration::{FieldRoi, FieldRoiChange, active_field_roi};
 use reco_core::detect::detector::{
     CameraId, Detection, DetectorError, DetectorFrame, UnifiedDetector,
 };
@@ -43,6 +58,92 @@ pub enum RoiAnchor {
     /// Mirror of [`Bottom`](RoiAnchor::Bottom) for upside-down
     /// captures or ceiling-mounted cameras.
     Top,
+    /// Sample only the feet `(center_x, center_y + height/2)`: a player
+    /// standing on the field counts however much of the body is above
+    /// the field outline.
+    Feet,
+}
+
+/// The zone around the field where a re-labelled class is kept (see
+/// [`RoiFilteredDetector::with_outside_class`]). Fractions of the
+/// camera frame, in the same normalized coordinates as the polygon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutsideBand {
+    /// How far above the field outline (towards the top of the image)
+    /// a point may be: a ball in the air above the far half.
+    pub above: f64,
+    /// How far from the outline in any direction a point may be: a
+    /// throw-in, or a ball just over a touchline.
+    pub around: f64,
+}
+
+impl Default for OutsideBand {
+    /// 15% of the frame height above the field, 5% around it.
+    fn default() -> Self {
+        Self {
+            above: 0.15,
+            around: 0.05,
+        }
+    }
+}
+
+/// Re-label `from` detections outside the field (but within `band`)
+/// as `to` instead of dropping them.
+#[derive(Debug, Clone, Copy)]
+struct OutsideRelabel {
+    from: u16,
+    to: u16,
+    band: OutsideBand,
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+fn dist_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (cx, cy) = (a[0] + t * dx - p[0], a[1] + t * dy - p[1]);
+    (cx * cx + cy * cy).sqrt()
+}
+
+/// Distance from `p` to the polygon's outline.
+fn dist_to_outline(p: [f64; 2], polygon: &[[f64; 2]]) -> f64 {
+    let n = polygon.len();
+    (0..n)
+        .map(|i| dist_to_segment(p, polygon[i], polygon[(i + 1) % n]))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Inside the polygon, or within `tolerance` of its outline.
+fn inside_or_near(p: [f64; 2], polygon: &[[f64; 2]], tolerance: f64) -> bool {
+    point_in_polygon(p, polygon) || (tolerance > 0.0 && dist_to_outline(p, polygon) <= tolerance)
+}
+
+/// Whether segments `p1`-`p2` and `q1`-`q2` cross or touch.
+fn segments_intersect(p1: [f64; 2], p2: [f64; 2], q1: [f64; 2], q2: [f64; 2]) -> bool {
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let (d1, d2) = (cross(q1, q2, p1), cross(q1, q2, p2));
+    let (d3, d4) = (cross(p1, p2, q1), cross(p1, p2, q2));
+    (d1 * d2 <= 0.0) && (d3 * d4 <= 0.0)
+}
+
+/// Whether `p` lies in `band` around the polygon: near its outline, or
+/// above it (straight down from `p`, within `band.above`, is the field).
+fn in_band(p: [f64; 2], polygon: &[[f64; 2]], band: OutsideBand) -> bool {
+    if inside_or_near(p, polygon, band.around) {
+        return true;
+    }
+    if band.above <= 0.0 {
+        return false;
+    }
+    let below = [p[0], p[1] + band.above];
+    let n = polygon.len();
+    (0..n).any(|i| segments_intersect(p, below, polygon[i], polygon[(i + 1) % n]))
 }
 
 impl RoiAnchor {
@@ -50,48 +151,69 @@ impl RoiAnchor {
     /// `polygon`. A polygon with fewer than 3 vertices is treated as
     /// "no filter" by the caller; this method does not re-check that
     /// case.
-    fn passes(self, d: &Detection, polygon: &[[f64; 2]]) -> bool {
+    fn passes(self, d: &Detection, polygon: &[[f64; 2]], tolerance: f64) -> bool {
         let cx = d.center_x as f64;
         let cy = d.center_y as f64;
         let half_h = (d.height as f64) * 0.5;
         let quarter_h = (d.height as f64) * 0.25;
+        let inside = |p: [f64; 2]| inside_or_near(p, polygon, tolerance);
         match self {
-            RoiAnchor::Center => point_in_polygon([cx, cy], polygon),
-            RoiAnchor::Bottom => {
-                point_in_polygon([cx, cy + half_h], polygon)
-                    && point_in_polygon([cx, cy + quarter_h], polygon)
-            }
-            RoiAnchor::Top => {
-                point_in_polygon([cx, cy - half_h], polygon)
-                    && point_in_polygon([cx, cy - quarter_h], polygon)
-            }
+            RoiAnchor::Center => inside([cx, cy]),
+            RoiAnchor::Bottom => inside([cx, cy + half_h]) && inside([cx, cy + quarter_h]),
+            RoiAnchor::Top => inside([cx, cy - half_h]) && inside([cx, cy - quarter_h]),
+            RoiAnchor::Feet => inside([cx, cy + half_h]),
+        }
+    }
+
+    /// The point this anchor tests first, used for the outside band.
+    fn point(self, d: &Detection) -> [f64; 2] {
+        let (cx, cy, half_h) = (d.center_x as f64, d.center_y as f64, d.height as f64 * 0.5);
+        match self {
+            RoiAnchor::Center => [cx, cy],
+            RoiAnchor::Bottom | RoiAnchor::Feet => [cx, cy + half_h],
+            RoiAnchor::Top => [cx, cy - half_h],
         }
     }
 }
 
-/// Filter detections by field ROI polygon using a per-class anchor
-/// policy. Classes without an explicit entry use `default_anchor`.
-fn filter_by_roi(
-    detections: Vec<Detection>,
-    roi: &FieldRoi,
-    class_anchors: &HashMap<u16, RoiAnchor>,
+/// How detections are tested against the mask.
+#[derive(Debug, Clone, Default)]
+struct Policy {
+    class_anchors: HashMap<u16, RoiAnchor>,
     default_anchor: RoiAnchor,
-) -> Vec<Detection> {
+    /// Allowance outside the outline, normalized frame units.
+    tolerance: f64,
+    outside: Option<OutsideRelabel>,
+}
+
+/// Filter detections by field ROI polygon using a per-class anchor
+/// policy. Classes without an explicit entry use the default anchor.
+fn filter_by_roi(detections: Vec<Detection>, roi: &FieldRoi, policy: &Policy) -> Vec<Detection> {
     detections
         .into_iter()
-        .filter(|d| {
+        .filter_map(|mut d| {
             let polygon = match d.camera {
                 CameraId::Left => &roi.left,
                 CameraId::Right => &roi.right,
             };
             if polygon.len() < 3 {
-                return true;
+                return Some(d);
             }
-            let anchor = class_anchors
+            let anchor = policy
+                .class_anchors
                 .get(&d.class_id)
                 .copied()
-                .unwrap_or(default_anchor);
-            anchor.passes(d, polygon)
+                .unwrap_or(policy.default_anchor);
+            if anchor.passes(&d, polygon, policy.tolerance) {
+                return Some(d);
+            }
+            match policy.outside {
+                Some(o) if o.from == d.class_id && in_band(anchor.point(&d), polygon, o.band) => {
+                    d.class_id = o.to;
+                    Some(d)
+                }
+                _ => None,
+            }
         })
         .collect()
 }
@@ -119,9 +241,13 @@ fn filter_by_roi(
 /// to log consumers.
 pub struct RoiFilteredDetector {
     inner: Box<dyn UnifiedDetector>,
-    roi: FieldRoi,
-    class_anchors: HashMap<u16, RoiAnchor>,
-    default_anchor: RoiAnchor,
+    /// Mask schedule, sorted by start time; one entry for a fixed mask.
+    schedule: Vec<FieldRoiChange>,
+    /// Index into `schedule` of the mask in effect.
+    active: usize,
+    policy: Policy,
+    /// Inner class names, extended with the outside class's name.
+    names: Option<Vec<String>>,
 }
 
 impl RoiFilteredDetector {
@@ -129,24 +255,85 @@ impl RoiFilteredDetector {
     /// classes default to [`RoiAnchor::Center`] until
     /// [`with_class_anchor`](Self::with_class_anchor) overrides them.
     pub fn new(inner: Box<dyn UnifiedDetector>, roi: FieldRoi) -> Self {
-        Self {
+        Self::scheduled(
             inner,
-            roi,
-            class_anchors: HashMap::new(),
-            default_anchor: RoiAnchor::Center,
+            vec![FieldRoiChange {
+                start_secs: 0.0,
+                roi,
+            }],
+        )
+    }
+
+    /// Wrap `inner` with masks that change during the video. Each
+    /// applies from its `start_secs` (the earliest also before it); the
+    /// mask switches as the session reports frame times through
+    /// [`UnifiedDetector::set_frame_time`]. Until a time is reported
+    /// the earliest mask is used. `schedule` must not be empty.
+    pub fn scheduled(inner: Box<dyn UnifiedDetector>, mut schedule: Vec<FieldRoiChange>) -> Self {
+        assert!(
+            !schedule.is_empty(),
+            "RoiFilteredDetector needs at least one mask"
+        );
+        schedule.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        Self {
+            names: inner.class_names().map(<[String]>::to_vec),
+            inner,
+            schedule,
+            active: 0,
+            policy: Policy::default(),
         }
+    }
+
+    /// Index of the mask currently in effect.
+    pub fn active_mask(&self) -> usize {
+        self.active
     }
 
     /// Override the anchor for a specific class id. Chainable.
     pub fn with_class_anchor(mut self, class_id: u16, anchor: RoiAnchor) -> Self {
-        self.class_anchors.insert(class_id, anchor);
+        self.policy.class_anchors.insert(class_id, anchor);
+        self
+    }
+
+    /// Count points up to `tolerance` outside the outline as inside
+    /// (normalized frame units, e.g. `0.01` = 1% of the frame), for a
+    /// mask drawn slightly tight. Default 0. Chainable.
+    pub fn with_edge_tolerance(mut self, tolerance: f64) -> Self {
+        self.policy.tolerance = if tolerance.is_finite() {
+            tolerance.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Keep `from` detections that fall outside the field but within
+    /// `band` around it, re-labelled as class `to` (named `to_name`),
+    /// instead of dropping them. Meant for the ball: the tracker can
+    /// follow it out of the field without starting a track there.
+    /// Chainable.
+    pub fn with_outside_class(
+        mut self,
+        from: u16,
+        to: u16,
+        to_name: &str,
+        band: OutsideBand,
+    ) -> Self {
+        self.policy.outside = Some(OutsideRelabel { from, to, band });
+        if let Some(names) = self.names.as_mut() {
+            let idx = to as usize;
+            if names.len() <= idx {
+                names.resize(idx + 1, String::new());
+            }
+            names[idx] = to_name.to_string();
+        }
         self
     }
 
     /// Override the default anchor for classes without an explicit
     /// [`with_class_anchor`](Self::with_class_anchor) entry. Chainable.
     pub fn with_default_anchor(mut self, anchor: RoiAnchor) -> Self {
-        self.default_anchor = anchor;
+        self.policy.default_anchor = anchor;
         self
     }
 }
@@ -164,14 +351,28 @@ impl UnifiedDetector for RoiFilteredDetector {
         let detections = self.inner.detect(camera, frame)?;
         Ok(filter_by_roi(
             detections,
-            &self.roi,
-            &self.class_anchors,
-            self.default_anchor,
+            &self.schedule[self.active].roi,
+            &self.policy,
         ))
     }
 
     fn class_names(&self) -> Option<&[String]> {
-        self.inner.class_names()
+        self.names.as_deref()
+    }
+
+    fn set_frame_time(&mut self, secs: f64) {
+        if let Some((idx, _)) = active_field_roi(&self.schedule, secs)
+            && idx != self.active
+        {
+            log::info!(
+                "Field mask {} of {} in effect from {:.1}s",
+                idx + 1,
+                self.schedule.len(),
+                secs
+            );
+            self.active = idx;
+        }
+        self.inner.set_frame_time(secs);
     }
 }
 
@@ -219,7 +420,13 @@ mod tests {
     }
 
     fn filter(dets: Vec<Detection>, roi: &FieldRoi) -> Vec<Detection> {
-        filter_by_roi(dets, roi, &HashMap::new(), RoiAnchor::Center)
+        filter_by_roi(dets, roi, &Policy::default())
+    }
+
+    fn policy(class_id: u16, anchor: RoiAnchor) -> Policy {
+        let mut p = Policy::default();
+        p.class_anchors.insert(class_id, anchor);
+        p
     }
 
     #[test]
@@ -296,9 +503,8 @@ mod tests {
         // Bottom anchor: feet at y=0.85 outside -> rejected.
         let roi = small_roi();
         let player = make_detection_class(CameraId::Left, 1, 0.5, 0.7, 0.1, 0.3);
-        let mut anchors = HashMap::new();
-        anchors.insert(1u16, RoiAnchor::Bottom);
-        let filtered = filter_by_roi(vec![player], &roi, &anchors, RoiAnchor::Center);
+        let anchors = policy(1, RoiAnchor::Bottom);
+        let filtered = filter_by_roi(vec![player], &roi, &anchors);
         assert!(filtered.is_empty());
     }
 
@@ -310,9 +516,8 @@ mod tests {
         let roi = small_roi();
         let ball = make_detection_class(CameraId::Left, 0, 0.5, 0.7, 0.1, 0.3);
         let player = make_detection_class(CameraId::Left, 1, 0.5, 0.7, 0.1, 0.3);
-        let mut anchors = HashMap::new();
-        anchors.insert(1u16, RoiAnchor::Bottom);
-        let filtered = filter_by_roi(vec![ball, player], &roi, &anchors, RoiAnchor::Center);
+        let anchors = policy(1, RoiAnchor::Bottom);
+        let filtered = filter_by_roi(vec![ball, player], &roi, &anchors);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].class_id, 0, "only the ball should survive");
     }
@@ -323,8 +528,155 @@ mod tests {
         // detect() path work together.
         let roi = small_roi();
         let det = make_detection_class(CameraId::Left, 7, 0.5, 0.7, 0.1, 0.3);
-        let mut anchors = HashMap::new();
-        anchors.insert(7u16, RoiAnchor::Bottom);
-        assert!(filter_by_roi(vec![det], &roi, &anchors, RoiAnchor::Center).is_empty());
+        let anchors = policy(7, RoiAnchor::Bottom);
+        assert!(filter_by_roi(vec![det], &roi, &anchors).is_empty());
+    }
+
+    #[test]
+    fn feet_anchor_keeps_far_side_player_with_body_above_the_field() {
+        // Far touchline at y=0.2: feet at 0.21 inside, body above it.
+        let roi = small_roi();
+        let player = make_detection_class(CameraId::Left, 1, 0.5, 0.15, 0.03, 0.12);
+        assert!(filter_by_roi(vec![player], &roi, &policy(1, RoiAnchor::Bottom)).is_empty());
+        assert_eq!(
+            filter_by_roi(vec![player], &roi, &policy(1, RoiAnchor::Feet)).len(),
+            1
+        );
+        // Feet above the touchline: not on the field.
+        let off = make_detection_class(CameraId::Left, 1, 0.5, 0.1, 0.03, 0.12);
+        assert!(filter_by_roi(vec![off], &roi, &policy(1, RoiAnchor::Feet)).is_empty());
+    }
+
+    #[test]
+    fn edge_tolerance_admits_points_just_outside() {
+        let roi = small_roi();
+        let det = make_detection(CameraId::Left, 0.5, 0.195, 0.01, 0.01);
+        assert!(filter(vec![det], &roi).is_empty());
+        let p = Policy {
+            tolerance: 0.01,
+            ..Policy::default()
+        };
+        assert_eq!(filter_by_roi(vec![det], &roi, &p).len(), 1);
+    }
+
+    #[test]
+    fn outside_ball_is_relabelled_within_the_band_only() {
+        let roi = small_roi(); // field [0.2, 0.8]^2
+        let p = Policy {
+            outside: Some(OutsideRelabel {
+                from: 0,
+                to: 2,
+                band: OutsideBand {
+                    above: 0.15,
+                    around: 0.05,
+                },
+            }),
+            ..Policy::default()
+        };
+        let ball = |x: f32, y: f32| make_detection_class(CameraId::Left, 0, x, y, 0.01, 0.01);
+        let out = filter_by_roi(
+            vec![
+                ball(0.5, 0.5),  // inside: stays ball
+                ball(0.5, 0.08), // 0.12 above the field: kept as outside
+                ball(0.83, 0.5), // 0.03 beside it: kept as outside
+                ball(0.5, 0.02), // 0.18 above: dropped
+                ball(0.9, 0.5),  // 0.10 beside: dropped
+                ball(0.5, 0.9),  // 0.10 below the near line: dropped
+            ],
+            &roi,
+            &p,
+        );
+        let classes: Vec<u16> = out.iter().map(|d| d.class_id).collect();
+        assert_eq!(classes, vec![0, 2, 2]);
+        // Players are not re-labelled.
+        let player = make_detection_class(CameraId::Left, 1, 0.5, 0.08, 0.01, 0.01);
+        assert!(filter_by_roi(vec![player], &roi, &p).is_empty());
+    }
+
+    /// No detections; reports the given class names.
+    struct Named(Vec<String>);
+
+    impl UnifiedDetector for Named {
+        fn name(&self) -> &'static str {
+            "named"
+        }
+        fn detect(
+            &mut self,
+            _camera: CameraId,
+            _frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            Ok(Vec::new())
+        }
+        fn class_names(&self) -> Option<&[String]> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn outside_class_is_named() {
+        let det = RoiFilteredDetector::new(Box::new(Named(vec!["ball".into()])), full_roi())
+            .with_outside_class(0, 2, "ball_outside", OutsideBand::default());
+        assert_eq!(det.class_names().unwrap(), ["ball", "", "ball_outside"]);
+    }
+
+    /// Returns one fixed detection at the frame center.
+    struct Center;
+
+    impl UnifiedDetector for Center {
+        fn name(&self) -> &'static str {
+            "center"
+        }
+        fn detect(
+            &mut self,
+            camera: CameraId,
+            _frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            Ok(vec![make_detection(camera, 0.5, 0.5, 0.05, 0.05)])
+        }
+    }
+
+    #[test]
+    fn scheduled_masks_switch_with_frame_time() {
+        use reco_core::detect::detector::{ChromaFormat, RawFrame};
+        let square = |x0: f64, x1: f64| FieldRoi {
+            left: vec![[x0, 0.0], [x1, 0.0], [x1, 1.0], [x0, 1.0]],
+            right: Vec::new(),
+        };
+        // First half: field covers the center. After 1800 s (camera
+        // moved) the field is on the left and the center is outside.
+        let mut det = RoiFilteredDetector::scheduled(
+            Box::new(Center),
+            vec![
+                FieldRoiChange {
+                    start_secs: 1800.0,
+                    roi: square(0.0, 0.3),
+                },
+                FieldRoiChange {
+                    start_secs: 0.0,
+                    roi: square(0.2, 0.8),
+                },
+            ],
+        );
+        let (y, uv) = ([0u8; 4], [0u8; 2]);
+        let frame = DetectorFrame::Cpu(RawFrame {
+            y: &y,
+            chroma: ChromaFormat::Nv12 { uv: &uv },
+            width: 2,
+            height: 2,
+        });
+        let count = |d: &mut RoiFilteredDetector| d.detect(CameraId::Left, &frame).unwrap().len();
+        assert_eq!(
+            count(&mut det),
+            1,
+            "earliest mask before any time is reported"
+        );
+        det.set_frame_time(1799.0);
+        assert_eq!(count(&mut det), 1);
+        det.set_frame_time(1800.0);
+        assert_eq!(det.active_mask(), 1);
+        assert_eq!(count(&mut det), 0, "second-half mask excludes the center");
+        // Seeking back (lookahead / re-export) switches back.
+        det.set_frame_time(10.0);
+        assert_eq!(count(&mut det), 1);
     }
 }

@@ -18,6 +18,8 @@
 //! - [`RoiFilteredDetector`] - polygonal-ROI mask wrapper over any
 //!   `UnifiedDetector`, pre-filtering detections before they reach a
 //!   tracker.
+//! - [`StaticSpotFilter`] - drops ball detections that stay at one
+//!   place (cones, spare balls, logos).
 //! - [`TrackingMode`] + [`AutocamConfig`] + [`setup_autocam`] -
 //!   orchestration glue a consumer calls once per session.
 //!
@@ -44,8 +46,10 @@
 
 #![forbid(unsafe_code)]
 
+mod class_roles;
 pub mod panners;
 mod roi_filter;
+mod static_spots;
 pub mod trackers;
 mod tracking_mode;
 
@@ -64,7 +68,11 @@ pub use reco_detect::OrtGpuDetector;
 #[cfg(feature = "tensorrt-native")]
 pub use reco_detect::TrtGpuDetector;
 
-pub use roi_filter::{RoiAnchor, RoiFilteredDetector};
+pub use class_roles::{
+    BALL_CLASS, BALL_OUTSIDE_CLASS, ClassRoleDetector, PLAYER_CLASS, effective_player_interval,
+};
+pub use roi_filter::{OutsideBand, RoiAnchor, RoiFilteredDetector};
+pub use static_spots::{DEFAULT_STATIC_SPOT_SECS, StaticSpotConfig, StaticSpotFilter};
 pub mod wgpu_detector;
 pub use wgpu_detector::WgpuPreprocessingDetector;
 // `RoiFilteredGpuDetector` and `RoiFilteredMetalDetector` were
@@ -117,33 +125,87 @@ pub fn validate_model_path(path: &Path) -> io::Result<()> {
 #[derive(Debug, Clone)]
 pub struct AutocamConfig {
     /// Path to a YOLO model file (.onnx, .engine, .mlmodelc, or NCNN dir).
+    /// With [`player_model_path`](Self::player_model_path) set this is
+    /// the ball model; otherwise it serves both the ball and players.
     pub model_path: std::path::PathBuf,
-    /// Tracking strategy (default: Ball).
+    /// Optional dedicated player model, loaded on the same backend as
+    /// `model_path`. Only used in [`TrackingMode::Field`].
+    pub player_model_path: Option<std::path::PathBuf>,
+    /// Tracking strategy (default: Field).
     pub tracking_mode: TrackingMode,
-    /// Run detection every N frames (default: 1).
+    /// Run the (ball) model every N frames (default: 1).
     pub detection_interval: u64,
+    /// Run the player model every N frames (default:
+    /// [`DEFAULT_PLAYER_INTERVAL`]). Rounded up to a multiple of
+    /// `detection_interval`, see [`effective_player_interval`]. Ignored
+    /// without a player model (one model finds both in the same run).
+    pub player_interval: u64,
     /// Optional playing field ROI polygons for filtering.
     pub field_roi: Option<reco_core::calibration::FieldRoi>,
+    /// Field masks that change during the video (e.g. the camera was
+    /// moved at half-time). When non-empty this replaces `field_roi`;
+    /// each mask applies from its `start_secs`, the earliest also before
+    /// it. Needs a source that reports frame positions
+    /// ([`FrameSource::frame_position`](reco_core::source::FrameSource::frame_position));
+    /// otherwise the earliest mask is used throughout.
+    pub field_roi_changes: Vec<reco_core::calibration::FieldRoiChange>,
     /// Whether the source produces P010 (10-bit NV12) frames.
     pub is_10bit: bool,
     /// Field panner tuning. Only used when tracking_mode is Field.
     pub field_panner_config: Option<crate::panners::FieldPannerConfig>,
-    /// Detector confidence threshold override. When set, replaces
-    /// the default 0.10 threshold. Ball-only models need 0.25+.
-    pub confidence_threshold: Option<f32>,
+    /// Minimum confidence for ball detections, `0..=1`. `None` uses the
+    /// tracking mode's default (see [`default_ball_confidence`]).
+    pub ball_confidence: Option<f32>,
+    /// Minimum confidence for player detections, `0..=1` (default:
+    /// [`DEFAULT_PLAYER_CONFIDENCE`]). Applies to a single model's
+    /// player class as well as to a dedicated player model.
+    pub player_confidence: f32,
+    /// Ignore ball detections that stay at one place this long, seconds
+    /// (cones, spare balls, logos; see [`StaticSpotFilter`]). `0`
+    /// disables. Default: [`DEFAULT_STATIC_SPOT_SECS`].
+    pub static_spot_secs: f64,
 }
+
+/// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
+/// low, since the player cluster carries the framing and COCO models
+/// often score a distant ball below 0.25.
+pub const DEFAULT_BALL_CONFIDENCE: f32 = 0.10;
+/// Default [`AutocamConfig::ball_confidence`] in ball mode, where a false
+/// ball moves the camera directly.
+pub const DEFAULT_BALL_MODE_CONFIDENCE: f32 = 0.25;
+
+/// The ball confidence used for `mode` when none is set.
+pub fn default_ball_confidence(mode: TrackingMode) -> f32 {
+    match mode {
+        TrackingMode::Ball => DEFAULT_BALL_MODE_CONFIDENCE,
+        TrackingMode::Field | TrackingMode::Sweep => DEFAULT_BALL_CONFIDENCE,
+    }
+}
+/// Default [`AutocamConfig::player_confidence`].
+pub const DEFAULT_PLAYER_CONFIDENCE: f32 = 0.40;
+/// How far outside the field outline (fraction of the frame) a point
+/// still counts as inside, for masks drawn slightly tight.
+const ROI_EDGE_TOLERANCE: f64 = 0.01;
+
+/// Default [`AutocamConfig::player_interval`].
+pub const DEFAULT_PLAYER_INTERVAL: u64 = 3;
 
 impl AutocamConfig {
     /// Create a new config with the given model path and sensible defaults.
     pub fn new(model_path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             model_path: model_path.into(),
+            player_model_path: None,
             tracking_mode: TrackingMode::Field,
             detection_interval: 1,
+            player_interval: DEFAULT_PLAYER_INTERVAL,
             field_roi: None,
+            field_roi_changes: Vec::new(),
             is_10bit: false,
             field_panner_config: None,
-            confidence_threshold: None,
+            ball_confidence: None,
+            player_confidence: DEFAULT_PLAYER_CONFIDENCE,
+            static_spot_secs: DEFAULT_STATIC_SPOT_SECS,
         }
     }
 
@@ -153,15 +215,64 @@ impl AutocamConfig {
         self
     }
 
-    /// Set the detection interval.
+    /// Set the detection interval (the ball model's, with two models).
     pub fn with_detection_interval(mut self, interval: u64) -> Self {
         self.detection_interval = interval;
+        self
+    }
+
+    /// Use a dedicated player model alongside `model_path` (Field mode).
+    pub fn with_player_model(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.player_model_path = Some(path.into());
+        self
+    }
+
+    /// Set the player model's interval in frames.
+    pub fn with_player_interval(mut self, interval: u64) -> Self {
+        self.player_interval = interval;
+        self
+    }
+
+    /// Set the ball and player confidence thresholds.
+    pub fn with_confidence(mut self, ball: f32, player: f32) -> Self {
+        self.ball_confidence = Some(ball);
+        self.player_confidence = player;
+        self
+    }
+
+    /// Set the ball confidence threshold (`None`: the mode's default).
+    pub fn with_ball_confidence(mut self, ball: Option<f32>) -> Self {
+        self.ball_confidence = ball;
+        self
+    }
+
+    /// Set the player confidence threshold.
+    pub fn with_player_confidence(mut self, player: f32) -> Self {
+        self.player_confidence = player;
+        self
+    }
+
+    /// Set how long a ball detection may stay at one place before it is
+    /// ignored (seconds, `0` disables; see
+    /// [`static_spot_secs`](Self::static_spot_secs)).
+    pub fn with_static_spot_secs(mut self, secs: f64) -> Self {
+        self.static_spot_secs = secs;
         self
     }
 
     /// Set the field ROI for detection filtering.
     pub fn with_field_roi(mut self, roi: reco_core::calibration::FieldRoi) -> Self {
         self.field_roi = Some(roi);
+        self
+    }
+
+    /// Set field masks that change during the video (see
+    /// [`field_roi_changes`](Self::field_roi_changes)).
+    pub fn with_field_roi_changes(
+        mut self,
+        changes: Vec<reco_core::calibration::FieldRoiChange>,
+    ) -> Self {
+        self.field_roi_changes = changes;
         self
     }
 
@@ -175,108 +286,39 @@ impl AutocamConfig {
     }
 }
 
-/// Set up the autocam pipeline from a config struct.
-///
-/// Infers input dimensions, fps, and zero-copy mode from the session.
-/// Returns `true` if detection was successfully activated.
-/// Set up the autocam pipeline (detection + tracking + panning) on a stitch session.
-///
-/// Infers input dimensions, GPU capabilities, and fps from the session and
-/// source. Returns `true` if detection was successfully activated, `false`
-/// if no detector backend is available (the session remains usable without
-/// autocam).
+/// Inputs every detector backend needs, gathered once per session.
 #[cfg_attr(
     not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")),
-    allow(unused_variables, unreachable_code)
+    allow(dead_code)
 )]
-pub fn setup_autocam(
-    target: &mut impl reco_core::detect::DetectionTarget,
-    config: &AutocamConfig,
-    fps: f32,
-    source_is_gpu_resident: bool,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if config.tracking_mode != TrackingMode::Sweep {
-        validate_model_path(&config.model_path)?;
-    }
+struct BuildOptions {
+    input_width: u32,
+    input_height: u32,
+    use_zero_copy: bool,
+    /// Only the CUDA (TensorRT, Linux ORT) backends read this.
+    #[cfg_attr(
+        not(any(feature = "tensorrt-native", target_os = "linux")),
+        allow(dead_code)
+    )]
+    is_10bit: bool,
+}
 
-    #[cfg(not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")))]
-    {
-        let _ = (target, config, fps);
-        log::warn!(
-            "Autocam: no detector backend compiled in (enable ort, tensorrt-native, or ncnn). \
-             Session will run without AI camera control."
-        );
-        return Ok(false);
-    }
-
-    let (input_width, input_height) = target.pipeline().source_info();
-    let use_zero_copy = source_is_gpu_resident;
-    let model_path = config.model_path.to_str().unwrap_or("");
-    let detection_interval = config.detection_interval;
-    let tracking_mode = config.tracking_mode;
-    let field_roi = config.field_roi.as_ref();
-    let is_10bit = config.is_10bit;
-
-    let mut detection_active = false;
-
-    // Load class names from the model to resolve label -> class_id for directors.
-    // Skip ORT session creation for non-ONNX models (.engine files,
-    // NCNN model directories). ORT can only parse .onnx files.
-    // When ort is disabled entirely, fall through to empty names —
-    // directors use defaults or a sidecar labels file.
-    let is_onnx = model_path.ends_with(".onnx");
-    #[cfg(feature = "ort")]
-    let class_names = if is_onnx {
-        match reco_detect::create_ort_session(Path::new(model_path), Vec::new()) {
-            Ok((_, _, names)) => names,
-            Err(e) => {
-                log::warn!("Could not read model labels: {e}, using COCO defaults");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new() // Labels from sidecar file or defaults
-    };
-    #[cfg(not(feature = "ort"))]
-    let class_names: Vec<String> = {
-        // Without ort, we can't parse .onnx metadata. Log once, use
-        // defaults. TrtGpuDetector pulls labels from a sidecar
-        // .labels file (handled in its init path below).
-        if is_onnx {
-            log::warn!(
-                "Autocam: ort feature disabled; can't parse ONNX class names from {model_path}. \
-                 Using COCO defaults. For .engine models, place a <name>.labels sidecar."
-            );
-        }
-        Vec::new()
-    };
-
-    // Check if ROI filtering should be applied.
-    // A FieldRoi is only meaningful if at least one polygon has >= 3 vertices.
-    let effective_roi = field_roi
-        .filter(|roi| roi.left.len() >= 3 || roi.right.len() >= 3)
-        .cloned();
-    let has_effective_roi = effective_roi.is_some();
-    if has_effective_roi {
-        log::info!("Autocam: field ROI filtering enabled");
-    }
-
-    // Resolved once up front so each RoiFilteredDetector wrap below
-    // can install the Step 7c per-class anchor policy (player = Bottom
-    // so feet + 75th-pctile must both lie inside the ROI; ball stays
-    // on the Center default).
-    let person_id_for_roi = resolve_or(&class_names, &["person"], 0);
-
-    // Tiny helper so each backend's "wrap the detector in
-    // RoiFilteredDetector if ROI is present" site stays one line.
-    let wrap_with_roi = |inner: Box<dyn reco_core::detect::detector::UnifiedDetector>,
-                         roi: reco_core::calibration::FieldRoi|
-     -> Box<dyn reco_core::detect::detector::UnifiedDetector> {
-        Box::new(
-            RoiFilteredDetector::new(inner, roi)
-                .with_class_anchor(person_id_for_roi, RoiAnchor::Bottom),
-        )
-    };
+/// Load one model on the best available backend for this platform and
+/// frame residency. `Ok(None)` when no backend could take it.
+#[cfg_attr(
+    not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")),
+    allow(unused_variables)
+)]
+fn build_detector(
+    target: &impl reco_core::detect::DetectionTarget,
+    model_path: &Path,
+    confidence: f32,
+    opts: &BuildOptions,
+) -> Result<Option<Box<dyn reco_core::detect::detector::UnifiedDetector>>, Box<dyn std::error::Error>>
+{
+    let model_path = model_path.to_str().unwrap_or("");
+    let (input_width, input_height) = (opts.input_width, opts.input_height);
+    let use_zero_copy = opts.use_zero_copy;
 
     // Native TensorRT path: if the model is a .engine file and the feature
     // is enabled, use TrtGpuDetector directly (no ORT dependency).
@@ -292,36 +334,20 @@ pub fn setup_autocam(
                 labels_path.display()
             );
         }
-
-        // `confidence_threshold` is an override: when the caller sets
-        // it (e.g. 0.25 for ball-only models) it wins on every backend,
-        // not just the CPU fallback; otherwise each backend keeps its
-        // own sensible default.
         match reco_detect::TrtGpuDetector::try_new(
             model_path,
             input_width,
             input_height,
-            config.confidence_threshold.unwrap_or(0.10),
+            confidence,
             trt_labels,
-            is_10bit,
+            opts.is_10bit,
         ) {
             Ok(Some(trt_det)) => {
-                let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
-                    if let Some(roi) = effective_roi.clone() {
-                        wrap_with_roi(Box::new(trt_det), roi)
-                    } else {
-                        Box::new(trt_det)
-                    };
-                target.set_detector(detector);
-                detection_active = true;
-                log::info!("Autocam: native TensorRT tracking enabled (engine: {model_path})");
+                log::info!("Autocam: native TensorRT detection enabled (engine: {model_path})");
+                return Ok(Some(Box::new(trt_det)));
             }
-            Ok(None) => {
-                log::warn!("Autocam: NPP not available, TRT detection disabled");
-            }
-            Err(e) => {
-                log::warn!("Autocam: TRT detector init failed ({e})");
-            }
+            Ok(None) => log::warn!("Autocam: NPP not available, TRT detection disabled"),
+            Err(e) => log::warn!("Autocam: TRT detector init failed ({e})"),
         }
     }
 
@@ -330,32 +356,23 @@ pub fn setup_autocam(
     // On Windows, D3D11VA zero-copy produces WgpuNv12 frames instead — use the wgpu preprocessing
     // path below which wraps CpuYoloDetector (still gets TensorRT EP for inference).
     #[cfg(all(feature = "ort", target_os = "linux"))]
-    if !detection_active && use_zero_copy {
+    if use_zero_copy {
         match OrtGpuDetector::try_new(
             model_path,
             input_width,
             input_height,
-            config.confidence_threshold.unwrap_or(0.10),
+            confidence,
             Vec::new(),
-            is_10bit,
+            opts.is_10bit,
         ) {
             Ok(Some(gpu_det)) => {
-                let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
-                    if let Some(roi) = effective_roi.clone() {
-                        wrap_with_roi(Box::new(gpu_det), roi)
-                    } else {
-                        Box::new(gpu_det)
-                    };
-                target.set_detector(detector);
-                detection_active = true;
-                log::info!("Autocam: GPU YOLO ball tracking enabled (model: {model_path})");
+                log::info!("Autocam: GPU YOLO detection enabled (model: {model_path})");
+                return Ok(Some(Box::new(gpu_det)));
             }
             Ok(None) => {
-                log::warn!("Autocam: NPP not available, ball tracking disabled in zero-copy mode");
+                log::warn!("Autocam: NPP not available, ORT GPU detection disabled");
             }
-            Err(e) => {
-                log::warn!("Autocam: GPU detector init failed ({e}), ball tracking disabled");
-            }
+            Err(e) => log::warn!("Autocam: GPU detector init failed ({e})"),
         }
     }
 
@@ -366,52 +383,34 @@ pub fn setup_autocam(
             target.gpu(),
             input_width,
             input_height,
-            config.confidence_threshold.unwrap_or(0.10),
+            confidence,
             Vec::new(),
         ) {
             Ok(metal_det) => {
-                let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
-                    if let Some(roi) = effective_roi.clone() {
-                        wrap_with_roi(Box::new(metal_det), roi)
-                    } else {
-                        Box::new(metal_det)
-                    };
-                target.set_detector(detector);
-                detection_active = true;
-                log::info!("Autocam: Metal YOLO ball tracking enabled (model: {model_path})");
+                log::info!("Autocam: Metal YOLO detection enabled (model: {model_path})");
+                return Ok(Some(Box::new(metal_det)));
             }
-            Err(e) => {
-                log::warn!("Autocam: Metal detector init failed ({e}), ball tracking disabled");
-            }
+            Err(e) => log::warn!("Autocam: Metal detector init failed ({e})"),
         }
     }
 
     // NCNN backend: use for _ncnn_model directories (Ultralytics NCNN export).
     // Fastest CPU inference on ARM (RPi5: ~67ms vs ORT ~130ms).
     #[cfg(feature = "ncnn")]
-    if !detection_active && std::path::Path::new(model_path).is_dir() {
+    if std::path::Path::new(model_path).is_dir() {
         match reco_detect::NcnnYoloDetector::new(
             model_path,
             640, // default NCNN input size
             input_width,
             input_height,
-            config.confidence_threshold.unwrap_or(0.25),
+            confidence,
             Vec::new(), // labels loaded from sidecar if needed
         ) {
             Ok(ncnn_det) => {
-                let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
-                    if let Some(roi) = effective_roi.clone() {
-                        wrap_with_roi(Box::new(ncnn_det), roi)
-                    } else {
-                        Box::new(ncnn_det)
-                    };
-                target.set_detector(detector);
-                detection_active = true;
-                log::info!("Autocam: NCNN YOLO tracking enabled (model: {model_path})");
+                log::info!("Autocam: NCNN YOLO detection enabled (model: {model_path})");
+                return Ok(Some(Box::new(ncnn_det)));
             }
-            Err(e) => {
-                log::warn!("Autocam: NCNN detector init failed ({e}), trying ORT fallback");
-            }
+            Err(e) => log::warn!("Autocam: NCNN detector init failed ({e}), trying ORT fallback"),
         }
     }
 
@@ -420,13 +419,9 @@ pub fn setup_autocam(
     // preprocessor (NV12 → float32 CHW) + CpuYoloDetector with DirectML EP.
     // Works on any DX12 GPU including Pascal, AMD, and Intel.
     #[cfg(feature = "ort")]
-    if !detection_active && use_zero_copy {
+    if use_zero_copy {
         let gpu = target.gpu();
-        let yolo = CpuYoloDetector::with_config(
-            model_path,
-            config.confidence_threshold.unwrap_or(0.10),
-            Vec::new(),
-        )?;
+        let yolo = CpuYoloDetector::with_config(model_path, confidence, Vec::new())?;
         let input_size = yolo.input_size();
         let wrapper = WgpuPreprocessingDetector::new(
             Box::new(yolo),
@@ -436,42 +431,252 @@ pub fn setup_autocam(
             input_width,
             input_height,
         );
-        let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
-            if let Some(roi) = effective_roi.clone() {
-                wrap_with_roi(Box::new(wrapper), roi)
-            } else {
-                Box::new(wrapper)
-            };
-        target.set_detector(detector);
-        detection_active = true;
-        log::info!("Autocam: wgpu preprocessing + DirectML tracking enabled (model: {model_path})");
+        log::info!(
+            "Autocam: wgpu preprocessing + DirectML detection enabled (model: {model_path})"
+        );
+        return Ok(Some(Box::new(wrapper)));
     }
 
-    // ORT CPU fallback for .onnx files.
+    // ORT CPU fallback for .onnx files. (`return` keeps this valid
+    // whichever of the cfg blocks below is compiled in.)
     #[cfg(feature = "ort")]
-    if !detection_active && !use_zero_copy {
-        let conf = config.confidence_threshold.unwrap_or(0.10);
-        let yolo = CpuYoloDetector::with_config(model_path, conf, Vec::new())?;
-        let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
-            if let Some(roi) = effective_roi {
-                wrap_with_roi(Box::new(yolo), roi)
-            } else {
-                Box::new(yolo)
-            };
-        target.set_detector(detector);
-        detection_active = true;
-        log::info!("Autocam: YOLO ball tracking enabled (model: {model_path})");
+    #[allow(clippy::needless_return)]
+    {
+        let yolo = CpuYoloDetector::with_config(model_path, confidence, Vec::new())?;
+        log::info!("Autocam: YOLO detection enabled (model: {model_path})");
+        return Ok(Some(Box::new(yolo)));
     }
-    // Without ort feature, detection only activates via the
-    // tensorrt-native or ncnn branches above. If we still don't
-    // have a detector here, log so the user understands why.
+
+    // Without ort, detection only activates via the tensorrt-native or
+    // ncnn branches above. Log so the user understands why.
     #[cfg(not(feature = "ort"))]
-    if !detection_active {
+    {
         log::warn!(
             "Autocam: no detector attached. Build has `ort` disabled; only `.engine` \
              (tensorrt-native) and NCNN `_ncnn_model` directories are supported. \
              Received model_path={model_path}"
         );
+        Ok(None)
+    }
+}
+
+/// The field masks to filter with: `field_roi_changes` when given,
+/// else `field_roi` from the start. A mask only filters if at least one
+/// polygon has 3 or more points (a camera with fewer is not filtered).
+fn field_mask_schedule(config: &AutocamConfig) -> Vec<reco_core::calibration::FieldRoiChange> {
+    let usable =
+        |roi: &reco_core::calibration::FieldRoi| roi.left.len() >= 3 || roi.right.len() >= 3;
+    if !config.field_roi_changes.is_empty() {
+        let mut changes = config.field_roi_changes.clone();
+        changes.retain(|c| c.start_secs.is_finite());
+        if changes.iter().any(|c| usable(&c.roi)) {
+            return changes;
+        }
+        return Vec::new();
+    }
+    config
+        .field_roi
+        .as_ref()
+        .filter(|roi| usable(roi))
+        .map(|roi| {
+            vec![reco_core::calibration::FieldRoiChange {
+                start_secs: 0.0,
+                roi: roi.clone(),
+            }]
+        })
+        .unwrap_or_default()
+}
+
+/// Check a confidence threshold at the API boundary.
+fn validate_confidence(name: &str, value: f32) -> Result<(), Box<dyn std::error::Error>> {
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{name} confidence must be between 0 and 1, got {value}").into())
+    }
+}
+
+/// Set up the autocam pipeline (detection + tracking + panning) on a stitch session.
+///
+/// Infers input dimensions, GPU capabilities, and fps from the session and
+/// source. Returns `true` if detection was successfully activated, `false`
+/// if no detector backend is available (the session remains usable without
+/// autocam).
+///
+/// Detections are presented to the trackers through a
+/// [`ClassRoleDetector`], so a model's own label names (`"sports ball"`,
+/// `"player"`, ...) and the optional second model don't matter past this
+/// point.
+#[cfg_attr(
+    not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")),
+    allow(unused_variables, unreachable_code)
+)]
+pub fn setup_autocam(
+    target: &mut impl reco_core::detect::DetectionTarget,
+    config: &AutocamConfig,
+    fps: f32,
+    source_is_gpu_resident: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let tracking_mode = config.tracking_mode;
+    if tracking_mode != TrackingMode::Sweep {
+        validate_model_path(&config.model_path)?;
+    }
+    let ball_conf = config
+        .ball_confidence
+        .unwrap_or_else(|| default_ball_confidence(tracking_mode));
+    validate_confidence("Ball", ball_conf)?;
+    validate_confidence("Player", config.player_confidence)?;
+    // Players matter only in field mode; ball mode follows the ball alone.
+    let wants_players = tracking_mode == TrackingMode::Field;
+    let player_model = config
+        .player_model_path
+        .as_deref()
+        .filter(|p| wants_players && !p.as_os_str().is_empty());
+    if let Some(p) = player_model {
+        validate_model_path(p)?;
+    }
+
+    #[cfg(not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")))]
+    {
+        let _ = (target, config, fps);
+        log::warn!(
+            "Autocam: no detector backend compiled in (enable ort, tensorrt-native, or ncnn). \
+             Session will run without AI camera control."
+        );
+        return Ok(false);
+    }
+
+    let (input_width, input_height) = target.pipeline().source_info();
+    let opts = BuildOptions {
+        input_width,
+        input_height,
+        use_zero_copy: source_is_gpu_resident,
+        is_10bit: config.is_10bit,
+    };
+    let detection_interval = config.detection_interval.max(1);
+    let player_conf = config.player_confidence;
+
+    let has_model = !config.model_path.as_os_str().is_empty();
+    let detector = match player_model {
+        _ if !has_model => None,
+        Some(player_path) => {
+            let ball = build_detector(target, &config.model_path, ball_conf, &opts)?;
+            let players = build_detector(target, player_path, player_conf, &opts)?;
+            match (ball, players) {
+                (Some(ball), Some(players)) => {
+                    let every =
+                        effective_player_interval(detection_interval, config.player_interval)
+                            / detection_interval;
+                    log::info!(
+                        "Autocam: two models - ball {} (conf {ball_conf:.2}, every {detection_interval} \
+                         frame(s)), players {} (conf {player_conf:.2}, every {} frame(s))",
+                        config.model_path.display(),
+                        player_path.display(),
+                        every * detection_interval
+                    );
+                    if config.player_interval != every * detection_interval {
+                        log::info!(
+                            "Autocam: player interval {} rounded up to {} (a multiple of the \
+                             ball interval {detection_interval})",
+                            config.player_interval,
+                            every * detection_interval
+                        );
+                    }
+                    Some(ClassRoleDetector::dual(
+                        ball,
+                        ball_conf,
+                        players,
+                        player_conf,
+                        every,
+                    ))
+                }
+                (Some(ball), None) => {
+                    log::warn!(
+                        "Autocam: player model {} could not be loaded; using {} alone",
+                        player_path.display(),
+                        config.model_path.display()
+                    );
+                    Some(ClassRoleDetector::single(
+                        ball,
+                        ball_conf,
+                        Some(player_conf),
+                    ))
+                }
+                (None, _) => None,
+            }
+        }
+        None => {
+            // One model serves both roles: run it at the lower threshold
+            // and let the wrapper apply each role's own.
+            let model_conf = if wants_players {
+                ball_conf.min(player_conf)
+            } else {
+                ball_conf
+            };
+            build_detector(target, &config.model_path, model_conf, &opts)?.map(|d| {
+                ClassRoleDetector::single(d, ball_conf, wants_players.then_some(player_conf))
+            })
+        }
+    };
+
+    let has_players = detector
+        .as_ref()
+        .is_some_and(ClassRoleDetector::has_players);
+    let detection_active = detector.is_some();
+    if let Some(detector) = detector {
+        let schedule = field_mask_schedule(config);
+        let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> = if schedule.is_empty()
+        {
+            Box::new(detector)
+        } else {
+            if schedule.len() > 1 {
+                let starts: Vec<String> = schedule
+                    .iter()
+                    .map(|c| format!("{:.1}s", c.start_secs))
+                    .collect();
+                log::info!(
+                    "Autocam: field ROI filtering enabled, {} masks starting at {}",
+                    schedule.len(),
+                    starts.join(", ")
+                );
+            } else {
+                log::info!("Autocam: field ROI filtering enabled");
+            }
+            // Players count when their feet are on the field (far-side
+            // bodies rise above the outline). The ball is tested at its
+            // center; outside the field but near it (a high ball, a
+            // throw-in) it is kept as BALL_OUTSIDE_CLASS, which the
+            // tracker only uses to continue a track.
+            Box::new(
+                RoiFilteredDetector::scheduled(Box::new(detector), schedule)
+                    .with_class_anchor(PLAYER_CLASS, RoiAnchor::Feet)
+                    .with_edge_tolerance(ROI_EDGE_TOLERANCE)
+                    .with_outside_class(
+                        BALL_CLASS,
+                        BALL_OUTSIDE_CLASS,
+                        "ball_outside",
+                        OutsideBand::default(),
+                    ),
+            )
+        };
+        let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
+            if config.static_spot_secs > 0.0 {
+                log::info!(
+                    "Autocam: ignoring ball detections that stay in one place for {:.0}s",
+                    config.static_spot_secs
+                );
+                Box::new(StaticSpotFilter::new(
+                    detector,
+                    &[BALL_CLASS, BALL_OUTSIDE_CLASS],
+                    StaticSpotConfig {
+                        min_secs: config.static_spot_secs,
+                        ..StaticSpotConfig::default()
+                    },
+                ))
+            } else {
+                detector
+            };
+        target.set_detector(detector);
     }
 
     // Sweep panner doesn't need detection - attach it regardless.
@@ -489,48 +694,30 @@ pub fn setup_autocam(
             log::info!("Detection interval: every {detection_interval} frames");
         }
 
-        // Resolve label names to class IDs from the model's label list.
-        // The ball tracker always needs an id (COCO fallback); the player
-        // class is left as an Option so field mode can tell "no players
-        // in this model" apart from "players at the COCO index".
-        let ball_id = resolve_or(&class_names, &["ball", "sports ball"], 32);
-        let person = resolve_class_id(&class_names, &["person"]);
-        match person {
-            Some(p) => log::info!(
-                "Resolved class ids from {} model labels: ball={ball_id}, person={p}",
-                class_names.len()
-            ),
-            None => log::info!(
-                "Resolved class ids from {} model labels: ball={ball_id}, person=absent",
-                class_names.len()
-            ),
-        }
-
+        let ball_id = BALL_CLASS;
         match tracking_mode {
             TrackingMode::Field => {
-                let ball_tracker =
-                    crate::trackers::BallTracker::new(ball_id).with_max_jump_rad(0.8);
+                let ball_tracker = crate::trackers::BallTracker::new(ball_id)
+                    .with_max_jump_rad(0.8)
+                    .with_continuation_class(BALL_OUTSIDE_CLASS);
                 target.set_ball_tracker(Box::new(ball_tracker));
 
-                // Attach the player provider only when the model actually
-                // names a player class. With a ball-only model there are no
-                // players to cluster, so the panner runs on the ball alone
-                // rather than mis-ingesting the ball as a "player" (its id
-                // would collide with the COCO person fallback).
-                match person {
-                    Some(person_id) => {
-                        target.set_player_tracker(Box::new(crate::trackers::ClassProvider::new(
-                            person_id,
-                        )));
-                        log::info!(
-                            "Tracking mode: field with player cluster \
-                             (player_class={person_id}, ball_class={ball_id})"
-                        );
-                    }
-                    None => log::info!(
-                        "Tracking mode: field, but the model names no player class - the panner \
-                         will follow the ball alone (ball_class={ball_id})"
-                    ),
+                // Attach the player provider only when a model actually
+                // provides players. With a ball-only model there are no
+                // players to cluster, so the panner runs on the ball alone.
+                if has_players {
+                    target.set_player_tracker(Box::new(crate::trackers::ClassProvider::new(
+                        PLAYER_CLASS,
+                    )));
+                    log::info!(
+                        "Tracking mode: field with player cluster (ball conf {ball_conf:.2}, \
+                         player conf {player_conf:.2})"
+                    );
+                } else {
+                    log::info!(
+                        "Tracking mode: field, but no model provides players - the panner \
+                         will follow the ball alone"
+                    );
                 }
 
                 let fp_config = config.field_panner_config.clone().unwrap_or(
@@ -549,8 +736,9 @@ pub fn setup_autocam(
                 target.set_panner(Box::new(field_panner));
             }
             TrackingMode::Ball => {
-                let ball_tracker =
-                    crate::trackers::BallTracker::new(ball_id).with_max_jump_rad(0.5);
+                let ball_tracker = crate::trackers::BallTracker::new(ball_id)
+                    .with_max_jump_rad(0.5)
+                    .with_continuation_class(BALL_OUTSIDE_CLASS);
                 // No player provider - ball-only mode, even if the model
                 // has a player class (the user asked to track the ball).
                 target.set_ball_tracker(Box::new(ball_tracker));
@@ -567,8 +755,7 @@ pub fn setup_autocam(
                 let panner = crate::panners::FieldPanner::with_config(fps, fp_config);
 
                 log::info!(
-                    "Tracking mode: ball-only (BallTracker + FieldPanner, \
-                     ball_class={ball_id})"
+                    "Tracking mode: ball-only (BallTracker + FieldPanner, ball conf {ball_conf:.2})"
                 );
                 target.set_panner(Box::new(panner));
             }
@@ -577,36 +764,6 @@ pub fn setup_autocam(
     }
 
     Ok(detection_active)
-}
-
-/// Resolve a class label to its ID from the model's label list, by name
-/// (case-insensitive), trying each candidate in order.
-///
-/// Returns `None` when the model names none of the candidates - the
-/// caller decides whether to fall back to a default id or to skip the
-/// class entirely (e.g. don't attach a player provider for a model with
-/// no player class). This is the signal that drives field-mode's
-/// adaptive wiring.
-fn resolve_class_id(class_names: &[String], candidates: &[&str]) -> Option<u16> {
-    candidates.iter().find_map(|candidate| {
-        class_names
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(candidate))
-            .map(|idx| idx as u16)
-    })
-}
-
-/// [`resolve_class_id`] with a COCO-index fallback, for callers that
-/// always need an id (the ball tracker, the ROI anchor). Logs when the
-/// fallback is used so a mislabeled or label-less model is visible.
-fn resolve_or(class_names: &[String], candidates: &[&str], default_id: u16) -> u16 {
-    resolve_class_id(class_names, candidates).unwrap_or_else(|| {
-        log::warn!(
-            "Class '{}' not found in model labels; using COCO default id {default_id}",
-            candidates[0]
-        );
-        default_id
-    })
 }
 
 #[cfg(test)]

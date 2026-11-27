@@ -199,6 +199,9 @@ enum Commands {
         #[arg(long, default_value_t = 1)]
         detection_interval: u64,
 
+        #[command(flatten)]
+        detection: DetectionArgs,
+
         /// Lookahead buffer in seconds. Decodes N frames ahead so the
         /// panner can lead the play and the loop can centered-smooth the
         /// pose lag-free. The validated dead-zone/reactivity defaults
@@ -283,6 +286,14 @@ enum Commands {
         /// Named panner preset: broadcast (default), action, frame_all.
         #[arg(long = "panner-preset")]
         panner_preset: Option<String>,
+
+        /// Field masks that change during the video (e.g. the camera was
+        /// moved at half-time), replacing the calibration's field_roi.
+        /// A JSON list of {"start_secs", "left", "right"} entries, or a
+        /// GUI `<left video>_edit.json` (its "field_masks" are used).
+        /// Times are seconds on the clip timeline.
+        #[arg(long = "field-masks")]
+        field_masks: Option<String>,
     },
 
     /// Open an interactive preview window to debug the stitch.
@@ -391,6 +402,9 @@ enum Commands {
         /// Detection interval: run detection every N frames (default: 1).
         #[arg(long, default_value_t = 1)]
         detection_interval: u64,
+
+        #[command(flatten)]
+        detection: DetectionArgs,
 
         /// Encoder quality on a 0-100 scale (higher = better). Overrides the
         /// quality preset. See `stitch --help` for the full mapping table.
@@ -686,6 +700,74 @@ enum Commands {
     },
 }
 
+/// AI detection options shared by `stitch` and `camera`: an optional
+/// second model for players and a confidence threshold per class.
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct DetectionArgs {
+    /// Separate model for players (person class), used together with
+    /// --model in field tracking: --model then only finds the ball.
+    /// Both models run on the same backend. Ignored in ball/sweep mode.
+    #[arg(long)]
+    pub player_model: Option<String>,
+
+    /// Run the player model every N frames. Rounded up to a multiple of
+    /// --detection-interval (the ball model's). Only used with
+    /// --player-model.
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..))]
+    pub player_interval: u64,
+
+    /// Minimum confidence (0-1) for ball detections. Default: 0.10 in
+    /// field mode, 0.25 in ball mode.
+    #[arg(long, value_parser = parse_confidence)]
+    pub ball_conf: Option<f32>,
+
+    /// Minimum confidence (0-1) for player detections, from --player-model
+    /// or from --model's person/player class.
+    #[arg(long, default_value_t = 0.40, value_parser = parse_confidence)]
+    pub player_conf: f32,
+
+    /// Ignore ball detections that stay at one place for this many
+    /// seconds (cones, spare balls, logos). 0 disables.
+    #[arg(long, default_value_t = 20.0, value_parser = parse_secs)]
+    pub static_ball_secs: f64,
+}
+
+impl DetectionArgs {
+    /// Apply these options to an autocam config.
+    #[cfg(feature = "autocam")]
+    pub fn apply(&self, config: reco_autocam::AutocamConfig) -> reco_autocam::AutocamConfig {
+        let config = config
+            .with_player_interval(self.player_interval)
+            .with_ball_confidence(self.ball_conf)
+            .with_player_confidence(self.player_conf)
+            .with_static_spot_secs(self.static_ball_secs);
+        match &self.player_model {
+            Some(p) => config.with_player_model(p),
+            None => config,
+        }
+    }
+}
+
+/// Parse a detection confidence in `0.0..=1.0`.
+fn parse_confidence(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{v} is not in 0.0..=1.0"))
+    }
+}
+
+/// Parse a non-negative number of seconds.
+fn parse_secs(s: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && v >= 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("{v} is not a time >= 0"))
+    }
+}
+
 /// Parse and validate blend width to [0.0, 1.0].
 fn parse_blend(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|e| format!("{e}"))?;
@@ -772,6 +854,7 @@ fn main() -> anyhow::Result<()> {
             sync_offset,
             model,
             detection_interval,
+            detection,
             lookahead,
             tracking,
             quality_value,
@@ -785,6 +868,7 @@ fn main() -> anyhow::Result<()> {
             trajectory,
             panner_config,
             panner_preset,
+            field_masks,
         } => stitch::run_stitch(
             stitch::StitchArgs {
                 left: &left,
@@ -804,6 +888,7 @@ fn main() -> anyhow::Result<()> {
                 sync_offset,
                 model_path: model.as_deref(),
                 detection_interval,
+                detection: &detection,
                 lookahead,
                 tracking_mode: &tracking,
                 quality_value,
@@ -817,6 +902,7 @@ fn main() -> anyhow::Result<()> {
                 trajectory_path: trajectory.as_deref(),
                 panner_config_path: panner_config.as_deref(),
                 panner_preset: panner_preset.as_deref(),
+                field_masks_path: field_masks.as_deref(),
             },
             &interrupted,
         ),
@@ -872,6 +958,7 @@ fn main() -> anyhow::Result<()> {
             end_time,
             model,
             detection_interval,
+            detection,
             quality_value,
             preset,
             container,
@@ -936,6 +1023,7 @@ fn main() -> anyhow::Result<()> {
                     capture_fps,
                     model_path: model.as_deref(),
                     detection_interval,
+                    detection: &detection,
                     quality_value,
                     preset,
                     container: container.as_deref(),
