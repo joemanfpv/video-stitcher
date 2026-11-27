@@ -43,8 +43,19 @@ pub struct AutocamUiConfig {
     pub model_path: String,
     /// `"field"`, `"ball"`, or `"sweep"`.
     pub tracking_mode: String,
-    /// Run the detector every N frames.
+    /// Run the (ball) detector every N frames.
     pub detection_interval: u32,
+    /// Optional dedicated player model (field mode). Empty = none.
+    pub player_model_path: String,
+    /// Run the player model every N frames (a multiple of
+    /// `detection_interval`).
+    pub player_interval: u32,
+    /// Minimum ball detection confidence.
+    pub ball_confidence: f32,
+    /// Minimum player detection confidence.
+    pub player_confidence: f32,
+    /// Field masks for this match (empty: the calibration's mask).
+    pub field_masks: Vec<reco_core::calibration::FieldRoiChange>,
     /// Lookahead buffer depth in seconds (0 = off).
     pub lookahead_secs: f64,
     /// Preset name used as the config base; visible knobs overlay it.
@@ -134,6 +145,13 @@ pub fn run_export(
     if autocam.enabled && autocam.tracking_mode != "sweep" && !autocam.model_path.is_empty() {
         let model_path = std::path::Path::new(&autocam.model_path);
         if let Err(e) = reco_autocam::validate_model_path(model_path) {
+            return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
+        }
+        if autocam.tracking_mode == "field"
+            && !autocam.player_model_path.is_empty()
+            && let Err(e) =
+                reco_autocam::validate_model_path(std::path::Path::new(&autocam.player_model_path))
+        {
             return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
         }
     }
@@ -350,14 +368,21 @@ pub fn run_export(
             let mut autocam_config = reco_autocam::AutocamConfig::new(&ac.model_path)
                 .with_tracking_mode(mode)
                 .with_detection_interval(ac.detection_interval as u64)
+                .with_player_interval(ac.player_interval as u64)
+                .with_confidence(ac.ball_confidence, ac.player_confidence)
                 .with_10bit(is_10bit);
+            if !ac.player_model_path.is_empty() {
+                autocam_config = autocam_config.with_player_model(&ac.player_model_path);
+            }
             autocam_config.field_panner_config = Some(panner_cfg);
-            // Ball mode's higher confidence floor is reco-autocam's default.
             let autocam_config = if let Some(roi) = field_roi.as_ref() {
                 autocam_config.with_field_roi(roi.clone())
             } else {
                 autocam_config
             };
+            // The match's own masks (changing during the video) take
+            // precedence over the calibration's single mask.
+            let autocam_config = autocam_config.with_field_roi_changes(ac.field_masks.clone());
             let result = reco_autocam::setup_autocam(
                 session,
                 &autocam_config,

@@ -16,15 +16,17 @@
 //! textures with no CPU readback.
 
 mod cuts;
+mod edit_file;
 mod export;
+mod field_masks;
 mod playback;
 mod preview;
 mod settings;
 mod telemetry_client;
 mod toast;
 
-use std::cell::RefCell;
-use std::path::PathBuf;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -91,6 +93,10 @@ const POSE_SMOOTHING: f32 = 0.25;
 /// saturates the GPU with hundreds of pending reinits.
 const SEEK_DEBOUNCE_MS: u64 = 120;
 
+/// Save the edit file once trim/cut edits have been idle this long, so a
+/// handle drag writes once when it ends instead of on every move.
+const EDIT_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
 /// Calibration payload sent from the background worker: the computed
 /// match calibration plus the lens profile info each side resolved to,
 /// so the GUI can tell the user "we auto-detected GoPro HERO10 Linear 4K"
@@ -117,8 +123,10 @@ type CalibrationResult = Result<CalibrationOutput, reco_calibrate::video::Calibr
 #[cfg(feature = "automation")]
 struct AutoloadSpec {
     left: Vec<PathBuf>,
+    /// Empty for a left-only spec, which loads the rest of the session
+    /// from the left video's edit file (as the reload prompt would).
     right: Vec<PathBuf>,
-    cal: PathBuf,
+    cal: Option<PathBuf>,
     export: Option<AutoExportSpec>,
 }
 
@@ -127,6 +135,8 @@ struct AutoloadSpec {
 struct AutoExportSpec {
     output: PathBuf,
     model: Option<PathBuf>,
+    /// Dedicated player model, from `RECO_AUTOEXPORT_PLAYER_MODEL`.
+    player_model: Option<PathBuf>,
     lookahead_secs: f32,
     /// Total number of exports to run back-to-back in one session, from
     /// `RECO_AUTOEXPORT_REPEAT` (default 1). Used to surface cross-export GPU
@@ -139,12 +149,13 @@ struct AutoExportSpec {
 #[cfg(feature = "automation")]
 impl AutoloadSpec {
     /// Parse `RECO_AUTOLOAD="left[;left2,...],right[;right2,...],cal.json"`
-    /// (segments within a side separated by `;`). Returns `None` when unset or
+    /// (segments within a side separated by `;`), or just `left[;left2]`
+    /// to load the rest from its edit file. Returns `None` when unset or
     /// malformed.
     fn from_env() -> Option<Self> {
         let raw = std::env::var("RECO_AUTOLOAD").ok()?;
         let parts: Vec<&str> = raw.split(',').collect();
-        if parts.len() != 3 {
+        if parts.len() != 3 && parts.len() != 1 {
             log::warn!(
                 "RECO_AUTOLOAD ignored: expected 'left[;left2],right[;right2],cal.json', got {raw:?}"
             );
@@ -153,8 +164,11 @@ impl AutoloadSpec {
         let to_paths =
             |s: &str| -> Vec<PathBuf> { s.split(';').map(|p| PathBuf::from(p.trim())).collect() };
         let left = to_paths(parts[0]);
-        let right = to_paths(parts[1]);
-        let cal = PathBuf::from(parts[2].trim());
+        let (right, cal) = if parts.len() == 3 {
+            (to_paths(parts[1]), Some(PathBuf::from(parts[2].trim())))
+        } else {
+            (Vec::new(), None)
+        };
         if left
             .iter()
             .chain(right.iter())
@@ -168,6 +182,9 @@ impl AutoloadSpec {
             .map(|out| AutoExportSpec {
                 output: PathBuf::from(out),
                 model: std::env::var("RECO_AUTOEXPORT_MODEL")
+                    .ok()
+                    .map(PathBuf::from),
+                player_model: std::env::var("RECO_AUTOEXPORT_PLAYER_MODEL")
                     .ok()
                     .map(PathBuf::from),
                 lookahead_secs: std::env::var("RECO_AUTOEXPORT_LOOKAHEAD")
@@ -244,6 +261,8 @@ struct AppState {
     /// Frame index seen on the previous playback tick, so playback can
     /// tell it ran into a cut (and jump past it) from a scrub into one.
     last_play_frame: Option<u64>,
+    /// The per-match edit file (`<left>_edit.json`) for the loaded inputs.
+    edit: EditState,
     /// Last time we pushed a rendered frame to Slint. Used to cap the
     /// smoothing-driven render rate.
     last_render_at: Option<Instant>,
@@ -304,6 +323,17 @@ struct AppState {
     lens_correction_amount: f32,
     /// Set by the ROI editor thread. Timer tick reloads calibration when true.
     roi_reload_pending: Option<Arc<AtomicBool>>,
+    /// Session reload offered in the reload dialog, awaiting an answer.
+    pending_reload: Option<PendingReload>,
+    /// Field masks for the loaded match, sorted by start time; saved in
+    /// the edit file. Empty: the calibration's `field_roi` applies.
+    field_masks: Vec<reco_core::calibration::FieldRoiChange>,
+    /// Clip time of the frame the ROI editor was opened on; the pasted
+    /// mask applies from there.
+    roi_edit_secs: Option<f64>,
+    /// Index of the mask the preview overlay shows, to redraw it only
+    /// when playback crosses a mask change.
+    shown_mask: Option<usize>,
     toasts: ToastManager,
     telemetry: Option<telemetry_client::TelemetryClient>,
 }
@@ -499,6 +529,7 @@ impl AppState {
             pending_seek: None,
             cuts: Rc::new(RefCell::new(cuts::CutList::default())),
             last_play_frame: None,
+            edit: EditState::default(),
             last_render_at: None,
             preview_dirty: false,
             export_interrupted: Arc::new(AtomicBool::new(false)),
@@ -523,6 +554,10 @@ impl AppState {
             lens_preview_side: "left".into(),
             lens_correction_amount: 1.0,
             roi_reload_pending: None,
+            pending_reload: None,
+            field_masks: Vec::new(),
+            roi_edit_secs: None,
+            shown_mask: None,
             toasts: ToastManager::default(),
             telemetry: None,
         }
@@ -1204,10 +1239,82 @@ fn sync_segments(state: &AppState, app: &RecoApp) {
     ))));
 }
 
-fn sync_roi_points(state: &AppState, app: &RecoApp) {
-    let (xs, ys) = if let Some(cal) = &state.calibration
-        && let Some(roi) = &cal.field_roi
-    {
+/// `m:ss` / `h:mm:ss` for a time in seconds.
+fn format_clock(secs: f64) -> String {
+    let t = secs.max(0.0) as u64;
+    if t >= 3600 {
+        format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+    } else {
+        format!("{}:{:02}", t / 60, t % 60)
+    }
+}
+
+/// Clip time of the playhead, seconds.
+fn playhead_secs(state: &AppState) -> f64 {
+    let fps = state.playback.fps();
+    if fps > 0.0 {
+        state.playback.frame_index() as f64 / fps
+    } else {
+        0.0
+    }
+}
+
+/// The field mask in effect at `secs`: the match's masks when it has
+/// any (with the mask's index), else the calibration's.
+fn effective_roi(
+    state: &AppState,
+    secs: f64,
+) -> Option<(Option<usize>, &reco_core::calibration::FieldRoi)> {
+    if let Some((i, roi)) = reco_core::calibration::active_field_roi(&state.field_masks, secs) {
+        return Some((Some(i), roi));
+    }
+    state
+        .calibration
+        .as_ref()
+        .and_then(|c| c.field_roi.as_ref())
+        .map(|roi| (None, roi))
+}
+
+/// Push the mask list to the timeline markers and the ROI panel.
+fn sync_field_masks(state: &mut AppState, app: &RecoApp) {
+    let times: Vec<f32> = state
+        .field_masks
+        .iter()
+        .map(|m| m.start_secs as f32)
+        .collect();
+    app.set_field_mask_times(slint::ModelRc::new(slint::VecModel::from(times)));
+    let has = state
+        .field_masks
+        .iter()
+        .any(|m| !m.roi.left.is_empty() || !m.roi.right.is_empty())
+        || state
+            .calibration
+            .as_ref()
+            .and_then(|c| c.field_roi.as_ref())
+            .is_some_and(|r| !r.left.is_empty() || !r.right.is_empty());
+    app.set_has_roi(has);
+    app.set_field_mask_count(state.field_masks.len() as i32);
+    sync_roi_points(state, app);
+}
+
+/// Redraw the ROI overlay when playback crosses a mask change.
+fn sync_active_mask(state: &mut AppState, app: &RecoApp) {
+    if state.field_masks.len() < 2 {
+        return;
+    }
+    let idx = reco_core::calibration::active_field_roi(&state.field_masks, playhead_secs(state))
+        .map(|(i, _)| i);
+    if idx != state.shown_mask {
+        sync_roi_points(state, app);
+    }
+}
+
+fn sync_roi_points(state: &mut AppState, app: &RecoApp) {
+    let secs = playhead_secs(state);
+    let active = effective_roi(state, secs);
+    let shown = active.and_then(|(i, _)| i);
+    app.set_active_field_mask(shown.map_or(-1, |i| i as i32));
+    let (xs, ys) = if let Some((_, roi)) = active {
         let side = if state.lens_preview_side == "right" {
             &roi.right
         } else {
@@ -1221,6 +1328,7 @@ fn sync_roi_points(state: &AppState, app: &RecoApp) {
     };
     app.set_roi_points_x(slint::ModelRc::new(slint::VecModel::from(xs)));
     app.set_roi_points_y(slint::ModelRc::new(slint::VecModel::from(ys)));
+    state.shown_mask = shown;
 }
 
 /// Install the standard tracing subscriber + log bridge.
@@ -1674,7 +1782,9 @@ fn main() -> anyhow::Result<()> {
             s.left_input = Some(input);
             s.left_path = Some(first);
             drop(s);
-            try_init_and_update(&state_ref, &app_weak);
+            if !offer_session_reload(&state_ref, &app_weak, true) {
+                try_init_and_update(&state_ref, &app_weak);
+            }
         }
     });
 
@@ -1812,7 +1922,9 @@ fn main() -> anyhow::Result<()> {
         s.left_input = Some(reco_io::stitch_job::InputPath::Single(path.clone()));
         s.left_path = Some(path);
         drop(s);
-        try_init_and_update(&state_ref, &app_weak);
+        if !offer_session_reload(&state_ref, &app_weak, true) {
+            try_init_and_update(&state_ref, &app_weak);
+        }
     });
 
     let app_weak = app.as_weak();
@@ -1945,7 +2057,7 @@ fn main() -> anyhow::Result<()> {
                 _ => None,
             }
         };
-        let Some((left, right, cal_path)) = paths else {
+        let Some((_, _, cal_path)) = paths else {
             let mut s = state_ref.borrow_mut();
             if let Some(app) = app_weak.upgrade() {
                 s.toasts.push(
@@ -1981,20 +2093,47 @@ fn main() -> anyhow::Result<()> {
         let left_png = tmp_dir.join("left.png");
         let right_png = tmp_dir.join("right.png");
 
-        let current_secs = {
-            let s = state_ref.borrow();
-            if s.playback.fps() > 0.0 {
-                s.playback.frame_index() as f64 / s.playback.fps()
-            } else {
-                1.0
-            }
+        // The frame under the playhead, from the right file of a split
+        // recording and shifted by the sync offset, as the preview shows it.
+        let (frame_secs, left_frame, right_frame, mask_json) = {
+            let mut s = state_ref.borrow_mut();
+            let frame_index = s.playback.frame_index();
+            let secs = playhead_secs(&s);
+            let sync = s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0);
+            let frames_in = |p: &std::path::Path| {
+                reco_io::ffmpeg::calibration_io::probe_video(p)
+                    .ok()
+                    .map(|v| v.total_frames)
+            };
+            let locate = |input: Option<&reco_io::stitch_job::InputPath>, left: bool| {
+                input.and_then(|i| {
+                    field_masks::locate_frame(
+                        i,
+                        field_masks::camera_frame(frame_index, sync, left),
+                        frames_in,
+                    )
+                })
+            };
+            let left_frame = locate(s.left_input.as_ref(), true);
+            let right_frame = locate(s.right_input.as_ref(), false);
+            // Pre-fill the editor with the mask in effect at this frame.
+            let mask_json = serde_json::json!({
+                "field_roi": effective_roi(&s, secs).map(|(_, roi)| roi.clone())
+            })
+            .to_string();
+            s.roi_edit_secs = Some(secs);
+            (secs, left_frame, right_frame, mask_json)
         };
-        let _seek_str = format!("{:.2}", current_secs);
-        let frame_index = {
-            let s = state_ref.borrow();
-            s.playback.frame_index()
-        };
-        let extract_frame = |video: &std::path::Path, out: &std::path::Path, idx: u64| {
+        let extract_frame = |located: Option<(PathBuf, u64)>, out: &std::path::Path| {
+            let Some((video, idx)) = located else {
+                log::warn!("ROI editor: could not locate the playhead frame");
+                return;
+            };
+            log::info!(
+                "ROI editor: frame {idx} of {} for the mask at {frame_secs:.2}s",
+                video.display()
+            );
+            let video = video.as_path();
             match reco_io::ffmpeg::calibration_io::extract_frames(video, &[idx]) {
                 Ok(frames) if !frames.is_empty() => {
                     let yuv = &frames[0];
@@ -2028,8 +2167,8 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => log::error!("Frame extraction failed for {}: {e}", video.display()),
             }
         };
-        extract_frame(&left, &left_png, frame_index);
-        extract_frame(&right, &right_png, frame_index);
+        extract_frame(left_frame, &left_png);
+        extract_frame(right_frame, &right_png);
         log::info!(
             "ROI frame extraction: left={} right={}",
             left_png.exists(),
@@ -2048,7 +2187,7 @@ fn main() -> anyhow::Result<()> {
             .map(|bytes| format!("data:image/png;base64,{}", b64.encode(&bytes)))
             .unwrap_or_default();
 
-        let cal_json_str = std::fs::read_to_string(&cal_path).unwrap_or_else(|_| "{}".into());
+        let frame_time = format_clock(frame_secs);
 
         // Template is embedded at compile time so deployed binaries work
         // without needing the source tree.
@@ -2056,7 +2195,8 @@ fn main() -> anyhow::Result<()> {
         let html = template
             .replace("'{{LEFT_IMAGE_DATA}}'", &format!("'{left_data}'"))
             .replace("'{{RIGHT_IMAGE_DATA}}'", &format!("'{right_data}'"))
-            .replace("{{CAL_JSON}}", &cal_json_str)
+            .replace("{{CAL_JSON}}", &mask_json)
+            .replace("{{FRAME_TIME}}", &frame_time)
             .replace("'{{CAL_PATH}}'", &format!("'{}'", cal_path.display()));
 
         let out_html = tmp_dir.join("roi_editor.html");
@@ -2097,7 +2237,10 @@ fn main() -> anyhow::Result<()> {
                 s.toasts.push(
                     crate::toast::Severity::Info,
                     "ROI editor opened in browser",
-                    "Draw field boundary, click Save ROI, then come back here and click Paste ROI.",
+                    format!(
+                        "Draw the field as seen at {frame_time}, click Save ROI, then come back \
+                         here and click Paste ROI. The mask applies from {frame_time}."
+                    ),
                 );
                 crate::toast::sync_to_ui(&s.toasts, &app);
             }
@@ -2154,22 +2297,41 @@ fn main() -> anyhow::Result<()> {
         };
 
         let point_count = roi.left.len() + roi.right.len();
-        if let Some(cal) = s.calibration.as_mut() {
-            cal.field_roi = Some(roi);
+        // The mask applies from the frame the editor was opened on (or
+        // the playhead, for JSON pasted without the editor).
+        let start = s.roi_edit_secs.take().unwrap_or_else(|| playhead_secs(&s));
+        let default = s.calibration.as_ref().and_then(|c| c.field_roi.clone());
+        // The first mask also becomes the calibration's default, for
+        // later matches with this rig (and the CLI without --field-masks).
+        if default.is_none()
+            && let Some(cal) = s.calibration.as_mut()
+        {
+            cal.field_roi = Some(roi.clone());
+            if let Err(e) = s.save_calibration() {
+                log::error!("Failed to save calibration with ROI: {e}");
+            }
         }
-        if let Err(e) = s.save_calibration() {
-            log::error!("Failed to save calibration with ROI: {e}");
-        }
+        let index = field_masks::set_mask(&mut s.field_masks, start, roi, default.as_ref());
+        let count = s.field_masks.len();
+        let start_secs = s.field_masks[index].start_secs;
+        log::info!(
+            "Field mask {} of {count} set from {start_secs:.2}s ({point_count} points)",
+            index + 1
+        );
+        s.edit.dirty_since.set(Some(Instant::now()));
 
         if let Some(app) = app_weak.upgrade() {
-            let has = point_count > 0;
-            app.set_has_roi(has);
-            sync_roi_points(&s, &app);
-            s.toasts.push(
-                crate::toast::Severity::Info,
-                "ROI applied",
-                format!("{point_count} points saved to calibration."),
-            );
+            sync_field_masks(&mut s, &app);
+            let detail = if count > 1 {
+                format!(
+                    "Applies from {} ({count} masks in this match). Saved with the match's cuts.",
+                    format_clock(start_secs)
+                )
+            } else {
+                format!("{point_count} points. Saved with the match's cuts.")
+            };
+            s.toasts
+                .push(crate::toast::Severity::Info, "Field mask set", detail);
             crate::toast::sync_to_ui(&s.toasts, &app);
         }
     });
@@ -2704,7 +2866,8 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cuts_rc = Rc::clone(&state.borrow().cuts);
-    register_cut_callbacks(&app, &cuts_rc);
+    let edit_dirty = Rc::clone(&state.borrow().edit.dirty_since);
+    register_cut_callbacks(&app, &cuts_rc, &edit_dirty);
 
     let state_ref = Rc::clone(&state);
     app.on_seek(move |fraction| {
@@ -3260,7 +3423,7 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         s.lens_preview_active = app.get_lens_preview_active();
         s.lens_preview_side = app.get_lens_preview_side().to_string();
-        sync_roi_points(&s, &app);
+        sync_roi_points(&mut s, &app);
         s.preview_dirty = true;
     });
 
@@ -3322,6 +3485,28 @@ fn main() -> anyhow::Result<()> {
             if let Some(model_path) = s.user_settings.ai_model_path.as_ref() {
                 app.set_export_model_path(model_path.to_string_lossy().to_string().into());
             }
+            app.set_export_player_model_path(
+                s.user_settings
+                    .ai_player_model_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+            );
+            app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
+            app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
+            let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
+            let ball_mode_conf = s.user_settings.ai_ball_mode_confidence.clamp(0.05, 0.95);
+            app.set_export_ball_confidence_field(field_conf);
+            app.set_export_ball_confidence_ball(ball_mode_conf);
+            app.set_export_ball_confidence(if app.get_export_tracking_mode() == "ball" {
+                ball_mode_conf
+            } else {
+                field_conf
+            });
+            app.set_export_player_confidence(
+                s.user_settings.ai_player_confidence.clamp(0.05, 0.95),
+            );
             let clip_secs = if s.playback.fps() > 0.0 {
                 s.playback.total_frames().unwrap_or(0) as f32 / s.playback.fps() as f32
             } else {
@@ -3369,6 +3554,63 @@ fn main() -> anyhow::Result<()> {
             s.user_settings.ai_model_path = Some(path);
             s.user_settings.save();
         }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_remove_field_mask(move |index| {
+        let mut s = state_ref.borrow_mut();
+        let index = index as usize;
+        if index >= s.field_masks.len() {
+            return;
+        }
+        let removed = s.field_masks.remove(index);
+        log::info!("Removed field mask from {:.2}s", removed.start_secs);
+        s.edit.dirty_since.set(Some(Instant::now()));
+        if let Some(app) = app_weak.upgrade() {
+            sync_field_masks(&mut s, &app);
+            let note = if s.field_masks.is_empty() {
+                "The calibration's mask applies again.".to_string()
+            } else {
+                format!("{} mask(s) left.", s.field_masks.len())
+            };
+            s.toasts.push(
+                Severity::Info,
+                "Field mask removed",
+                format!(
+                    "Removed the mask from {}. {note}",
+                    format_clock(removed.start_secs)
+                ),
+            );
+            crate::toast::sync_to_ui(&s.toasts, &app);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_pick_export_player_model(move || {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Select YOLO ONNX model for players")
+            .add_filter("ONNX", &["onnx"]);
+        if let Some(path) = dialog.pick_file()
+            && let Some(app) = app_weak.upgrade()
+        {
+            app.set_export_player_model_path(path.to_string_lossy().to_string().into());
+            let mut s = state_ref.borrow_mut();
+            s.user_settings.ai_player_model_path = Some(path);
+            s.user_settings.save();
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_clear_export_player_model(move || {
+        if let Some(app) = app_weak.upgrade() {
+            app.set_export_player_model_path("".into());
+        }
+        let mut s = state_ref.borrow_mut();
+        s.user_settings.ai_player_model_path = None;
+        s.user_settings.save();
     });
 
     let app_weak = app.as_weak();
@@ -3462,9 +3704,11 @@ fn main() -> anyhow::Result<()> {
         let codec_str = app.get_export_codec().to_string();
         let quality_str = app.get_export_quality().to_string();
         let blend = app.get_blend_width();
-        let start_secs = app.get_export_start_secs();
-        let end_secs = app.get_export_end_secs();
-        log::info!("Export range: start={start_secs:.1}s, end={end_secs:.1}s");
+        let (start_secs, end_secs) = export_range(&app);
+        log::info!(
+            "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
+            if app.get_export_test_range() { " (test range)" } else { "" }
+        );
         // With cuts, export the start/end window minus the cuts as
         // keep-segments instead of the plain window.
         let keep_segments = {
@@ -3472,14 +3716,13 @@ fn main() -> anyhow::Result<()> {
             if cuts.is_empty() {
                 None
             } else {
-                let (start, end) = export_window(&app);
-                Some(cuts.keep_ranges(start, end))
+                Some(cuts.keep_ranges(start_secs, end_secs))
             }
         };
         if let Some(ref segments) = keep_segments {
             if segments.is_empty() {
                 app.set_export_error_text(
-                    "Nothing to export: the cuts cover the whole start/end range.".into(),
+                    "Nothing to export: the cuts cover the whole range.".into(),
                 );
                 return;
             }
@@ -3497,7 +3740,13 @@ fn main() -> anyhow::Result<()> {
             enabled: app.get_export_autocam_enabled(),
             model_path: app.get_export_model_path().to_string(),
             tracking_mode: app.get_export_tracking_mode().to_string(),
-            detection_interval: app.get_export_detection_interval() as u32,
+            detection_interval: app.get_export_detection_interval().max(1) as u32,
+            player_model_path: app.get_export_player_model_path().to_string(),
+            player_interval: (app.get_export_detection_interval().max(1)
+                * app.get_export_player_every().max(1)) as u32,
+            ball_confidence: app.get_export_ball_confidence(),
+            player_confidence: app.get_export_player_confidence(),
+            field_masks: s.field_masks.clone(),
             lookahead_secs: app.get_export_lookahead_secs() as f64,
             preset: app.get_export_panner_preset().to_string(),
             framing: app.get_export_framing().to_string(),
@@ -3525,6 +3774,18 @@ fn main() -> anyhow::Result<()> {
         s.user_settings.default_codec = codec_str.clone();
         s.user_settings.default_quality = quality_str.clone();
         s.user_settings.default_blend_width = blend;
+        s.user_settings.ai_ball_interval = autocam.detection_interval;
+        s.user_settings.ai_player_every = app.get_export_player_every().max(1) as u32;
+        // The slider holds the current mode's ball confidence; the other
+        // mode's is kept aside.
+        if autocam.tracking_mode == "ball" {
+            s.user_settings.ai_ball_mode_confidence = autocam.ball_confidence;
+            s.user_settings.ai_ball_confidence = app.get_export_ball_confidence_field();
+        } else {
+            s.user_settings.ai_ball_confidence = autocam.ball_confidence;
+            s.user_settings.ai_ball_mode_confidence = app.get_export_ball_confidence_ball();
+        }
+        s.user_settings.ai_player_confidence = autocam.player_confidence;
         s.user_settings.save();
 
         // Reset cancel flag, start a fresh channel for completion.
@@ -3647,6 +3908,23 @@ fn main() -> anyhow::Result<()> {
 
     let state_ref = Rc::clone(&state);
     let app_weak = app.as_weak();
+    {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        app.on_answer_session_reload(move |accept| {
+            if let Some(app) = app_weak.upgrade() {
+                app.set_reload_dialog_open(false);
+            }
+            let pending = state_ref.borrow_mut().pending_reload.take();
+            match pending {
+                Some(p) if accept => apply_session_reload(&state_ref, &app_weak, p),
+                Some(p) => log::info!("Session reload from {} declined", p.edit_path.display()),
+                None => {}
+            }
+            try_init_and_update(&state_ref, &app_weak);
+        });
+    }
+
     app.on_submit_bug_report(move |user_message, contact, include_logs| {
         let mut s = state_ref.borrow_mut();
         let msg = user_message.to_string();
@@ -3734,6 +4012,16 @@ fn main() -> anyhow::Result<()> {
             }
 
             let mut s = state_ref.borrow_mut();
+
+            // Save trim/cut edits once they have been idle a moment.
+            if s.edit.dirty_since.get().is_some_and(|t| t.elapsed() >= EDIT_SAVE_DEBOUNCE)
+                && let Some(app) = app_weak.upgrade()
+            {
+                flush_edit_file(&mut s, &app);
+            }
+            if let Some(app) = app_weak.upgrade() {
+                sync_active_mask(&mut s, &app);
+            }
 
             // Check for update notification from the background thread.
             if let Ok(mut guard) = update_check.try_lock()
@@ -3962,8 +4250,7 @@ fn main() -> anyhow::Result<()> {
                         .is_some_and(|r| !r.left.is_empty() || !r.right.is_empty());
                     s.calibration = Some(cal);
                     if let Some(app) = app_weak.upgrade() {
-                        app.set_has_roi(has_roi);
-                        sync_roi_points(&s, &app);
+                        sync_field_masks(&mut s, &app);
                         s.toasts.push(
                             Severity::Info,
                             "Field ROI updated",
@@ -4034,6 +4321,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     app.run()?;
+    // Don't lose an edit made just before closing the window.
+    if state.borrow().edit.dirty_since.get().is_some() {
+        flush_edit_file(&mut state.borrow_mut(), &app);
+    }
     Ok(())
 }
 
@@ -4049,6 +4340,17 @@ fn export_window(app: &RecoApp) -> (f32, f32) {
     (start, end)
 }
 
+/// The range an export covers: the test range when it is on, otherwise
+/// the timeline's start/end window.
+fn export_range(app: &RecoApp) -> (f32, f32) {
+    if app.get_export_test_range() {
+        let start = app.get_export_test_start_secs().max(0.0);
+        (start, app.get_export_test_end_secs().max(start))
+    } else {
+        export_window(app)
+    }
+}
+
 /// Shortest allowed cut: one source frame.
 fn frame_secs(app: &RecoApp) -> f32 {
     let fps = app.get_fps();
@@ -4059,6 +4361,14 @@ fn frame_secs(app: &RecoApp) -> f32 {
 fn update_kept_secs(app: &RecoApp, cuts: &cuts::CutList) {
     let (start, end) = export_window(app);
     app.set_export_kept_secs(cuts.kept_secs(start, end).max(0.0));
+    update_test_kept_secs(app, cuts);
+}
+
+/// Refresh the export test range's kept-duration readout.
+fn update_test_kept_secs(app: &RecoApp, cuts: &cuts::CutList) {
+    let start = app.get_export_test_start_secs().max(0.0);
+    let end = app.get_export_test_end_secs();
+    app.set_export_test_kept_secs(cuts.kept_secs(start, end.max(start)).max(0.0));
 }
 
 /// Push the cut list to the timeline and refresh the kept duration.
@@ -4072,10 +4382,412 @@ fn sync_cuts(app: &RecoApp, cuts: &cuts::CutList) {
     update_kept_secs(app, cuts);
 }
 
+/// Autosave state for the per-match edit file (see [`edit_file`]).
+#[derive(Default)]
+struct EditState {
+    /// Edit file for the loaded inputs; `None` before inputs load. Also
+    /// identifies the inputs, so a new pair is noticed on load.
+    source: Option<PathBuf>,
+    /// False when the file exists but could not be read (corrupt, or
+    /// from a newer version): it is then left alone rather than replaced.
+    writable: bool,
+    /// Input file names recorded in the file, captured on load so a
+    /// flush during an input change still describes the old inputs.
+    left: Vec<String>,
+    right: Vec<String>,
+    /// Where those files are relative to the edit file (see
+    /// [`edit_file::relative_locations`]), captured with the names.
+    left_paths: Vec<String>,
+    right_paths: Vec<String>,
+    /// What the file holds (or the untrimmed state when there is no file
+    /// yet). Autosave writes only when the edit differs from this.
+    saved: Option<edit_file::EditFile>,
+    /// Set by every trim/cut change; the playback timer saves once it is
+    /// `EDIT_SAVE_DEBOUNCE` old. Shared with the Slint callbacks.
+    dirty_since: Rc<Cell<Option<Instant>>>,
+}
+
+/// The current trim and cuts as an edit file, or `None` before inputs load.
+fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
+    let dir = s.edit.source.as_ref()?.parent().unwrap_or(Path::new(""));
+    let (start, end) = export_window(app);
+    let cuts = s.cuts.borrow();
+    Some(edit_file::EditFile {
+        version: edit_file::VERSION,
+        left: s.edit.left.clone(),
+        right: s.edit.right.clone(),
+        left_paths: s.edit.left_paths.clone(),
+        right_paths: s.edit.right_paths.clone(),
+        calibration: s
+            .calibration_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned()),
+        calibration_path: s
+            .calibration_path
+            .as_ref()
+            .and_then(|p| edit_file::relative_location(dir, p)),
+        duration_secs: app.get_clip_duration_secs() as f64,
+        start_secs: start as f64,
+        end_secs: end as f64,
+        cuts: cuts
+            .as_slice()
+            .iter()
+            .map(|&(start, end)| edit_file::CutEntry {
+                start: start as f64,
+                end: end as f64,
+            })
+            .collect(),
+        field_masks: s.field_masks.clone(),
+    })
+}
+
+/// Write the edit file if the trim/cuts changed since it was last saved
+/// or loaded. Never creates a file for an untouched (untrimmed) clip.
+fn flush_edit_file(s: &mut AppState, app: &RecoApp) {
+    s.edit.dirty_since.set(None);
+    let (Some(path), Some(current)) = (s.edit.source.clone(), current_edit(s, app)) else {
+        return;
+    };
+    if !s.edit.writable || s.edit.saved.as_ref() == Some(&current) {
+        return;
+    }
+    if current.is_untrimmed() && !path.exists() {
+        s.edit.saved = Some(current);
+        return;
+    }
+    match edit_file::save(&path, &current) {
+        Ok(()) => {
+            log::info!(
+                "Saved edit ({} cut(s), {:.1}-{:.1}s) to {}",
+                current.cuts.len(),
+                current.start_secs,
+                current.end_secs,
+                path.display()
+            );
+            s.edit.saved = Some(current);
+        }
+        Err(e) => {
+            log::warn!("Edit file save failed: {e}");
+            // Don't retry every tick; the next edit tries again.
+            s.edit.saved = Some(current);
+            s.toasts.push(Severity::Warn, "Could not save cuts", e);
+            crate::toast::sync_to_ui(&s.toasts, app);
+        }
+    }
+}
+
+/// After new inputs load (trim and cuts already reset to the whole clip),
+/// apply the inputs' edit file if there is one and it matches them.
+fn restore_edit_file(s: &mut AppState, app: &RecoApp, source: Option<PathBuf>) {
+    s.edit.source = source.clone();
+    s.edit.writable = true;
+    s.edit.left = s
+        .left_input
+        .as_ref()
+        .map(edit_file::file_names)
+        .unwrap_or_default();
+    s.edit.right = s
+        .right_input
+        .as_ref()
+        .map(edit_file::file_names)
+        .unwrap_or_default();
+    let dir = source
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new(""));
+    let locations = |input: Option<&reco_io::stitch_job::InputPath>| {
+        input
+            .map(|i| edit_file::relative_locations(dir, &edit_file::input_paths(i)))
+            .unwrap_or_default()
+    };
+    s.edit.left_paths = locations(s.left_input.as_ref());
+    s.edit.right_paths = locations(s.right_input.as_ref());
+    s.edit.saved = None;
+    let Some(path) = source else {
+        return;
+    };
+    let file_label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let clip_secs = app.get_clip_duration_secs() as f64;
+    match edit_file::load(&path) {
+        Ok(None) => {}
+        Ok(Some(file)) => match file.check_matches(&s.edit.left, &s.edit.right, clip_secs) {
+            Ok(()) => {
+                let end = if file.end_secs > 0.0 {
+                    file.end_secs.min(clip_secs)
+                } else {
+                    clip_secs
+                };
+                let start = file.start_secs.clamp(0.0, end);
+                app.set_export_start_secs(start as f32);
+                app.set_export_end_secs(end as f32);
+                {
+                    let mut cuts = s.cuts.borrow_mut();
+                    cuts.clear();
+                    for c in &file.cuts {
+                        cuts.add(
+                            c.start as f32,
+                            c.end as f32,
+                            clip_secs as f32,
+                            frame_secs(app),
+                        );
+                    }
+                    sync_cuts(app, &cuts);
+                }
+                s.field_masks = file.field_masks.clone();
+                s.field_masks
+                    .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                sync_field_masks(s, app);
+                let restored = s.cuts.borrow().len();
+                let masks = s.field_masks.len();
+                log::info!(
+                    "Restored edit ({restored} cut(s), {masks} field mask(s)) from {}",
+                    path.display()
+                );
+                let mask_note = if masks > 0 {
+                    format!(", {masks} field mask(s)")
+                } else {
+                    String::new()
+                };
+                s.toasts.push(
+                    Severity::Info,
+                    "Edit restored",
+                    format!(
+                        "{restored} cut(s){mask_note} and the start/end range from {file_label}."
+                    ),
+                );
+                crate::toast::sync_to_ui(&s.toasts, app);
+            }
+            Err(reason) => {
+                log::warn!("Edit file {} not applied: {reason}", path.display());
+                s.toasts.push(
+                    Severity::Warn,
+                    "Edit file not applied",
+                    format!(
+                        "{file_label} doesn't match these videos: {reason}. \
+                         It will be replaced if you trim or cut this clip."
+                    ),
+                );
+                crate::toast::sync_to_ui(&s.toasts, app);
+            }
+        },
+        Err(e) => {
+            log::warn!("Edit file not loaded: {e}");
+            s.edit.writable = false;
+            s.toasts.push(
+                Severity::Warn,
+                "Edit file not loaded",
+                format!("{e}. It won't be overwritten; cuts made now are not saved."),
+            );
+            crate::toast::sync_to_ui(&s.toasts, app);
+        }
+    }
+    // The state now on screen matches the file (or the untrimmed clip),
+    // so the resets above don't count as edits.
+    s.edit.saved = current_edit(s, app);
+    s.edit.dirty_since.set(None);
+}
+
+/// Label for an input's file field: its name, plus the segment count
+/// for a chained recording.
+fn input_label(input: &reco_io::stitch_job::InputPath) -> String {
+    match input {
+        reco_io::stitch_job::InputPath::Single(p) => display_name(p),
+        reco_io::stitch_job::InputPath::Chained(ps) => {
+            format!("{} ({} segments)", display_name(&ps[0]), ps.len())
+        }
+    }
+}
+
+/// A session reload waiting for the user's answer in the in-app dialog.
+struct PendingReload {
+    edit_path: PathBuf,
+    plan: edit_file::ReloadPlan,
+    summary: String,
+}
+
+/// After the left video is picked: if its edit file names a right video,
+/// calibration or further left segments that are found on disk and not
+/// loaded yet, offer to load them (`ask == false` loads without asking,
+/// for automation).
+///
+/// The question is an in-app dialog, not a native message box: a native
+/// box blocks the event loop inside this callback and can open behind
+/// the main window, so the app looks frozen. Returns `true` when the
+/// dialog is up; the caller then leaves `try_init_and_update` to the
+/// answer, so the pipeline is built once with the whole session.
+fn offer_session_reload(
+    state: &Rc<RefCell<AppState>>,
+    app_weak: &slint::Weak<RecoApp>,
+    ask: bool,
+) -> bool {
+    let (edit_path, file, plan) = {
+        let s = state.borrow();
+        let Some(left) = s.left_input.as_ref() else {
+            return false;
+        };
+        let edit_path = edit_file::path_for(left);
+        // Unreadable files are reported when the inputs load.
+        let Ok(Some(file)) = edit_file::load(&edit_path) else {
+            return false;
+        };
+        let Some(plan) = edit_file::plan_reload(
+            &edit_path,
+            &file,
+            left,
+            s.right_input.as_ref(),
+            s.calibration_path.as_deref(),
+        ) else {
+            return false;
+        };
+        (edit_path, file, plan)
+    };
+    if plan.is_empty() {
+        if !plan.missing.is_empty() {
+            log::info!(
+                "Edit file {} names files that were not found: {}",
+                edit_path.display(),
+                plan.missing.join(", ")
+            );
+        }
+        return false;
+    }
+
+    let mut lines = Vec::new();
+    if !plan.right.is_empty() {
+        let names: Vec<String> = plan.right.iter().map(|p| display_name(p)).collect();
+        lines.push(format!("Right video: {}", names.join(", ")));
+    }
+    if !plan.extra_left.is_empty() {
+        let names: Vec<String> = plan.extra_left.iter().map(|p| display_name(p)).collect();
+        lines.push(format!("More left segments: {}", names.join(", ")));
+    }
+    if let Some(cal) = &plan.calibration {
+        lines.push(format!("Calibration: {}", display_name(cal)));
+    }
+    if !file.is_untrimmed() {
+        lines.push(format!(
+            "Edit: {} cut(s), start/end {:.0}-{:.0} s",
+            file.cuts.len(),
+            file.start_secs,
+            file.end_secs
+        ));
+    }
+    if !plan.missing.is_empty() {
+        lines.push(format!("Not found: {}", plan.missing.join(", ")));
+    }
+    let pending = PendingReload {
+        edit_path,
+        plan,
+        summary: lines.join("\n"),
+    };
+    let app = app_weak.upgrade();
+    if ask && let Some(app) = &app {
+        app.set_reload_dialog_text(
+            format!(
+                "{} lists the rest of this match:\n\n{}",
+                display_name(&pending.edit_path),
+                pending.summary
+            )
+            .into(),
+        );
+        app.set_reload_dialog_open(true);
+        log::info!(
+            "Offering session reload from {}",
+            pending.edit_path.display()
+        );
+        state.borrow_mut().pending_reload = Some(pending);
+        return true;
+    }
+    apply_session_reload(state, app_weak, pending);
+    false
+}
+
+/// Load the files of an accepted session reload.
+fn apply_session_reload(
+    state: &Rc<RefCell<AppState>>,
+    app_weak: &slint::Weak<RecoApp>,
+    pending: PendingReload,
+) {
+    let PendingReload {
+        edit_path,
+        plan,
+        summary,
+    } = pending;
+    log::info!(
+        "Loading session from {}: {}",
+        edit_path.display(),
+        summary.replace('\n', "; ")
+    );
+
+    let mut s = state.borrow_mut();
+    let app = app_weak.upgrade();
+    if s.bridge.is_some() {
+        s.unload_pipeline();
+        if let Some(app) = &app {
+            app.set_files_loaded(false);
+        }
+    }
+    if !plan.extra_left.is_empty()
+        && let Some(left) = s.left_input.as_ref()
+    {
+        let mut all = edit_file::input_paths(left);
+        all.extend(plan.extra_left.iter().cloned());
+        let input = reco_io::stitch_job::InputPath::Chained(all);
+        if let Some(app) = &app {
+            app.set_left_path(input_label(&input).into());
+        }
+        s.left_input = Some(input);
+    }
+    if !plan.right.is_empty() {
+        let input = if plan.right.len() == 1 {
+            reco_io::stitch_job::InputPath::Single(plan.right[0].clone())
+        } else {
+            reco_io::stitch_job::InputPath::Chained(plan.right.clone())
+        };
+        if let Some(app) = &app {
+            app.set_right_path(input_label(&input).into());
+        }
+        s.user_settings.push_right(plan.right[0].clone());
+        s.right_path = Some(plan.right[0].clone());
+        s.right_input = Some(input);
+    }
+    if let Some(cal) = &plan.calibration {
+        if let Some(app) = &app {
+            app.set_calibration_path(display_name(cal).into());
+        }
+        s.user_settings.push_calibration(cal.clone());
+        s.calibration_path = Some(cal.clone());
+    }
+    if let Some(app) = &app {
+        sync_recent_paths(&s.user_settings, app);
+        if !plan.missing.is_empty() {
+            s.toasts.push(
+                Severity::Warn,
+                "Some session files not found",
+                format!(
+                    "{} - pick them by hand. Looked next to {} and where they were saved.",
+                    plan.missing.join(", "),
+                    display_name(&edit_path)
+                ),
+            );
+            crate::toast::sync_to_ui(&s.toasts, app);
+        }
+    }
+}
+
 /// Wire the timeline's cut callbacks to the shared cut list.
-fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
+fn register_cut_callbacks(
+    app: &RecoApp,
+    cuts: &Rc<RefCell<cuts::CutList>>,
+    edit_dirty: &Rc<Cell<Option<Instant>>>,
+) {
     let app_weak = app.as_weak();
     let list = Rc::clone(cuts);
+    let dirty = Rc::clone(edit_dirty);
     app.on_add_export_cut(move |a, b| {
         let Some(app) = app_weak.upgrade() else {
             return -1;
@@ -4083,11 +4795,13 @@ fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
         let mut list = list.borrow_mut();
         let index = list.add(a, b, app.get_clip_duration_secs(), frame_secs(&app));
         sync_cuts(&app, &list);
+        dirty.set(Some(Instant::now()));
         index.map_or(-1, |i| i as i32)
     });
 
     let app_weak = app.as_weak();
     let list = Rc::clone(cuts);
+    let dirty = Rc::clone(edit_dirty);
     app.on_move_export_cut_edge(move |index, edge, t| {
         let Some(app) = app_weak.upgrade() else {
             return t;
@@ -4104,11 +4818,13 @@ fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
             frame_secs(&app),
         );
         sync_cuts(&app, &list);
+        dirty.set(Some(Instant::now()));
         moved.unwrap_or(t)
     });
 
     let app_weak = app.as_weak();
     let list = Rc::clone(cuts);
+    let dirty = Rc::clone(edit_dirty);
     app.on_remove_export_cut(move |index| {
         let Some(app) = app_weak.upgrade() else {
             return;
@@ -4118,10 +4834,12 @@ fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
             list.remove(index);
         }
         sync_cuts(&app, &list);
+        dirty.set(Some(Instant::now()));
     });
 
     let app_weak = app.as_weak();
     let list = Rc::clone(cuts);
+    let dirty = Rc::clone(edit_dirty);
     app.on_clear_export_cuts(move || {
         let Some(app) = app_weak.upgrade() else {
             return;
@@ -4129,6 +4847,7 @@ fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
         let mut list = list.borrow_mut();
         list.clear();
         sync_cuts(&app, &list);
+        dirty.set(Some(Instant::now()));
     });
 
     let list = Rc::clone(cuts);
@@ -4141,10 +4860,24 @@ fn register_cut_callbacks(app: &RecoApp, cuts: &Rc<RefCell<cuts::CutList>>) {
 
     let app_weak = app.as_weak();
     let list = Rc::clone(cuts);
+    let dirty = Rc::clone(edit_dirty);
+    {
+        let app_weak = app.as_weak();
+        let list = Rc::clone(cuts);
+        app.on_export_test_range_changed(move || {
+            if let (Some(app), Ok(list)) = (app_weak.upgrade(), list.try_borrow()) {
+                update_test_kept_secs(&app, &list);
+            }
+        });
+    }
+
     app.on_export_window_changed(move || {
         if let (Some(app), Ok(list)) = (app_weak.upgrade(), list.try_borrow()) {
             update_kept_secs(&app, &list);
         }
+        // Also fires for programmatic resets; autosave only writes when
+        // the edit actually differs from what is on disk.
+        dirty.set(Some(Instant::now()));
     });
 }
 
@@ -4302,10 +5035,10 @@ fn run_autoload(
     spec: AutoloadSpec,
 ) {
     log::info!(
-        "RECO_AUTOLOAD: preloading {} left + {} right segment(s), cal {}",
+        "RECO_AUTOLOAD: preloading {} left + {} right segment(s), cal {:?}",
         spec.left.len(),
         spec.right.len(),
-        spec.cal.display()
+        spec.cal
     );
     let make_input = |paths: &[PathBuf]| {
         if paths.len() == 1 {
@@ -4318,14 +5051,25 @@ fn run_autoload(
         let mut s = state.borrow_mut();
         s.left_input = Some(make_input(&spec.left));
         s.left_path = Some(spec.left[0].clone());
-        s.right_input = Some(make_input(&spec.right));
-        s.right_path = Some(spec.right[0].clone());
-        s.calibration_path = Some(spec.cal.clone());
         if let Some(app) = app_weak.upgrade() {
             app.set_left_path(display_name(&spec.left[0]).into());
-            app.set_right_path(display_name(&spec.right[0]).into());
-            app.set_calibration_path(display_name(&spec.cal).into());
         }
+        if !spec.right.is_empty() {
+            s.right_input = Some(make_input(&spec.right));
+            s.right_path = Some(spec.right[0].clone());
+            if let Some(app) = app_weak.upgrade() {
+                app.set_right_path(display_name(&spec.right[0]).into());
+            }
+        }
+        if let Some(cal) = &spec.cal {
+            s.calibration_path = Some(cal.clone());
+            if let Some(app) = app_weak.upgrade() {
+                app.set_calibration_path(display_name(cal).into());
+            }
+        }
+    }
+    if spec.right.is_empty() {
+        let _ = offer_session_reload(state, app_weak, false);
     }
     try_init_and_update(state, app_weak);
     if let Some(exp) = spec.export
@@ -4349,6 +5093,9 @@ fn run_autoload(
             app.set_export_model_path(model.display().to_string().into());
             app.set_export_tracking_mode("field".into());
             app.set_export_lookahead_secs(exp.lookahead_secs);
+        }
+        if let Some(player_model) = &exp.player_model {
+            app.set_export_player_model_path(player_model.display().to_string().into());
         }
         log::info!(
             "RECO_AUTOEXPORT: baseline {}; starting export 1/{} -> {} (lookahead {}s)",
@@ -4391,6 +5138,9 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
     // change (new load / appended segments) from a calibration-only
     // reload further down.
     let prev_total = s.playback.total_frames();
+    // Same for the inputs: a different pair with an identical frame
+    // count must still reset the trim and load its own edit file.
+    let prev_edit_source = s.edit.source.clone();
     match s.try_init() {
         Ok(true) => {
             let fps = s.playback.fps();
@@ -4483,12 +5233,8 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     }
                     _ => app.set_lookahead_risk_active(false),
                 }
-                app.set_has_roi(
-                    s.calibration
-                        .as_ref()
-                        .and_then(|c| c.field_roi.as_ref())
-                        .is_some_and(|r| !r.left.is_empty() || !r.right.is_empty()),
-                );
+                // The match's own masks count too, not just the calibration's.
+                sync_field_masks(&mut s, &app);
                 sync_frame_display(&app, s.playback.frame_index(), total, fps);
                 app.set_fps(fps as f32);
                 app.set_status_text(format!("Ready - {:.0} fps - {total} frames", fps).into());
@@ -4498,7 +5244,12 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                 // duration and silently truncate the export, so refresh it
                 // here. A manual trim survives a calibration-only reload,
                 // where the frame total is unchanged.
-                if prev_total != Some(total) && fps > 0.0 {
+                let edit_source = s.left_input.as_ref().map(edit_file::path_for);
+                if (prev_total != Some(total) || edit_source != prev_edit_source) && fps > 0.0 {
+                    // Pending edits belong to the previous inputs.
+                    if s.edit.dirty_since.get().is_some() {
+                        flush_edit_file(&mut s, &app);
+                    }
                     let clip_secs = total as f32 / fps as f32;
                     app.set_clip_duration_secs(clip_secs);
                     app.set_export_start_secs(0.0);
@@ -4506,9 +5257,13 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     // Cuts are times in the old input; drop them too.
                     s.cuts.borrow_mut().clear();
                     sync_cuts(&app, &s.cuts.borrow());
+                    // Masks belong to the old footage too.
+                    s.field_masks.clear();
+                    sync_field_masks(&mut s, &app);
                     log::info!(
                         "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
                     );
+                    restore_edit_file(&mut s, &app, edit_source);
                 }
                 if let Some(img) = img {
                     app.set_preview_frame(img);
@@ -4763,13 +5518,7 @@ fn handle_calibration_result(
                             .map(|p| display_name(p))
                             .unwrap_or_else(|| "(auto-calibrated)".into());
                         app.set_files_loaded(true);
-                        app.set_has_roi(
-                            state
-                                .calibration
-                                .as_ref()
-                                .and_then(|c| c.field_roi.as_ref())
-                                .is_some_and(|r| !r.left.is_empty() || !r.right.is_empty()),
-                        );
+                        sync_field_masks(state, &app);
                         app.set_calibration_path(cal_label.into());
                         sync_recent_paths(&state.user_settings, &app);
                         sync_frame_display(&app, state.playback.frame_index(), total, fps);

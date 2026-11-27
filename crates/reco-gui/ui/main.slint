@@ -4,118 +4,328 @@
 import { Button, VerticalBox, HorizontalBox, Slider, ProgressIndicator, LineEdit, ComboBox, CheckBox, ScrollView, TabWidget, Palette, StyleMetrics } from "std-widgets.slint";
 import { Timeline, CutRange } from "timeline.slint";
 
-/// One labeled slider row for the controls panel.
-component LabeledSlider inherits VerticalLayout {
-    in property <string> label;
-    in property <float> minimum;
-    in property <float> maximum;
-    in-out property <float> value;
-    in property <string> suffix: "";
-    in property <int> decimals: 2;
-    callback changed(float);
+/// Square step button for `NumericSlider`: steps once on press, then
+/// repeats while held (after a short delay). A tooltip says how far one
+/// step goes. `direction` is -1 (decrease) or +1 (increase); `shift`
+/// reports whether Shift was held on press, for coarse (x10) steps.
+component StepButton inherits Rectangle {
+    in property <int> direction;
+    in property <string> tip;
+    in property <string> target-label;
+    in property <bool> enabled: true;
+    callback step(int, bool);
 
-    spacing: 2px;
+    private property <bool> holding: false;
+    private property <bool> held-shift: false;
+    private property <bool> repeating: false;
+    private property <bool> tip-shown: false;
+    private property <bool> hovered: touch.has-hover;
 
-    HorizontalLayout {
-        Text {
-            text: root.label;
-            color: #bbb;
-            font-size: 11px;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-        }
-        Text {
-            property <float> scale:
-                root.decimals <= 0 ? 1
-              : root.decimals == 1 ? 10
-              : root.decimals == 2 ? 100
-              : root.decimals == 3 ? 1000
-              : root.decimals == 4 ? 10000
-              : 100000;
-            text: (root.decimals == 0
-                ? round(root.value)
-                : round(root.value * scale) / scale) + root.suffix;
-            color: #888;
-            font-size: 11px;
-            vertical-alignment: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: touch.has-hover ? #555 : #3a3a3a;
+    background: touch.pressed ? #1f1f1f : touch.has-hover ? #363636 : #282828;
+    opacity: root.enabled ? 1 : 0.4;
+
+    accessible-role: button;
+    accessible-label: (root.direction < 0 ? "Decrease " : "Increase ") + root.target-label;
+    accessible-action-default => { root.step(root.direction, false); }
+
+    changed hovered => {
+        if (!self.hovered) {
+            tip-popup.close();
+            self.tip-shown = false;
         }
     }
 
-    Slider {
-        minimum: root.minimum;
-        maximum: root.maximum;
-        value <=> root.value;
-        changed(v) => { root.changed(v); }
+    Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        commands: root.direction < 0 ? "M 6.5 2 L 3.5 5 L 6.5 8" : "M 3.5 2 L 6.5 5 L 3.5 8";
+        stroke: touch.has-hover ? #fff : #ccc;
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                tip-popup.close();
+                root.held-shift = e.modifiers.shift;
+                root.repeating = false;
+                root.holding = true;
+                root.step(root.direction, root.held-shift);
+            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.holding = false;
+            }
+        }
+    }
+
+    // Hold to repeat: wait, then step at a steady rate.
+    Timer {
+        interval: root.repeating ? 60ms : 400ms;
+        running: root.holding && touch.pressed;
+        triggered => {
+            root.repeating = true;
+            root.step(root.direction, root.held-shift);
+        }
+    }
+
+    Timer {
+        interval: 600ms;
+        running: root.hovered && !root.holding && !root.tip-shown && root.tip != "";
+        triggered => {
+            root.tip-shown = true;
+            tip-popup.show();
+        }
+    }
+
+    // Opens above the button, extending inward from the panel edge.
+    tip-popup := PopupWindow {
+        close-policy: no-auto-close;
+        x: root.direction < 0 ? 0 : root.width - self.width;
+        y: -self.height - 4px;
+        width: tip-text.preferred-width + 14px;
+        height: tip-text.preferred-height + 8px;
+
+        Rectangle {
+            background: #202020;
+            border-color: #ffffff30;
+            border-width: 1px;
+            border-radius: 3px;
+        }
+        tip-text := Text {
+            text: root.tip;
+            color: #e0e0e0;
+            font-size: 11px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 }
 
-/// Slider with left/right step buttons (default 0.2% of range) and
-/// direct numeric input while preserving the slider itself.
+/// Small "?" badge that shows `text` in a popup on hover (or click,
+/// for touch screens). Used to keep help text out of the layout.
+component InfoTip inherits Rectangle {
+    in property <string> text;
+    /// Popup width; the text wraps inside it.
+    in property <length> tip-width: 280px;
+    /// Open the popup toward the left (for badges near a right edge).
+    in property <bool> open-left: false;
+
+    private property <bool> hovered: touch.has-hover;
+    private property <bool> shown: false;
+
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: touch.has-hover ? #bbb : #666;
+    background: touch.has-hover ? #333 : transparent;
+
+    accessible-role: button;
+    accessible-label: "Help";
+    accessible-description: root.text;
+
+    changed hovered => {
+        if (!self.hovered) {
+            popup.close();
+            self.shown = false;
+        }
+    }
+
+    Text {
+        text: "?";
+        color: touch.has-hover ? #fff : #999;
+        font-size: 10px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: help;
+        clicked => {
+            root.shown = true;
+            popup.show();
+        }
+    }
+
+    Timer {
+        interval: 250ms;
+        running: root.hovered && !root.shown;
+        triggered => {
+            root.shown = true;
+            popup.show();
+        }
+    }
+
+    popup := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: root.open-left ? root.width - self.width : 0;
+        y: root.height + 4px;
+        width: root.tip-width;
+        height: popup-text.preferred-height + 12px;
+
+        Rectangle {
+            background: #202020;
+            border-color: #ffffff30;
+            border-width: 1px;
+            border-radius: 4px;
+        }
+        popup-text := Text {
+            x: 7px;
+            y: 6px;
+            width: parent.width - 14px;
+            text: root.text;
+            color: #e0e0e0;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+/// A field label with an optional "?" help badge after it.
+component LabelTip inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> tip;
+    in property <color> color: #ccc;
+    in property <length> font-size: 12px;
+    spacing: 4px;
+    Text {
+        text: root.text;
+        color: root.color;
+        font-size: root.font-size;
+        vertical-alignment: center;
+    }
+    if root.tip != "": InfoTip { text: root.tip; y: (parent.height - self.height) / 2; }
+    Rectangle { horizontal-stretch: 1; }
+}
+
+/// Square "x" button that clears or removes something.
+component ClearButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: touch.has-hover ? #666 : #3a3a3a;
+    background: touch.pressed ? #2a1818 : touch.has-hover ? #3a2020 : #282828;
+    opacity: root.enabled ? 1 : 0.4;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    Path {
+        width: 10px;
+        height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        commands: "M 1.5 1.5 L 8.5 8.5 M 8.5 1.5 L 1.5 8.5";
+        stroke: touch.has-hover ? #fff : #bbb;
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+        fill: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// One labeled slider row: label, a box to type an exact value, and the
+/// slider, optionally flanked by step buttons.
+///
+/// Typed values apply on Enter, on focus loss, or when stepping; Esc
+/// restores the current value. Only text the user actually edited is
+/// applied, so focusing the box and leaving never rounds the value to
+/// the displayed digits. Step buttons and Up/Down in the box move by
+/// `step` (x10 with Shift); the buttons repeat while held.
 component NumericSlider inherits VerticalLayout {
     in property <string> label;
     in property <float> minimum;
     in property <float> maximum;
     in-out property <float> value;
     in property <string> suffix: "";
-    in property <int> decimals: 4;
-    // 0.2% of (maximum - minimum) = 0.002
-    in property <float> step-fraction: 0.002;
+    /// Digits shown after the decimal point.
+    in property <int> decimals: 2;
+    /// Amount one step changes the value. 0 means one unit of the last
+    /// shown digit (`10^-decimals`).
+    in property <float> step: 0;
+    /// Show the step buttons beside the slider (off for narrow columns).
+    in property <bool> steppers: true;
+    /// Greyed out and inert when false.
+    in property <bool> enabled: true;
+    /// Help shown from a "?" after the label; none when empty.
+    in property <string> tip: "";
     callback changed(float);
 
-    private property <string> draft-text: "";
-    private property <bool> editing: false;
+    private property <float> step-size: root.step > 0 ? root.step : Math.pow(10, -root.decimals);
+    // True once the user has typed in the box since it was last synced;
+    // only then is the box's text applied as a new value.
+    private property <bool> typed: false;
 
-    function clamp-val(v: float) -> float {
-        return v < root.minimum ? root.minimum : (v > root.maximum ? root.maximum : v);
+    pure function fmt(v: float) -> string {
+        // Snap values that would print as "-0.00" to zero.
+        return (abs(v) < 0.5 * Math.pow(10, -root.decimals) ? 0 : v).to-fixed(max(0, root.decimals));
     }
 
-    function step-size() -> float {
-        return (root.maximum - root.minimum) * root.step-fraction;
-    }
-
-    private property <float> display-scale:
-        root.decimals <= 0 ? 1
-      : root.decimals == 1 ? 10
-      : root.decimals == 2 ? 100
-      : root.decimals == 3 ? 1000
-      : root.decimals == 4 ? 10000
-      : 100000;
-
-    function format-num(v: float) -> string {
-        if (root.decimals <= 0) {
-            return "" + (round(v) == 0 ? 0 : round(v));
-        }
-        return "" + ((round(v * root.display-scale) / root.display-scale) == 0
-            ? 0
-            : (round(v * root.display-scale) / root.display-scale));
-    }
-
-    function sync-display(v: float) {
-        root.draft-text = root.format-num(v);
-        input.text = root.draft-text;
+    function show-value() {
+        root.typed = false;
+        input.text = root.fmt(root.value);
     }
 
     function apply-value(next: float) {
-        root.value = root.clamp-val(next);
-        root.sync-display(root.value);
+        root.value = clamp(next, root.minimum, root.maximum);
+        root.show-value();
         root.changed(root.value);
     }
 
-    function commit-or-restore() {
-        root.editing = false;
-        if (input.text != "" && input.text.is-float()) {
+    // Apply the typed text if the user edited it and it parses;
+    // otherwise just show the current value again.
+    function commit-typed() {
+        if (root.typed && input.text.is-float()) {
             root.apply-value(input.text.to-float());
         } else {
-            root.sync-display(root.value);
+            root.show-value();
         }
     }
 
-    // Keep text synchronized even when `value` is updated externally (e.g. from Rust)
+    function step-by(direction: int, coarse: bool) {
+        root.commit-typed();
+        root.apply-value(root.value + direction * root.step-size * (coarse ? 10 : 1));
+    }
+
+    // Keep the box in sync with changes from the slider or from Rust,
+    // unless the user is mid-edit.
     changed value => {
-        if (!root.editing) {
-            root.sync-display(root.value);
+        if (!root.typed) {
+            input.text = root.fmt(root.value);
         }
     }
+    init => { input.text = root.fmt(root.value); }
 
     spacing: 2px;
 
@@ -124,13 +334,14 @@ component NumericSlider inherits VerticalLayout {
 
         Text {
             text: root.label;
-            color: #bbb;
+            color: root.enabled ? #bbb : #666;
             font-size: 11px;
             vertical-alignment: center;
-            horizontal-stretch: 1;
         }
+        if root.tip != "": InfoTip { text: root.tip; y: (parent.height - self.height) / 2; }
+        Rectangle { horizontal-stretch: 1; }
 
-        // Direct value input box (custom TextInput without LineEdit's 'x' clear icon)
+        // Value box (a bare TextInput: LineEdit would add a clear button).
         Rectangle {
             width: 62px;
             height: 22px;
@@ -141,6 +352,7 @@ component NumericSlider inherits VerticalLayout {
             clip: true;
 
             input := TextInput {
+                enabled: root.enabled;
                 x: 6px;
                 width: parent.width - 12px;
                 height: parent.height;
@@ -150,32 +362,33 @@ component NumericSlider inherits VerticalLayout {
                 horizontal-alignment: right;
                 single-line: true;
                 input-type: decimal;
-                text: root.format-num(root.value);
+                accessible-label: root.label;
 
                 changed has-focus => {
-                    if (self.has-focus) {
-                        root.draft-text = root.format-num(root.value);
-                        root.editing = true;
-                    } else if (root.editing) {
-                        root.commit-or-restore();
+                    if (!self.has-focus) {
+                        root.commit-typed();
                     }
                 }
 
-                edited => {
-                    root.editing = true;
-                    root.draft-text = self.text;
-                }
+                edited => { root.typed = true; }
 
                 accepted => {
-                    root.commit-or-restore();
+                    root.commit-typed();
                     self.clear-focus();
                 }
 
                 key-pressed(event) => {
                     if (event.text == Key.Escape) {
-                        root.editing = false;
-                        root.sync-display(root.value);
+                        root.show-value();
                         self.clear-focus();
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.step-by(1, event.modifiers.shift);
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.step-by(-1, event.modifiers.shift);
                         return accept;
                     }
                     return reject;
@@ -194,92 +407,39 @@ component NumericSlider inherits VerticalLayout {
     HorizontalLayout {
         spacing: 4px;
 
-        // Left button: -0.2% of slider range (-0.0006 on 0..0.3)
-        Rectangle {
-            width: 24px;
-            height: 24px;
-            border-radius: 4px;
-            border-width: 1px;
-            border-color: left-btn.has-hover ? #555 : #3a3a3a;
-            background: left-btn.pressed ? #1f1f1f : left-btn.has-hover ? #363636 : #282828;
-
-            Path {
-                width: 10px;
-                height: 10px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                viewbox-x: 0;
-                viewbox-y: 0;
-                viewbox-width: 10;
-                viewbox-height: 10;
-                commands: "M 6.5 2 L 3.5 5 L 6.5 8";
-                stroke: left-btn.has-hover ? #fff : #ccc;
-                stroke-width: 1.6px;
-                stroke-line-cap: round;
-                stroke-line-join: round;
-                fill: transparent;
-            }
-
-            left-btn := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    if (root.editing) {
-                        root.commit-or-restore();
-                    }
-                    input.clear-focus();
-                    root.apply-value(root.value - root.step-size());
-                }
+        if root.steppers: StepButton {
+            direction: -1;
+            target-label: root.label;
+            enabled: root.enabled;
+            tip: "−" + root.fmt(root.step-size) + root.suffix + " (hold to repeat, Shift ×10)";
+            step(dir, coarse) => {
+                input.clear-focus();
+                root.step-by(dir, coarse);
             }
         }
 
         Slider {
+            enabled: root.enabled;
             horizontal-stretch: 1;
             minimum: root.minimum;
             maximum: root.maximum;
+            step: root.step-size;
             value <=> root.value;
             changed(v) => {
-                root.editing = false;
+                root.typed = false;
                 input.clear-focus();
-                root.sync-display(v);
                 root.changed(v);
             }
         }
 
-        // Right button: +0.2% of slider range (+0.0006 on 0..0.3)
-        Rectangle {
-            width: 24px;
-            height: 24px;
-            border-radius: 4px;
-            border-width: 1px;
-            border-color: right-btn.has-hover ? #555 : #3a3a3a;
-            background: right-btn.pressed ? #1f1f1f : right-btn.has-hover ? #363636 : #282828;
-
-            Path {
-                width: 10px;
-                height: 10px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                viewbox-x: 0;
-                viewbox-y: 0;
-                viewbox-width: 10;
-                viewbox-height: 10;
-                commands: "M 3.5 2 L 6.5 5 L 3.5 8";
-                stroke: right-btn.has-hover ? #fff : #ccc;
-                stroke-width: 1.6px;
-                stroke-line-cap: round;
-                stroke-line-join: round;
-                fill: transparent;
-            }
-
-            right-btn := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    if (root.editing) {
-                        root.commit-or-restore();
-                    }
-                    input.clear-focus();
-                    root.apply-value(root.value + root.step-size());
-                }
+        if root.steppers: StepButton {
+            direction: 1;
+            target-label: root.label;
+            enabled: root.enabled;
+            tip: "+" + root.fmt(root.step-size) + root.suffix + " (hold to repeat, Shift ×10)";
+            step(dir, coarse) => {
+                input.clear-focus();
+                root.step-by(dir, coarse);
             }
         }
     }
@@ -300,6 +460,8 @@ component VramRiskSlider inherits VerticalLayout {
     in property <float> green-max;
     in property <float> red-min;
     in property <bool> risk-active: false;
+    /// Help shown from a "?" after the label; none when empty.
+    in property <string> tip: "";
     callback changed(float);
 
     spacing: 3px;
@@ -318,8 +480,9 @@ component VramRiskSlider inherits VerticalLayout {
             color: #bbb;
             font-size: 11px;
             vertical-alignment: center;
-            horizontal-stretch: 1;
         }
+        if root.tip != "": InfoTip { text: root.tip; y: (parent.height - self.height) / 2; }
+        Rectangle { horizontal-stretch: 1; }
         Text {
             text: !root.risk-active ? ""
                 : root.value <= root.green-max ? "safe"
@@ -733,6 +896,12 @@ export component RecoApp inherits Window {
     in-out property <string> calibration-step: "";
     in-out property <bool> has-both-videos: left-path != "" && right-path != "";
     in-out property <bool> has-roi: false;
+    // Field masks of the loaded match (start times), and the one in
+    // effect at the playhead (-1: none, the calibration's applies).
+    in-out property <[float]> field-mask-times: [];
+    in-out property <int> field-mask-count: 0;
+    in-out property <int> active-field-mask: -1;
+    callback remove-field-mask(int);
     in-out property <[float]> roi-points-x: [];
     in-out property <[float]> roi-points-y: [];
     callback launch-roi-editor();
@@ -783,11 +952,46 @@ export component RecoApp inherits Window {
     // Fired when the start/end window changes so Rust can update the
     // kept duration.
     callback export-window-changed();
+    // Optional test range for the export only (not saved, does not
+    // change the timeline edit); cuts inside it still apply.
+    in-out property <bool> export-test-range: false;
+    in-out property <float> export-test-start-secs: 0.0;
+    in-out property <float> export-test-end-secs: 0.0;
+    // Seconds of video in the test range after cuts (set by Rust).
+    in-out property <float> export-test-kept-secs: 0.0;
+    callback export-test-range-changed();
+    changed export-test-range => { root.export-test-range-changed(); }
+    changed export-test-start-secs => { root.export-test-range-changed(); }
+    changed export-test-end-secs => { root.export-test-range-changed(); }
+
+    /// `h:mm:ss` or `m:ss`.
+    pure function fmt-hms(t: float) -> string {
+        return t >= 3600
+            ? floor(t / 3600) + ":" + root.two(floor((t - floor(t / 3600) * 3600) / 60)) + ":" + root.two(floor(t - floor(t / 60) * 60))
+            : floor(t / 60) + ":" + root.two(floor(t - floor(t / 60) * 60));
+    }
+    pure function two(n: int) -> string {
+        return n < 10 ? "0" + n : "" + n;
+    }
+
     changed export-start-secs => { root.export-window-changed(); }
     changed export-end-secs => { root.export-window-changed(); }
     in-out property <string> export-model-path: "";
     in-out property <string> export-tracking-mode: "field";
+    // Ball model (or the only model) runs every N frames.
     in-out property <int> export-detection-interval: 3;
+    // Optional dedicated player model (field mode); "" = none.
+    in-out property <string> export-player-model-path: "";
+    // The player model runs on every Nth ball-detection frame.
+    in-out property <int> export-player-every: 3;
+    // Minimum detection confidence per class.
+    in-out property <float> export-ball-confidence: 0.10;
+    // Ball confidence remembered per mode (ball mode needs a higher
+    // floor: a false ball moves the camera directly). The slider shows
+    // the current mode's; switching mode swaps them.
+    in-out property <float> export-ball-confidence-field: 0.10;
+    in-out property <float> export-ball-confidence-ball: 0.25;
+    in-out property <float> export-player-confidence: 0.40;
     in-out property <bool> export-autocam-enabled: false;
     // Panner tuning (mapped onto FieldPannerConfig in export.rs). Defaults
     // mirror the validated football defaults; lookahead defaults on because
@@ -1012,12 +1216,19 @@ export component RecoApp inherits Window {
     callback open-export-dialog();
     callback pick-export-output();
     callback pick-export-model();
+    callback pick-export-player-model();
+    callback clear-export-player-model();
     callback start-export();
     // Populate the visible panner controls from a named preset.
     callback apply-panner-preset(string);
     callback cancel-export();
     callback submit-bug-report(string, string, bool);
     in-out property <bool> bug-dialog-open: false;
+    // Session reload offer after picking a left video whose edit file
+    // lists the rest of the match (true = load them).
+    callback answer-session-reload(bool);
+    in-out property <bool> reload-dialog-open: false;
+    in-out property <string> reload-dialog-text: "";
     in-out property <string> bug-user-contact: "";
     callback show-in-folder(string);
     callback toggle-recording(string, string);
@@ -1324,7 +1535,7 @@ export component RecoApp inherits Window {
                                     }
                                 }
 
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "AKAZE threshold";
                                     minimum: 0.00005;
                                     maximum: 0.005;
@@ -1333,7 +1544,7 @@ export component RecoApp inherits Window {
                                     changed(v) => {}
                                 }
 
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "Detect Y min";
                                     minimum: 0;
                                     maximum: 0.5;
@@ -1342,7 +1553,7 @@ export component RecoApp inherits Window {
                                     changed(v) => {}
                                 }
 
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "Detect Y max";
                                     minimum: 0.5;
                                     maximum: 1.0;
@@ -1351,7 +1562,7 @@ export component RecoApp inherits Window {
                                     changed(v) => {}
                                 }
 
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "Skip end";
                                     minimum: 0;
                                     maximum: 60;
@@ -1400,6 +1611,7 @@ export component RecoApp inherits Window {
                             minimum: 0;
                             maximum: 0.3;
                             value <=> root.blend-width;
+                            step: 0.001;
                             decimals: 4;
                             changed(v) => { root.changed-blend-width(v); }
                         }
@@ -1409,6 +1621,7 @@ export component RecoApp inherits Window {
                             minimum: -30;
                             maximum: 30;
                             value <=> root.rig-tilt;
+                            step: 0.1;
                             suffix: "°";
                             decimals: 2;
                             changed(v) => { root.changed-rig-tilt(v); }
@@ -1419,6 +1632,7 @@ export component RecoApp inherits Window {
                             minimum: -15;
                             maximum: 15;
                             value <=> root.rig-roll;
+                            step: 0.05;
                             suffix: "°";
                             decimals: 2;
                             changed(v) => { root.changed-rig-roll(v); }
@@ -1448,18 +1662,24 @@ export component RecoApp inherits Window {
                         if root.files-loaded: HorizontalLayout {
                             spacing: 6px;
                             Text {
-                                text: root.has-roi ? "Field ROI: loaded" : "Field ROI: none";
+                                text: root.field-mask-count > 1
+                                    ? "Field mask " + (root.active-field-mask + 1) + " of " + root.field-mask-count
+                                    : root.has-roi ? "Field mask: set" : "Field mask: none";
                                 color: root.has-roi ? #8ae68a : #777;
                                 font-size: 11px;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
+                            }
+                            InfoTip {
+                                text: "Move to a frame where the camera is in place, then click Set mask. The mask applies from that time on; set another later (e.g. after half-time) if the camera moved. Blue flags on the timeline mark each one: click to jump there, right-click to remove. Players count when their feet are inside the mask; a ball already being tracked can be followed a little way outside it.";
+                                y: (parent.height - self.height) / 2;
                             }
                         }
 
                         if root.files-loaded: HorizontalLayout {
                             spacing: 4px;
                             Button {
-                                text: root.has-roi ? "Edit ROI..." : "Set ROI...";
+                                text: "Set mask at " + root.current-time-text + "...";
                                 horizontal-stretch: 1;
                                 clicked => { root.launch-roi-editor(); }
                             }
@@ -1475,13 +1695,6 @@ export component RecoApp inherits Window {
                                 root.roi-manual-json = text;
                                 root.paste-roi();
                             }
-                        }
-
-                        if root.files-loaded && !root.has-roi: Text {
-                            text: "Draw in browser, Copy ROI, then Paste or type JSON above.";
-                            color: root.text-dim;
-                            font-size: 10px;
-                            wrap: word-wrap;
                         }
 
                         Rectangle { height: 1px; background: root.border-subtle; }
@@ -1665,7 +1878,7 @@ export component RecoApp inherits Window {
                         font-weight: 600;
                     }
 
-                    if !root.lens-preview-active: LabeledSlider {
+                    if !root.lens-preview-active: NumericSlider {
                         label: "Field of view";
                         minimum: 20;
                         maximum: 150;
@@ -1764,26 +1977,26 @@ export component RecoApp inherits Window {
 
                             if root.lens-selected-camera == "left" || root.lens-selected-camera == "both": VerticalLayout {
                                 spacing: 4px;
-                                NumericSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-left-fx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-left-fy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-left-cx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-left-cy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k1; decimals: 4; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k2; decimals: 4; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k3; decimals: 4; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k4; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-left-fx; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-left-fy; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-left-cx; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-left-cy; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k1; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k2; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k3; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-left-k4; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
                             }
 
                             if root.lens-selected-camera == "right": VerticalLayout {
                                 spacing: 4px;
-                                NumericSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-right-fx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-right-fy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-right-cx; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-right-cy; decimals: 2; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k1; decimals: 4; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k2; decimals: 4; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k3; decimals: 4; changed(v) => { root.changed-lens-param(); } }
-                                NumericSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k4; decimals: 4; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "fx"; minimum: root.lens-fx-min; maximum: root.lens-fx-max; value <=> root.lens-right-fx; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "fy"; minimum: root.lens-fy-min; maximum: root.lens-fy-max; value <=> root.lens-right-fy; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cx"; minimum: root.lens-cx-min; maximum: root.lens-cx-max; value <=> root.lens-right-cx; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "cy"; minimum: root.lens-cy-min; maximum: root.lens-cy-max; value <=> root.lens-right-cy; decimals: 2; step: 0.5; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k1"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k1; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k2"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k2; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k3"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k3; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
+                                NumericSlider { label: "k4"; minimum: -root.lens-k-range; maximum: root.lens-k-range; value <=> root.lens-right-k4; decimals: 4; step: 0.001; changed(v) => { root.changed-lens-param(); } }
                             }
 
                             Button { text: "Reset Lens"; enabled: root.lens-dirty; clicked => { root.reset-lens(); } }
@@ -1806,8 +2019,8 @@ export component RecoApp inherits Window {
                             minimum: -1.0;
                             maximum: 1.0;
                             value <=> root.cal-intersect;
+                            step: 0.001;
                             decimals: 4;
-                            step-fraction: 0.0005;
                             changed(v) => { root.changed-cal-intersect(v); }
                         }
 
@@ -1816,6 +2029,7 @@ export component RecoApp inherits Window {
                             minimum: -0.6;
                             maximum: 0.6;
                             value <=> root.cal-camera-axis-offset;
+                            step: 0.002;
                             decimals: 4;
                             changed(v) => { root.changed-cal-camera-axis-offset(v); }
                         }
@@ -1825,6 +2039,7 @@ export component RecoApp inherits Window {
                             minimum: -0.1;
                             maximum: 0.1;
                             value <=> root.cal-x-ty;
+                            step: 0.0005;
                             decimals: 4;
                             changed(v) => { root.changed-cal-x-ty(v); }
                         }
@@ -1925,6 +2140,9 @@ export component RecoApp inherits Window {
                     remove-cut(index) => { root.remove-export-cut(index); }
                     clear-cuts => { root.clear-export-cuts(); }
                     cut-hit(t, tolerance) => { return root.export-cut-hit(t, tolerance); }
+                    mask-times: root.field-mask-times;
+                    active-mask: root.active-field-mask;
+                    mask-remove(index) => { root.remove-field-mask(index); }
                     seek(fraction) => { root.seek(fraction); }
                     request-focus => { root.refocus(); }
                 }
@@ -2550,6 +2768,48 @@ export component RecoApp inherits Window {
             }
         }
 
+        // ── Session reload dialog ──
+        // No click-outside dismiss: the pipeline waits for the answer.
+        if root.reload-dialog-open: Rectangle {
+            background: root.bg-scrim;
+            TouchArea {}
+
+            Rectangle {
+                width: 520px;
+                height: reload-layout.preferred-height;
+                background: root.bg-surface;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: root.border-mid;
+                TouchArea {}
+
+                reload-layout := VerticalLayout {
+                    padding: 24px;
+                    spacing: 14px;
+
+                    Text { text: "Load saved session?"; color: root.text-heading; font-size: 18px; font-weight: 600; }
+
+                    Text {
+                        text: root.reload-dialog-text;
+                        color: root.text-body;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button { text: "Not now"; clicked => { root.answer-session-reload(false); } }
+                        Button {
+                            text: "Load";
+                            primary: true;
+                            clicked => { root.answer-session-reload(true); }
+                        }
+                    }
+                }
+            }
+        }
+
         // Toast stack moved outside VerticalLayout (see below).
 
         // ── Export dialog (modal overlay) ──
@@ -2575,11 +2835,14 @@ export component RecoApp inherits Window {
 
                 TouchArea {}
 
+                VerticalLayout {
                 ScrollView {
+                    vertical-stretch: 1;
                     horizontal-scrollbar-policy: always-off;
 
                 VerticalBox {
                     padding: 24px;
+                    padding-bottom: 12px;
                     spacing: 14px;
 
                     Text {
@@ -2687,77 +2950,129 @@ export component RecoApp inherits Window {
                         }
                     }
 
-                    // Processing range (start/end with sliders and manual input)
-                    Text { text: "Processing range"; color: #ccc; font-size: 12px; }
-
-                    HorizontalBox {
-                        spacing: 8px;
-                        padding: 0;
-
-                        VerticalLayout {
-                            spacing: 3px;
-                            horizontal-stretch: 1;
-                            Text { text: "Start (s)"; color: #888; font-size: 11px; }
-                            Slider {
-                                minimum: 0;
-                                maximum: max(1, root.clip-duration-secs);
-                                value <=> root.export-start-secs;
-                                enabled: root.clip-duration-secs > 0;
-                                changed(v) => {
-                                    if v > root.export-end-secs { root.export-start-secs = root.export-end-secs; }
-                                }
-                            }
-                            LineEdit {
-                                text: root.export-start-secs == 0 ? "" : root.export-start-secs;
-                                placeholder-text: "0:00";
-                                edited(v) => {
-                                    root.export-start-secs = Math.min(max(0, v.to-float()), root.export-end-secs);
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            spacing: 3px;
-                            horizontal-stretch: 1;
-                            Text { text: "End (s)"; color: #888; font-size: 11px; }
-                            Slider {
-                                minimum: 0;
-                                maximum: max(1, root.clip-duration-secs);
-                                value <=> root.export-end-secs;
-                                enabled: root.clip-duration-secs > 0;
-                                changed(v) => {
-                                    if v < root.export-start-secs { root.export-end-secs = root.export-start-secs; }
-                                }
-                            }
-                            LineEdit {
-                                text: root.export-end-secs;
-                                placeholder-text: "";
-                                edited(v) => {
-                                    root.export-end-secs = Math.max(Math.min(v.to-float(), root.clip-duration-secs), root.export-start-secs);
-                                }
-                            }
-                        }
+                    // What to export: the timeline edit (trim + cuts), or a
+                    // short test range that leaves the edit untouched.
+                    LabelTip {
+                        text: "What to export";
+                        tip: "By default the export follows the timeline: from the start to the end handle, with the cut sections removed. Set those on the main window's timeline.";
                     }
 
                     Text {
-                        property <float> range-dur: root.export-kept-secs;
                         property <int> cut-count: root.export-cuts.length;
-                        text: range-dur <= 0
-                            ? "Duration: 0s (nothing to export)"
-                            : "Duration: " + round(range-dur * 10) / 10 + "s"
-                                + (cut-count == 0 ? "" : cut-count == 1 ? " (1 cut removed)" : " (" + cut-count + " cuts removed)");
-                        color: range-dur <= 0 ? #ff6666 : #888;
+                        text: "Timeline: " + root.fmt-hms(root.export-start-secs) + " - "
+                            + root.fmt-hms(root.export-end-secs > 0 ? root.export-end-secs : root.clip-duration-secs)
+                            + (cut-count == 0 ? "" : cut-count == 1 ? ", 1 cut removed" : ", " + cut-count + " cuts removed")
+                            + " (" + root.fmt-hms(root.export-kept-secs) + " of video)";
+                        color: root.export-test-range ? #777 : root.export-kept-secs <= 0 ? #ff6666 : #ccc;
                         font-size: 11px;
+                        wrap: word-wrap;
                     }
 
-                    CheckBox {
-                        text: "Record replay (stacked raw input for re-stitching)";
-                        checked <=> root.export-replay-enabled;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        CheckBox {
+                            text: "Export a test range only";
+                            checked <=> root.export-test-range;
+                            toggled => {
+                                // Start from the timeline's start, one minute long.
+                                if (self.checked && root.export-test-end-secs <= root.export-test-start-secs) {
+                                    root.export-test-start-secs = root.export-start-secs;
+                                    root.export-test-end-secs = min(
+                                        root.export-start-secs + 60,
+                                        root.export-end-secs > 0 ? root.export-end-secs : root.clip-duration-secs);
+                                }
+                            }
+                        }
+                        InfoTip {
+                            text: "Try the settings on a short piece before exporting the whole match. Only this range is exported; cuts inside it are still removed. The timeline's start, end and cuts are not changed. Turn it off to export the timeline edit.";
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
-                    CheckBox {
-                        text: "Save AI debug events (.jsonl for visualize_detections.py)";
-                        checked <=> root.export-events-enabled;
+                    if root.export-test-range: VerticalLayout {
+                        spacing: 6px;
+
+                        HorizontalBox {
+                            spacing: 8px;
+                            padding: 0;
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                horizontal-stretch: 1;
+                                Text { text: "Test start " + root.fmt-hms(root.export-test-start-secs); color: #888; font-size: 11px; }
+                                Slider {
+                                    minimum: 0;
+                                    maximum: max(1, root.clip-duration-secs);
+                                    value <=> root.export-test-start-secs;
+                                    enabled: root.clip-duration-secs > 0;
+                                    changed(v) => {
+                                        if v > root.export-test-end-secs { root.export-test-start-secs = root.export-test-end-secs; }
+                                    }
+                                }
+                                LineEdit {
+                                    text: round(root.export-test-start-secs * 10) / 10;
+                                    placeholder-text: "seconds";
+                                    edited(v) => {
+                                        if (v.is-float()) {
+                                            root.export-test-start-secs = Math.min(max(0, v.to-float()), root.export-test-end-secs);
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                horizontal-stretch: 1;
+                                Text { text: "Test end " + root.fmt-hms(root.export-test-end-secs); color: #888; font-size: 11px; }
+                                Slider {
+                                    minimum: 0;
+                                    maximum: max(1, root.clip-duration-secs);
+                                    value <=> root.export-test-end-secs;
+                                    enabled: root.clip-duration-secs > 0;
+                                    changed(v) => {
+                                        if v < root.export-test-start-secs { root.export-test-end-secs = root.export-test-start-secs; }
+                                    }
+                                }
+                                LineEdit {
+                                    text: round(root.export-test-end-secs * 10) / 10;
+                                    placeholder-text: "seconds";
+                                    edited(v) => {
+                                        if (v.is-float()) {
+                                            root.export-test-end-secs = Math.max(Math.min(v.to-float(), root.clip-duration-secs), root.export-test-start-secs);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: root.export-test-kept-secs <= 0
+                                ? "Nothing to export in this range"
+                                : "Test: " + root.fmt-hms(root.export-test-kept-secs) + " of video";
+                            color: root.export-test-kept-secs <= 0 ? #ff6666 : #ccc;
+                            font-size: 11px;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        CheckBox {
+                            text: "Record replay (for re-stitching later)";
+                            checked <=> root.export-replay-enabled;
+                        }
+                        InfoTip { text: "Also saves both camera inputs side by side in a second file, so the match can be stitched again later (new calibration or tracking settings) without the original videos."; y: (parent.height - self.height) / 2; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        CheckBox {
+                            text: "Save AI debug events (.jsonl)";
+                            checked <=> root.export-events-enabled;
+                        }
+                        InfoTip { text: "Writes every detection and camera decision to a .jsonl file next to the video. scripts/visualize_detections.py draws them over the footage."; y: (parent.height - self.height) / 2; }
+                        Rectangle { horizontal-stretch: 1; }
                     }
 
                     Rectangle { height: 1px; background: root.border-subtle; }
@@ -2791,17 +3106,21 @@ export component RecoApp inherits Window {
                     if root.export-autocam-enabled: VerticalLayout {
                         spacing: 8px;
 
+                        LabelTip {
+                            text: root.export-player-model-path == "" ? "Ball and player model" : "Ball model";
+                            tip: "The ONNX model that finds the ball. Without a player model it also finds the players.";
+                        }
                         HorizontalBox {
                             spacing: 6px;
                             padding: 0;
                             LineEdit {
                                 text: root.export-model-path;
-                                placeholder-text: "Pick a YOLO ONNX model…";
+                                placeholder-text: "No file selected (YOLO .onnx)";
                                 read-only: true;
                                 horizontal-stretch: 1;
                             }
                             Button {
-                                text: "Model…";
+                                text: "Select file…";
                                 clicked => { root.pick-export-model(); }
                             }
                         }
@@ -2810,10 +3129,39 @@ export component RecoApp inherits Window {
                         // detector never attaches and the export silently
                         // produces no tracking. Warn and block Start below.
                         if root.export-model-path == "": Text {
-                            text: "⚠ Pick a model - AI tracking needs one, and export is blocked until you do.";
+                            text: "Select a model file - AI tracking needs one, and export is blocked until you do.";
                             color: #e0a020;
                             font-size: 11px;
                             wrap: word-wrap;
+                        }
+
+                        // Optional second model just for players (field mode).
+                        LabelTip {
+                            text: root.export-tracking-mode == "field"
+                                ? "Player model (optional)" : "Player model (Field mode only)";
+                            color: root.export-tracking-mode == "field" ? #ccc : #777;
+                            tip: "Optional second model that only finds players, e.g. a COCO model such as yolo26n.onnx. Lets the ball model be one trained for the ball alone. Field mode only.";
+                        }
+                        HorizontalBox {
+                            spacing: 6px;
+                            padding: 0;
+                            LineEdit {
+                                text: root.export-player-model-path;
+                                placeholder-text: "None - the ball model finds players";
+                                read-only: true;
+                                enabled: root.export-tracking-mode == "field";
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Select file…";
+                                enabled: root.export-tracking-mode == "field";
+                                clicked => { root.pick-export-player-model(); }
+                            }
+                            if root.export-player-model-path != "": ClearButton {
+                                label: "Remove player model";
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.clear-export-player-model(); }
+                            }
                         }
 
                         HorizontalBox {
@@ -2823,33 +3171,109 @@ export component RecoApp inherits Window {
                             VerticalLayout {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
-                                Text { text: "Tracking mode"; color: #ccc; font-size: 12px; }
+                                LabelTip { text: "Tracking mode"; tip: "Field: follows the play, using the players and the ball. Ball: follows the ball alone (for ball-only models). Sweep: no AI, pans slowly across the whole view (for testing)."; }
                                 ComboBox {
                                     model: ["field", "ball", "sweep"];
                                     current-index: root.export-tracking-mode == "ball" ? 1
                                                  : root.export-tracking-mode == "sweep" ? 2
                                                  : 0;
-                                    selected(v) => { root.export-tracking-mode = v; }
+                                    selected(v) => {
+                                        if (root.export-tracking-mode == "ball") {
+                                            root.export-ball-confidence-ball = root.export-ball-confidence;
+                                        } else {
+                                            root.export-ball-confidence-field = root.export-ball-confidence;
+                                        }
+                                        root.export-tracking-mode = v;
+                                        root.export-ball-confidence = v == "ball"
+                                            ? root.export-ball-confidence-ball
+                                            : root.export-ball-confidence-field;
+                                    }
                                 }
                             }
 
                             VerticalLayout {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
-                                Text { text: "Detect every N frames"; color: #ccc; font-size: 12px; }
+                                LabelTip {
+                                    text: root.export-player-model-path == "" ? "Detect every" : "Ball: detect every";
+                                    tip: "How often the ball model runs. Every frame finds the ball most reliably; every 3rd frame is about 3x faster.";
+                                }
                                 ComboBox {
-                                    model: ["1", "3", "5", "10", "15", "30"];
-                                    current-index: root.export-detection-interval == 1 ? 0
-                                                 : root.export-detection-interval == 5 ? 2
-                                                 : root.export-detection-interval == 10 ? 3
-                                                 : root.export-detection-interval == 15 ? 4
-                                                 : root.export-detection-interval == 30 ? 5
-                                                 : 1;
+                                    model: ["1 frame", "2 frames", "3 frames", "5 frames", "10 frames", "15 frames", "30 frames"];
+                                    current-index: root.export-detection-interval == 2 ? 1
+                                                 : root.export-detection-interval == 3 ? 2
+                                                 : root.export-detection-interval == 5 ? 3
+                                                 : root.export-detection-interval == 10 ? 4
+                                                 : root.export-detection-interval == 15 ? 5
+                                                 : root.export-detection-interval == 30 ? 6
+                                                 : 0;
                                     selected(v) => {
-                                        root.export-detection-interval =
-                                            v == "1" ? 1 : v == "5" ? 5 : v == "10" ? 10
-                                            : v == "15" ? 15 : v == "30" ? 30 : 3;
+                                        root.export-detection-interval = [1, 2, 3, 5, 10, 15, 30][self.current-index];
                                     }
+                                }
+                            }
+                        }
+
+                        // The player model runs on a multiple of the ball
+                        // interval: the ball tracker counts a frame without
+                        // a ball run as a miss, so the ball sets the rhythm.
+                        VerticalLayout {
+                            spacing: 4px;
+                            LabelTip {
+                                text: "Players: detect every";
+                                color: root.export-tracking-mode == "field" && root.export-player-model-path != "" ? #ccc : #777;
+                                tip: "The player model runs on every Nth ball-detection frame. Players move slower than the ball, so a lower rate is usually enough.";
+                            }
+                            ComboBox {
+                                enabled: root.export-tracking-mode == "field" && root.export-player-model-path != "";
+                                model: [
+                                    "ball frame (" + root.export-detection-interval + " fr)",
+                                    "2nd ball frame (" + 2 * root.export-detection-interval + " fr)",
+                                    "3rd ball frame (" + 3 * root.export-detection-interval + " fr)",
+                                    "5th ball frame (" + 5 * root.export-detection-interval + " fr)",
+                                    "10th ball frame (" + 10 * root.export-detection-interval + " fr)",
+                                ];
+                                current-index: root.export-player-every == 2 ? 1
+                                             : root.export-player-every == 3 ? 2
+                                             : root.export-player-every == 5 ? 3
+                                             : root.export-player-every == 10 ? 4
+                                             : 0;
+                                selected(v) => {
+                                    root.export-player-every = [1, 2, 3, 5, 10][self.current-index];
+                                }
+                            }
+                        }
+
+                        HorizontalBox {
+                            spacing: 10px;
+                            padding: 0;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                NumericSlider {
+                                    label: "Ball confidence";
+                                    tip: "Minimum score for a ball detection. Lower finds more balls but also more false ones. Default 0.10 in Field mode, 0.25 in Ball mode (where a false ball moves the camera directly). Remembered per mode.";
+                                    minimum: 0.05;
+                                    maximum: 0.95;
+                                    step: 0.05;
+                                    decimals: 2;
+                                    steppers: false;
+                                    value <=> root.export-ball-confidence;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                NumericSlider {
+                                    label: "Player confidence";
+                                    tip: "Minimum score for a player detection. Default 0.40. Field mode only.";
+                                    minimum: 0.05;
+                                    maximum: 0.95;
+                                    step: 0.05;
+                                    decimals: 2;
+                                    steppers: false;
+                                    enabled: root.export-tracking-mode == "field";
+                                    value <=> root.export-player-confidence;
                                 }
                             }
                         }
@@ -2857,7 +3281,7 @@ export component RecoApp inherits Window {
                         // Style preset: sets the controls below; tweak after.
                         VerticalLayout {
                             spacing: 4px;
-                            Text { text: "Style preset"; color: #ccc; font-size: 12px; }
+                            LabelTip { text: "Style preset"; tip: "Sets the camera controls below in one go. You can adjust them afterwards."; }
                             ComboBox {
                                 model: ["broadcast", "action", "frame_all"];
                                 current-index: root.export-panner-preset == "action" ? 1
@@ -2878,7 +3302,7 @@ export component RecoApp inherits Window {
                             VerticalLayout {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
-                                Text { text: "Framing"; color: #ccc; font-size: 12px; }
+                                LabelTip { text: "Framing"; tip: "action: follows where most players are. frame_all: keeps every player in view (wider shots)."; }
                                 ComboBox {
                                     model: ["action", "frame_all"];
                                     current-index: root.export-framing == "frame_all" ? 1 : 0;
@@ -2889,7 +3313,7 @@ export component RecoApp inherits Window {
                             VerticalLayout {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
-                                Text { text: "Pitch"; color: #ccc; font-size: 12px; }
+                                LabelTip { text: "Pitch"; tip: "Pan left/right only, at a fixed height, instead of also tilting up and down."; }
                                 CheckBox {
                                     text: "Lock (horizontal-only)";
                                     checked <=> root.export-lock-pitch;
@@ -2903,6 +3327,7 @@ export component RecoApp inherits Window {
                         // GPU memory for the loaded source resolution.
                         VramRiskSlider {
                             label: "Lookahead (smoothness)";
+                            tip: "Looks this far ahead in the video before moving the camera, so it moves earlier and more smoothly. Uses GPU memory: the label shows whether it fits. 0 turns it off.";
                             minimum: 0.0;
                             maximum: 2.5;
                             value <=> root.export-lookahead-secs;
@@ -2927,7 +3352,7 @@ export component RecoApp inherits Window {
                                 VerticalLayout {
                                     spacing: 4px;
                                     horizontal-stretch: 1;
-                                    Text { text: "Cluster mode"; color: #ccc; font-size: 12px; }
+                                    LabelTip { text: "Cluster mode"; tip: "density: aims at the tightest group of players. trimmed_mean: aims at the average of most players."; }
                                     ComboBox {
                                         model: ["density", "trimmed_mean"];
                                         current-index: root.export-cluster-mode == "trimmed_mean" ? 1 : 0;
@@ -2938,26 +3363,30 @@ export component RecoApp inherits Window {
                                 VerticalLayout {
                                     spacing: 4px;
                                     horizontal-stretch: 1;
-                                    LabeledSlider {
+                                    NumericSlider {
                                         label: "Ball weight";
+                                        tip: "How strongly the ball pulls the camera away from the players (0 = ignore the ball, 1 = follow the ball).";
                                         minimum: 0.0;
                                         maximum: 1.0;
                                         value <=> root.export-ball-weight;
+                                        steppers: false;
                                         decimals: 2;
                                     }
                                 }
                             }
 
-                            LabeledSlider {
+                            NumericSlider {
                                 label: "Cluster bandwidth";
+                                tip: "Size of the player group the camera aims at (density mode). Larger takes in a more spread-out group.";
                                 minimum: 0.1;
                                 maximum: 0.6;
                                 value <=> root.export-cluster-bandwidth;
                                 suffix: " rad";
                                 decimals: 2;
                             }
-                            LabeledSlider {
+                            NumericSlider {
                                 label: "Dead-zone";
+                                tip: "The camera holds still while the target stays this close to the centre, which removes small wobbles.";
                                 minimum: 0.0;
                                 maximum: 0.5;
                                 value <=> root.export-dead-zone;
@@ -2965,69 +3394,76 @@ export component RecoApp inherits Window {
                                 decimals: 2;
                             }
 
-                            Text { text: "Field of view (degrees)"; color: #ccc; font-size: 12px; }
+                            LabelTip { text: "Field of view (degrees)"; tip: "Zoom limits, in degrees of view: Tight is the most zoomed in, Wide the most zoomed out, Default is where it starts."; }
                             HorizontalBox {
                                 spacing: 10px;
                                 padding: 0;
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "Tight";
                                     minimum: 10.0;
                                     maximum: 40.0;
                                     value <=> root.export-fov-tight;
+                                    steppers: false;
                                     decimals: 0;
                                 }
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "Default";
                                     minimum: 20.0;
                                     maximum: 60.0;
                                     value <=> root.export-fov-default;
+                                    steppers: false;
                                     decimals: 0;
                                 }
-                                LabeledSlider {
+                                NumericSlider {
                                     label: "Wide";
                                     minimum: 40.0;
                                     maximum: 90.0;
                                     value <=> root.export-fov-wide;
+                                    steppers: false;
                                     decimals: 0;
                                 }
                             }
                         }
                     }
 
-                    Rectangle { height: 10px; }
-
-                    HorizontalBox {
-                        spacing: 10px;
-                        padding: 0;
-
-                        Rectangle { horizontal-stretch: 1; }
-
-                        if root.export-error-text != "": Text {
-                            text: root.export-error-text;
-                            color: #e06060;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-
-                        Button {
-                            text: "Cancel";
-                            clicked => { root.export-dialog-open = false; root.export-error-text = ""; }
-                        }
-
-                        Button {
-                            text: "Start Export";
-                            primary: true;
-                            // Block when AI tracking is on but no model is
-                            // picked - otherwise the export runs with no
-                            // tracking and no warning.
-                            enabled: root.export-output-path != ""
-                                && !(root.export-autocam-enabled && root.export-model-path == "");
-                            clicked => { root.start-export(); }
-                        }
-                    }
                 }
                 }  // close ScrollView
+
+                // Footer: always visible; only the settings above scroll.
+                Rectangle { height: 1px; background: root.border-subtle; }
+                HorizontalBox {
+                    spacing: 10px;
+                    padding: 14px;
+                    padding-left: 24px;
+                    padding-right: 24px;
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    if root.export-error-text != "": Text {
+                        text: root.export-error-text;
+                        color: #e06060;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.export-dialog-open = false; root.export-error-text = ""; }
+                    }
+
+                    Button {
+                        text: "Start Export";
+                        primary: true;
+                        // Block when AI tracking is on but no model is
+                        // picked - otherwise the export runs with no
+                        // tracking and no warning.
+                        enabled: root.export-output-path != ""
+                            && !(root.export-autocam-enabled && root.export-model-path == "");
+                        clicked => { root.start-export(); }
+                    }
+                }
+                }  // close VerticalLayout
             }
         }
         // ── Lens profile picker dialog (modal) ──

@@ -48,6 +48,31 @@ pub struct GuiSettings {
     #[serde(default)]
     pub ai_model_path: Option<PathBuf>,
 
+    /// Last chosen dedicated player model (two-model tracking); `None`
+    /// when the main model finds players too.
+    #[serde(default)]
+    pub ai_player_model_path: Option<PathBuf>,
+
+    /// Ball model (or only model) detection interval, frames.
+    #[serde(default = "default_ai_ball_interval")]
+    pub ai_ball_interval: u32,
+
+    /// The player model runs on every Nth ball-detection frame.
+    #[serde(default = "default_ai_player_every")]
+    pub ai_player_every: u32,
+
+    /// Minimum ball detection confidence in field (and sweep) mode.
+    #[serde(default = "default_ai_ball_confidence")]
+    pub ai_ball_confidence: f32,
+
+    /// Minimum ball detection confidence in ball mode.
+    #[serde(default = "default_ai_ball_mode_confidence")]
+    pub ai_ball_mode_confidence: f32,
+
+    /// Minimum player detection confidence.
+    #[serde(default = "default_ai_player_confidence")]
+    pub ai_player_confidence: f32,
+
     /// Last window size, remembered across restarts. `None` means
     /// "use Slint's preferred-width / preferred-height defaults".
     #[serde(default)]
@@ -93,6 +118,31 @@ fn default_dark_mode() -> bool {
     true
 }
 
+fn default_ai_ball_interval() -> u32 {
+    3
+}
+fn default_ai_player_every() -> u32 {
+    3
+}
+fn default_ai_ball_confidence() -> f32 {
+    reco_autocam_defaults::BALL_CONFIDENCE
+}
+fn default_ai_ball_mode_confidence() -> f32 {
+    reco_autocam_defaults::BALL_MODE_CONFIDENCE
+}
+
+/// Detection defaults, matching reco-autocam's (which this crate only
+/// links with the `autocam` feature).
+mod reco_autocam_defaults {
+    /// `reco_autocam::DEFAULT_BALL_CONFIDENCE`.
+    pub const BALL_CONFIDENCE: f32 = 0.10;
+    /// `reco_autocam::DEFAULT_BALL_MODE_CONFIDENCE`.
+    pub const BALL_MODE_CONFIDENCE: f32 = 0.25;
+}
+fn default_ai_player_confidence() -> f32 {
+    0.40
+}
+
 fn default_codec() -> String {
     "h264".into()
 }
@@ -116,6 +166,12 @@ impl Default for GuiSettings {
             default_quality: default_quality(),
             default_blend_width: default_blend_width(),
             ai_model_path: None,
+            ai_player_model_path: None,
+            ai_ball_interval: default_ai_ball_interval(),
+            ai_player_every: default_ai_player_every(),
+            ai_ball_confidence: default_ai_ball_confidence(),
+            ai_ball_mode_confidence: default_ai_ball_mode_confidence(),
+            ai_player_confidence: default_ai_player_confidence(),
             window_size: None,
             window_maximized: false,
             recording_codec: default_codec(),
@@ -173,6 +229,19 @@ impl GuiSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "autocam")]
+    #[test]
+    fn detection_defaults_match_reco_autocam() {
+        assert_eq!(
+            reco_autocam_defaults::BALL_CONFIDENCE,
+            reco_autocam::DEFAULT_BALL_CONFIDENCE
+        );
+        assert_eq!(
+            reco_autocam_defaults::BALL_MODE_CONFIDENCE,
+            reco_autocam::DEFAULT_BALL_MODE_CONFIDENCE
+        );
+    }
 
     #[test]
     fn default_values_are_sensible() {

@@ -161,6 +161,13 @@ export component Timeline inherits Rectangle {
     /// 2 = inside the cut.
     pure callback cut-hit(float, float) -> int;
 
+    /// Start times of the match's field masks (blue flags), and the one
+    /// in effect at the playhead (-1: none / the calibration's).
+    in property <[float]> mask-times;
+    in property <int> active-mask: -1;
+    /// Right-click on a flag: remove that mask.
+    callback mask-remove(int);
+
     // ── View state ──
     // Raw values; `vs` / `vspan` are the clamped values everything uses.
     private property <float> view-start: 0;
@@ -443,6 +450,11 @@ export component Timeline inherits Rectangle {
                     width: max(1px, (cut.end - cut.start) / max(0.001, root.duration-secs) * parent.width);
                     background: #d04848;
                 }
+                for t in root.mask-times: Rectangle {
+                    x: t / max(0.001, root.duration-secs) * parent.width;
+                    width: 1px;
+                    background: #5aa0ff;
+                }
                 if root.zoomed: Rectangle {
                     x: root.vs / root.duration-secs * parent.width;
                     width: max(4px, root.vspan / root.duration-secs * parent.width);
@@ -489,14 +501,14 @@ export component Timeline inherits Rectangle {
                     x: root.x-of(self.t);
                     y: 0;
                     width: 1px;
-                    height: 6px;
-                    background: #5a5a5a;
+                    height: 7px;
+                    background: #8c8c8c;
                     Text {
                         x: 3px;
                         y: 0;
                         text: root.fmt-tick(parent.t);
-                        color: #6e6e6e;
-                        font-size: 9px;
+                        color: #b4b4b4;
+                        font-size: 10px;
                     }
                 }
 
@@ -663,6 +675,39 @@ export component Timeline inherits Rectangle {
                         return accept;
                     }
                 }
+
+                // Field mask changes: a blue flag where each mask starts.
+                // Click jumps there; right-click removes the mask.
+                for t[i] in root.mask-times: Rectangle {
+                    property <bool> active: i == root.active-mask;
+                    x: root.x-of(t) - 1px;
+                    width: 10px;
+                    Rectangle { x: 0; width: parent.active ? 2px : 1px; background: #5aa0ff; }
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: 9px;
+                        height: 7px;
+                        background: flag-touch.has-hover || parent.active ? #8cc0ff : #5aa0ff;
+                    }
+                    flag-touch := TouchArea {
+                        x: -3px;
+                        y: 0;
+                        width: 14px;
+                        height: 10px;
+                        enabled: root.enabled;
+                        mouse-cursor: pointer;
+                        pointer-event(e) => {
+                            if (e.kind != PointerEventKind.down) { return; }
+                            root.request-focus();
+                            if (e.button == PointerEventButton.right) {
+                                root.mask-remove(i);
+                            } else if (e.button == PointerEventButton.left) {
+                                root.seek-secs(t);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -686,7 +731,7 @@ export component Timeline inherits Rectangle {
                 vertical-alignment: center;
             }
             if root.trimmed: MiniButton {
-                text: "✕";
+                text: "×";
                 tip: "Clear all cuts and reset the in/out points to the whole clip";
                 enabled: root.enabled;
                 clicked => {
