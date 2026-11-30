@@ -960,9 +960,9 @@ export component RecoApp inherits Window {
     // Seconds of video in the test range after cuts (set by Rust).
     in-out property <float> export-test-kept-secs: 0.0;
     callback export-test-range-changed();
-    changed export-test-range => { root.export-test-range-changed(); }
-    changed export-test-start-secs => { root.export-test-range-changed(); }
-    changed export-test-end-secs => { root.export-test-range-changed(); }
+    changed export-test-range => { root.export-test-range-changed(); root.refresh-detections-status(); }
+    changed export-test-start-secs => { root.export-test-range-changed(); root.refresh-detections-status(); }
+    changed export-test-end-secs => { root.export-test-range-changed(); root.refresh-detections-status(); }
 
     /// `h:mm:ss` or `m:ss`.
     pure function fmt-hms(t: float) -> string {
@@ -974,8 +974,8 @@ export component RecoApp inherits Window {
         return n < 10 ? "0" + n : "" + n;
     }
 
-    changed export-start-secs => { root.export-window-changed(); }
-    changed export-end-secs => { root.export-window-changed(); }
+    changed export-start-secs => { root.export-window-changed(); root.refresh-detections-status(); }
+    changed export-end-secs => { root.export-window-changed(); root.refresh-detections-status(); }
     in-out property <string> export-model-path: "";
     in-out property <string> export-tracking-mode: "field";
     // Ball model (or the only model) runs every N frames.
@@ -1021,6 +1021,23 @@ export component RecoApp inherits Window {
     in-out property <float> export-fov-default: 40.0;
     in-out property <bool> export-replay-enabled: false;
     in-out property <bool> export-events-enabled: false;
+    // Saved detections: record the AI's output beside the left video and
+    // reuse it in later exports when it fits (status line set by Rust).
+    in-out property <bool> export-save-detections: true;
+    in-out property <bool> export-rerun-ai: false;
+    in-out property <string> export-detections-status: "";
+    callback refresh-detections-status();
+    changed export-save-detections => { root.refresh-detections-status(); }
+    changed export-rerun-ai => { root.refresh-detections-status(); }
+    changed export-autocam-enabled => { root.refresh-detections-status(); }
+    changed export-model-path => { root.refresh-detections-status(); }
+    changed export-player-model-path => { root.refresh-detections-status(); }
+    changed export-ball-crop-model-path => { root.refresh-detections-status(); }
+    changed export-tracking-mode => { root.refresh-detections-status(); }
+    changed export-detection-interval => { root.refresh-detections-status(); }
+    changed export-player-every => { root.refresh-detections-status(); }
+    changed export-ball-confidence => { root.refresh-detections-status(); }
+    changed export-player-confidence => { root.refresh-detections-status(); }
 
     // Export progress (also used by the main status bar).
     in-out property <bool> export-in-progress: false;
@@ -3081,6 +3098,34 @@ export component RecoApp inherits Window {
                         }
                         InfoTip { text: "Writes every detection and camera decision to a .jsonl file next to the video. scripts/visualize_detections.py draws them over the footage."; y: (parent.height - self.height) / 2; }
                         Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    if root.export-autocam-enabled: VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            CheckBox {
+                                text: "Save detections for faster re-exports";
+                                checked <=> root.export-save-detections;
+                            }
+                            InfoTip { text: "Saves what the AI finds (ball and players) in a _detections.jsonl file next to the left video. A later export of the same match with the same models, confidences, intervals and field masks skips the AI and is several times faster. Camera settings (preset, sliders, lookahead) can change freely."; y: (parent.height - self.height) / 2; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.export-save-detections: HorizontalLayout {
+                            spacing: 6px;
+                            CheckBox {
+                                text: "Re-run AI anyway";
+                                checked <=> root.export-rerun-ai;
+                            }
+                            InfoTip { text: "Run the AI even when saved detections fit, and update them, e.g. after retraining a model under the same file name."; y: (parent.height - self.height) / 2; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.export-save-detections && root.export-detections-status != "": Text {
+                            text: root.export-detections-status;
+                            color: #ccc;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
                     }
 
                     Rectangle { height: 1px; background: root.border-subtle; }

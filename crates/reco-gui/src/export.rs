@@ -84,6 +84,75 @@ pub struct AutocamUiConfig {
     pub fov_tight: f32,
     pub fov_wide: f32,
     pub fov_default: f32,
+    /// Save the AI's detections next to the left video and reuse them in
+    /// later exports when they fit (see [`crate::detections`]).
+    pub save_detections: bool,
+    /// Run the AI even when saved detections fit.
+    pub rerun_ai: bool,
+}
+
+/// The reco-autocam config for these export settings (panner tuning
+/// included). `field_roi` is the calibration's mask, used when the match
+/// has no masks of its own.
+#[cfg(feature = "autocam")]
+pub fn autocam_config(
+    ac: &AutocamUiConfig,
+    is_10bit: bool,
+    field_roi: Option<&reco_core::calibration::FieldRoi>,
+) -> reco_autocam::AutocamConfig {
+    let mode = match ac.tracking_mode.as_str() {
+        "ball" => reco_autocam::TrackingMode::Ball,
+        "sweep" => reco_autocam::TrackingMode::Sweep,
+        _ => reco_autocam::TrackingMode::Field,
+    };
+    // Map the GUI knobs onto FieldPannerConfig, leaving every other
+    // field at its validated default. Ball mode's ball_weight=1.0 is
+    // owned by setup_autocam, so we pass the slider value as-is.
+    let framing = match ac.framing.as_str() {
+        "frame_all" => reco_autocam::panners::FramingMode::FrameAll,
+        _ => reco_autocam::panners::FramingMode::Action,
+    };
+    let cluster_mode = match ac.cluster_mode.as_str() {
+        "trimmed_mean" => reco_autocam::panners::ClusterMode::TrimmedMean,
+        "most_in_frame" => reco_autocam::panners::ClusterMode::MostInFrame,
+        _ => reco_autocam::panners::ClusterMode::Density,
+    };
+    let panner_cfg = reco_autocam::panners::FieldPannerConfig {
+        framing,
+        cluster_mode,
+        cluster_bandwidth_rad: ac.cluster_bandwidth_rad,
+        dead_zone_rad: ac.dead_zone_rad,
+        ball_weight: ac.ball_weight,
+        ball_max_dist_from_cluster: ac.ball_reach_rad,
+        max_velocity_rad_per_sec: ac.max_pan_speed_rad_per_sec,
+        lock_pitch: ac.lock_pitch,
+        fov_tight: ac.fov_tight,
+        fov_wide: ac.fov_wide,
+        fov_default: ac.fov_default,
+        // Preset is the base; the visible knobs above overlay it
+        // (they mirror the preset until the user tweaks them).
+        ..reco_autocam::panners::FieldPannerConfig::from_preset_name(&ac.preset).unwrap_or_default()
+    };
+
+    let mut config = reco_autocam::AutocamConfig::new(&ac.model_path)
+        .with_tracking_mode(mode)
+        .with_detection_interval(ac.detection_interval as u64)
+        .with_player_interval(ac.player_interval as u64)
+        .with_confidence(ac.ball_confidence, ac.player_confidence)
+        .with_10bit(is_10bit);
+    if !ac.player_model_path.is_empty() {
+        config = config.with_player_model(&ac.player_model_path);
+    }
+    if !ac.ball_crop_model_path.is_empty() {
+        config = config.with_ball_crop_model(&ac.ball_crop_model_path);
+    }
+    config.field_panner_config = Some(panner_cfg);
+    if let Some(roi) = field_roi {
+        config = config.with_field_roi(roi.clone());
+    }
+    // The match's own masks (changing during the video) take
+    // precedence over the calibration's single mask.
+    config.with_field_roi_changes(ac.field_masks.clone())
 }
 
 /// Telemetry sink that forwards snapshots to the Slint UI thread.
@@ -148,6 +217,16 @@ pub fn run_export(
 
     let codec: Codec = codec_str.parse().unwrap_or_default();
     let quality: Quality = quality_str.parse().unwrap_or_default();
+    // Inputs and ranges for the detection cache decision (the originals
+    // move into the job below).
+    #[cfg(feature = "autocam")]
+    let cache_inputs = (
+        left.clone(),
+        right.clone(),
+        keep_segments
+            .clone()
+            .unwrap_or_else(|| vec![(start_secs, end_secs)]),
+    );
 
     #[cfg(feature = "autocam")]
     if autocam.enabled && autocam.tracking_mode != "sweep" && !autocam.model_path.is_empty() {
@@ -345,65 +424,28 @@ pub fn run_export(
         let status_weak = app_weak.clone();
         job = job.on_session(move |session, source| {
             let info = source.info();
-            let mode = match ac.tracking_mode.as_str() {
-                "ball" => reco_autocam::TrackingMode::Ball,
-                "sweep" => reco_autocam::TrackingMode::Sweep,
-                _ => reco_autocam::TrackingMode::Field,
-            };
             let is_10bit =
                 source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
-
-            // Map the GUI knobs onto FieldPannerConfig, leaving every other
-            // field at its validated default. Ball mode's ball_weight=1.0 is
-            // owned by setup_autocam, so we pass the slider value as-is.
-            let framing = match ac.framing.as_str() {
-                "frame_all" => reco_autocam::panners::FramingMode::FrameAll,
-                _ => reco_autocam::panners::FramingMode::Action,
-            };
-            let cluster_mode = match ac.cluster_mode.as_str() {
-                "trimmed_mean" => reco_autocam::panners::ClusterMode::TrimmedMean,
-                "most_in_frame" => reco_autocam::panners::ClusterMode::MostInFrame,
-                _ => reco_autocam::panners::ClusterMode::Density,
-            };
-            let panner_cfg = reco_autocam::panners::FieldPannerConfig {
-                framing,
-                cluster_mode,
-                cluster_bandwidth_rad: ac.cluster_bandwidth_rad,
-                dead_zone_rad: ac.dead_zone_rad,
-                ball_weight: ac.ball_weight,
-                ball_max_dist_from_cluster: ac.ball_reach_rad,
-                max_velocity_rad_per_sec: ac.max_pan_speed_rad_per_sec,
-                lock_pitch: ac.lock_pitch,
-                fov_tight: ac.fov_tight,
-                fov_wide: ac.fov_wide,
-                fov_default: ac.fov_default,
-                // Preset is the base; the visible knobs above overlay it
-                // (they mirror the preset until the user tweaks them).
-                ..reco_autocam::panners::FieldPannerConfig::from_preset_name(&ac.preset)
-                    .unwrap_or_default()
-            };
-
-            let mut autocam_config = reco_autocam::AutocamConfig::new(&ac.model_path)
-                .with_tracking_mode(mode)
-                .with_detection_interval(ac.detection_interval as u64)
-                .with_player_interval(ac.player_interval as u64)
-                .with_confidence(ac.ball_confidence, ac.player_confidence)
-                .with_10bit(is_10bit);
-            if !ac.player_model_path.is_empty() {
-                autocam_config = autocam_config.with_player_model(&ac.player_model_path);
+            let mut autocam_config = autocam_config(&ac, is_10bit, field_roi.as_ref());
+            let mut cache_note = "";
+            if ac.save_detections {
+                let (left, right, ranges) = &cache_inputs;
+                let choice = crate::detections::choose(
+                    &autocam_config,
+                    left,
+                    right,
+                    info.fps as f32,
+                    ranges,
+                    ac.rerun_ai,
+                );
+                log::info!("Export: {}", choice.text);
+                cache_note = if choice.replay {
+                    " (saved detections, AI skipped)"
+                } else {
+                    " (saving detections)"
+                };
+                autocam_config = autocam_config.with_detections(choice.cache);
             }
-            if !ac.ball_crop_model_path.is_empty() {
-                autocam_config = autocam_config.with_ball_crop_model(&ac.ball_crop_model_path);
-            }
-            autocam_config.field_panner_config = Some(panner_cfg);
-            let autocam_config = if let Some(roi) = field_roi.as_ref() {
-                autocam_config.with_field_roi(roi.clone())
-            } else {
-                autocam_config
-            };
-            // The match's own masks (changing during the video) take
-            // precedence over the calibration's single mask.
-            let autocam_config = autocam_config.with_field_roi_changes(ac.field_masks.clone());
             let result = reco_autocam::setup_autocam(
                 session,
                 &autocam_config,
@@ -411,7 +453,7 @@ pub fn run_export(
                 source.is_gpu_resident(),
             );
             let banner: String = match result {
-                Ok(true) => "AI tracking: active".into(),
+                Ok(true) => format!("AI tracking: active{cache_note}"),
                 Ok(false) => {
                     "AI tracking unavailable - build with --features tensorrt, or use CPU decode"
                         .into()

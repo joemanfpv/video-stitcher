@@ -177,10 +177,12 @@ pub fn run_camera(
             model_path.unwrap_or("")
         };
         if !effective_model.is_empty() || tracking_mode == reco_autocam::TrackingMode::Sweep {
+            // Live cameras have no video files to key a detection cache on.
             let autocam_config = detection.apply(
                 reco_autocam::AutocamConfig::new(effective_model)
                     .with_tracking_mode(tracking_mode)
                     .with_detection_interval(detection_interval),
+                &[],
             );
             let autocam_config = if let Some(roi) = field_roi.as_ref() {
                 autocam_config.with_field_roi(roi.clone())

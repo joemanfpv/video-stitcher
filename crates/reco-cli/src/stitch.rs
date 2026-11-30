@@ -313,6 +313,10 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         let model_path = model_path.to_owned();
         let interval = args.detection_interval;
         let detection = args.detection.clone();
+        let videos = vec![
+            std::path::PathBuf::from(args.left),
+            std::path::PathBuf::from(args.right),
+        ];
         let mode_str = args.tracking_mode.to_owned();
         let allow_fallback = args.allow_no_tracking;
         let tracking_failed = Arc::clone(&tracking_failed);
@@ -371,6 +375,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
                     .with_tracking_mode(mode)
                     .with_detection_interval(interval)
                     .with_10bit(is_10bit),
+                &videos,
             );
             if let Some(ref cfg) = panner_cfg {
                 autocam_config.field_panner_config = Some(cfg.clone());

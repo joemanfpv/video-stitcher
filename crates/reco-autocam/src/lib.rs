@@ -51,6 +51,7 @@
 
 mod class_roles;
 pub mod crop_tracker;
+pub mod detections_cache;
 pub mod panners;
 mod roi_filter;
 mod static_spots;
@@ -176,6 +177,10 @@ pub struct AutocamConfig {
     /// (cones, spare balls, logos; see [`StaticSpotFilter`]). `0`
     /// disables. Default: [`DEFAULT_STATIC_SPOT_SECS`].
     pub static_spot_secs: f64,
+    /// Save the detector stack's output for later exports, or replay a
+    /// saved file instead of running the models (see
+    /// [`detections_cache`]). `None`: run the models, save nothing.
+    pub detections: Option<detections_cache::DetectionCache>,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -232,7 +237,15 @@ impl AutocamConfig {
             ball_confidence: None,
             player_confidence: DEFAULT_PLAYER_CONFIDENCE,
             static_spot_secs: DEFAULT_STATIC_SPOT_SECS,
+            detections: None,
         }
+    }
+
+    /// Record to or replay from a detection cache (see
+    /// [`detections`](Self::detections)).
+    pub fn with_detections(mut self, cache: detections_cache::DetectionCache) -> Self {
+        self.detections = Some(cache);
+        self
     }
 
     /// Set the tracking mode.
@@ -709,7 +722,35 @@ pub fn setup_autocam(
     let detection_interval = config.detection_interval.max(1);
     let player_conf = config.player_confidence;
 
-    let has_model = !config.model_path.as_os_str().is_empty();
+    // Replay saved detections instead of loading and running the models.
+    let replay = match config
+        .detections
+        .as_ref()
+        .filter(|c| c.mode == detections_cache::CacheMode::Replay)
+    {
+        Some(cache) if tracking_mode != TrackingMode::Sweep => {
+            let want = detections_cache::DetectionSettings::for_config(config, &cache.videos, fps)?;
+            let file = detections_cache::CacheFile::read(&cache.path).map_err(|e| {
+                format!("can't read saved detections {}: {e}", cache.path.display())
+            })?;
+            if let Some(why) = file.header.settings.mismatch(&want) {
+                return Err(format!(
+                    "saved detections {} don't fit this export: {why}",
+                    cache.path.display()
+                )
+                .into());
+            }
+            log::info!(
+                "Autocam: replaying saved detections from {} ({} frames) - no models are run",
+                cache.path.display(),
+                file.frame_count()
+            );
+            Some(detections_cache::Replay::new(file))
+        }
+        _ => None,
+    };
+
+    let has_model = !config.model_path.as_os_str().is_empty() && replay.is_none();
     let detector = match player_model {
         _ if !has_model => None,
         Some(player_path) => {
@@ -785,11 +826,15 @@ pub fn setup_autocam(
         }
     };
 
-    let has_players = detector
+    let mut has_players = detector
         .as_ref()
         .is_some_and(ClassRoleDetector::has_players);
-    let detection_active = detector.is_some();
-    if let Some(detector) = detector {
+    let mut detection_active = detector.is_some();
+    if let Some(replay) = replay {
+        has_players = wants_players && replay.has_players();
+        detection_active = true;
+        target.set_detector(Box::new(replay));
+    } else if let Some(detector) = detector {
         let schedule = field_mask_schedule(config);
         let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> = if schedule.is_empty()
         {
@@ -842,6 +887,27 @@ pub fn setup_autocam(
             } else {
                 detector
             };
+        // Save what the whole stack reports, for later replays.
+        let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> = match config
+            .detections
+            .as_ref()
+            .filter(|c| c.mode == detections_cache::CacheMode::Record)
+        {
+            Some(cache) => {
+                match detections_cache::DetectionSettings::for_config(config, &cache.videos, fps) {
+                    Ok(settings) => Box::new(detections_cache::Recorder::new(
+                        detector,
+                        cache.path.clone(),
+                        settings,
+                    )),
+                    Err(e) => {
+                        log::warn!("Detection cache: not saving detections ({e})");
+                        detector
+                    }
+                }
+            }
+            None => detector,
+        };
         target.set_detector(detector);
     }
 

@@ -738,12 +738,40 @@ pub(crate) struct DetectionArgs {
     /// seconds (cones, spare balls, logos). 0 disables.
     #[arg(long, default_value_t = 20.0, value_parser = parse_secs)]
     pub static_ball_secs: f64,
+
+    /// Save what the detectors report to this file (added to it when it
+    /// already holds detections made with the same models and settings),
+    /// so later exports can skip the AI with --use-detections.
+    #[arg(long, conflicts_with = "use_detections")]
+    pub save_detections: Option<String>,
+
+    /// Use detections saved with --save-detections instead of running the
+    /// models. Refused when the file was made with other videos, models,
+    /// confidences, intervals or field masks.
+    #[arg(long)]
+    pub use_detections: Option<String>,
 }
 
 impl DetectionArgs {
     /// Apply these options to an autocam config.
     #[cfg(feature = "autocam")]
-    pub fn apply(&self, config: reco_autocam::AutocamConfig) -> reco_autocam::AutocamConfig {
+    /// `videos` (left, right) go into a detection cache's settings.
+    pub fn apply(
+        &self,
+        config: reco_autocam::AutocamConfig,
+        videos: &[std::path::PathBuf],
+    ) -> reco_autocam::AutocamConfig {
+        use reco_autocam::detections_cache::{CacheMode, DetectionCache};
+        let cache = |mode, path: &String| DetectionCache {
+            mode,
+            path: path.into(),
+            videos: videos.to_vec(),
+        };
+        let config = match (&self.save_detections, &self.use_detections) {
+            (Some(p), _) => config.with_detections(cache(CacheMode::Record, p)),
+            (None, Some(p)) => config.with_detections(cache(CacheMode::Replay, p)),
+            (None, None) => config,
+        };
         let config = config
             .with_player_interval(self.player_interval)
             .with_ball_confidence(self.ball_conf)

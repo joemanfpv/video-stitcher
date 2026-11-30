@@ -16,6 +16,8 @@
 //! textures with no CPU readback.
 
 mod cuts;
+#[cfg(feature = "autocam")]
+mod detections;
 mod edit_file;
 mod export;
 mod field_masks;
@@ -3479,6 +3481,15 @@ fn main() -> anyhow::Result<()> {
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
+    {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(&state);
+        app.on_refresh_detections_status(move || {
+            if let (Some(app), Ok(s)) = (app_weak.upgrade(), state_ref.try_borrow()) {
+                refresh_detections_status(&app, &s);
+            }
+        });
+    }
     app.on_open_export_dialog(move || {
         let s = state_ref.borrow();
         if let Some(app) = app_weak.upgrade() {
@@ -3529,6 +3540,7 @@ fn main() -> anyhow::Result<()> {
             if app.get_export_end_secs() == 0.0 {
                 app.set_export_end_secs(clip_secs);
             }
+            refresh_detections_status(&app, &s);
             app.set_export_dialog_open(true);
         }
     });
@@ -3782,32 +3794,7 @@ fn main() -> anyhow::Result<()> {
                     .join(", ")
             );
         }
-        let autocam = crate::export::AutocamUiConfig {
-            enabled: app.get_export_autocam_enabled(),
-            model_path: app.get_export_model_path().to_string(),
-            tracking_mode: app.get_export_tracking_mode().to_string(),
-            detection_interval: app.get_export_detection_interval().max(1) as u32,
-            player_model_path: app.get_export_player_model_path().to_string(),
-            ball_crop_model_path: app.get_export_ball_crop_model_path().to_string(),
-            player_interval: (app.get_export_detection_interval().max(1)
-                * app.get_export_player_every().max(1)) as u32,
-            ball_confidence: app.get_export_ball_confidence(),
-            player_confidence: app.get_export_player_confidence(),
-            field_masks: s.field_masks.clone(),
-            lookahead_secs: app.get_export_lookahead_secs() as f64,
-            preset: app.get_export_panner_preset().to_string(),
-            framing: app.get_export_framing().to_string(),
-            lock_pitch: app.get_export_lock_pitch(),
-            cluster_mode: app.get_export_cluster_mode().to_string(),
-            cluster_bandwidth_rad: app.get_export_cluster_bandwidth_deg().to_radians(),
-            dead_zone_rad: app.get_export_dead_zone_deg().to_radians(),
-            ball_weight: app.get_export_ball_weight(),
-            ball_reach_rad: app.get_export_ball_reach_deg().to_radians(),
-            max_pan_speed_rad_per_sec: app.get_export_max_pan_speed_deg().to_radians(),
-            fov_tight: app.get_export_fov_tight(),
-            fov_wide: app.get_export_fov_wide(),
-            fov_default: app.get_export_fov_default(),
-        };
+        let autocam = autocam_ui_config(&app, &s.field_masks);
         let replay_enabled = app.get_export_replay_enabled();
         let events_enabled = app.get_export_events_enabled();
         let events_path = if events_enabled {
@@ -4398,6 +4385,89 @@ fn export_range(app: &RecoApp) -> (f32, f32) {
     } else {
         export_window(app)
     }
+}
+
+/// Snapshot the export panel's AI settings (UI thread only).
+fn autocam_ui_config(
+    app: &RecoApp,
+    field_masks: &[reco_core::calibration::FieldRoiChange],
+) -> crate::export::AutocamUiConfig {
+    crate::export::AutocamUiConfig {
+        enabled: app.get_export_autocam_enabled(),
+        model_path: app.get_export_model_path().to_string(),
+        tracking_mode: app.get_export_tracking_mode().to_string(),
+        detection_interval: app.get_export_detection_interval().max(1) as u32,
+        player_model_path: app.get_export_player_model_path().to_string(),
+        ball_crop_model_path: app.get_export_ball_crop_model_path().to_string(),
+        player_interval: (app.get_export_detection_interval().max(1)
+            * app.get_export_player_every().max(1)) as u32,
+        ball_confidence: app.get_export_ball_confidence(),
+        player_confidence: app.get_export_player_confidence(),
+        field_masks: field_masks.to_vec(),
+        lookahead_secs: app.get_export_lookahead_secs() as f64,
+        preset: app.get_export_panner_preset().to_string(),
+        framing: app.get_export_framing().to_string(),
+        lock_pitch: app.get_export_lock_pitch(),
+        cluster_mode: app.get_export_cluster_mode().to_string(),
+        cluster_bandwidth_rad: app.get_export_cluster_bandwidth_deg().to_radians(),
+        dead_zone_rad: app.get_export_dead_zone_deg().to_radians(),
+        ball_weight: app.get_export_ball_weight(),
+        ball_reach_rad: app.get_export_ball_reach_deg().to_radians(),
+        max_pan_speed_rad_per_sec: app.get_export_max_pan_speed_deg().to_radians(),
+        fov_tight: app.get_export_fov_tight(),
+        fov_wide: app.get_export_fov_wide(),
+        fov_default: app.get_export_fov_default(),
+        save_detections: app.get_export_save_detections(),
+        rerun_ai: app.get_export_rerun_ai(),
+    }
+}
+
+/// Refresh the export dialog's saved-detections line: what the export
+/// will do with the AI given the current settings and range.
+fn refresh_detections_status(app: &RecoApp, s: &AppState) {
+    #[cfg(feature = "autocam")]
+    {
+        let ac = autocam_ui_config(app, &s.field_masks);
+        let ready = ac.enabled && ac.tracking_mode != "sweep" && !ac.model_path.is_empty();
+        let (Some(left), Some(right)) = (
+            s.left_input.clone().or_else(|| {
+                s.left_path
+                    .clone()
+                    .map(reco_io::stitch_job::InputPath::Single)
+            }),
+            s.right_input.clone().or_else(|| {
+                s.right_path
+                    .clone()
+                    .map(reco_io::stitch_job::InputPath::Single)
+            }),
+        ) else {
+            app.set_export_detections_status("".into());
+            return;
+        };
+        if !ready || !ac.save_detections {
+            app.set_export_detections_status("".into());
+            return;
+        }
+        let (start, end) = export_range(app);
+        let ranges = {
+            let cuts = s.cuts.borrow();
+            if cuts.is_empty() {
+                vec![(start, end)]
+            } else {
+                cuts.keep_ranges(start, end)
+            }
+        };
+        let config = crate::export::autocam_config(
+            &ac,
+            false,
+            s.calibration.as_ref().and_then(|c| c.field_roi.as_ref()),
+        );
+        let fps = s.playback.fps() as f32;
+        let choice = crate::detections::choose(&config, &left, &right, fps, &ranges, ac.rerun_ai);
+        app.set_export_detections_status(choice.text.into());
+    }
+    #[cfg(not(feature = "autocam"))]
+    let _ = (app, s);
 }
 
 /// Shortest allowed cut: one source frame.
