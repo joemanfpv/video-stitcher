@@ -53,6 +53,10 @@ pub struct GuiSettings {
     #[serde(default)]
     pub ai_player_model_path: Option<PathBuf>,
 
+    /// Last chosen small ball model for crop tracking; `None` = off.
+    #[serde(default)]
+    pub ai_ball_crop_model_path: Option<PathBuf>,
+
     /// Ball model (or only model) detection interval, frames.
     #[serde(default = "default_ai_ball_interval")]
     pub ai_ball_interval: u32,
@@ -167,6 +171,7 @@ impl Default for GuiSettings {
             default_blend_width: default_blend_width(),
             ai_model_path: None,
             ai_player_model_path: None,
+            ai_ball_crop_model_path: None,
             ai_ball_interval: default_ai_ball_interval(),
             ai_player_every: default_ai_player_every(),
             ai_ball_confidence: default_ai_ball_confidence(),

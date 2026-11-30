@@ -88,6 +88,16 @@ fn ball_class_of(names: &[String], source: Source) -> Option<u16> {
     found
 }
 
+/// The ball class id of a model that is used for the ball only.
+pub(crate) fn dedicated_ball_class(names: &[String]) -> Option<u16> {
+    ball_class_of(names, Source::BallModel)
+}
+
+/// Whether a model used for both roles has a player class.
+pub(crate) fn has_player_class(names: &[String]) -> bool {
+    !names.is_empty() && resolve_class_id(names, PLAYER_NAMES).is_some()
+}
+
 /// The model's class id for players, if it has one.
 fn player_class_of(names: &[String], source: Source) -> Option<u16> {
     if names.is_empty() {

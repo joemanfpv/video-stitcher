@@ -47,6 +47,9 @@ pub struct AutocamUiConfig {
     pub detection_interval: u32,
     /// Optional dedicated player model (field mode). Empty = none.
     pub player_model_path: String,
+    /// Optional small ball model for crop tracking (see
+    /// [`reco_autocam::AutocamConfig::ball_crop_model_path`]). Empty = off.
+    pub ball_crop_model_path: String,
     /// Run the player model every N frames (a multiple of
     /// `detection_interval`).
     pub player_interval: u32,
@@ -64,7 +67,7 @@ pub struct AutocamUiConfig {
     pub framing: String,
     /// Horizontal-only pan (hold pitch level).
     pub lock_pitch: bool,
-    /// `"density"` or `"trimmed_mean"`.
+    /// `"density"`, `"trimmed_mean"` or `"most_in_frame"`.
     pub cluster_mode: String,
     /// Density-peak neighborhood / trim window, radians.
     pub cluster_bandwidth_rad: f32,
@@ -72,6 +75,11 @@ pub struct AutocamUiConfig {
     pub dead_zone_rad: f32,
     /// Ball-vs-cluster blend weight (0..1); forced to 1.0 in ball mode.
     pub ball_weight: f32,
+    /// How far (radians) the ball may be from the player cluster and
+    /// still pull the camera.
+    pub ball_reach_rad: f32,
+    /// Fastest the camera may pan, radians per second.
+    pub max_pan_speed_rad_per_sec: f32,
     /// Tight / wide / default field-of-view, degrees.
     pub fov_tight: f32,
     pub fov_wide: f32,
@@ -151,6 +159,13 @@ pub fn run_export(
             && !autocam.player_model_path.is_empty()
             && let Err(e) =
                 reco_autocam::validate_model_path(std::path::Path::new(&autocam.player_model_path))
+        {
+            return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
+        }
+        if !autocam.ball_crop_model_path.is_empty()
+            && let Err(e) = reco_autocam::validate_model_path(std::path::Path::new(
+                &autocam.ball_crop_model_path,
+            ))
         {
             return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
         }
@@ -347,6 +362,7 @@ pub fn run_export(
             };
             let cluster_mode = match ac.cluster_mode.as_str() {
                 "trimmed_mean" => reco_autocam::panners::ClusterMode::TrimmedMean,
+                "most_in_frame" => reco_autocam::panners::ClusterMode::MostInFrame,
                 _ => reco_autocam::panners::ClusterMode::Density,
             };
             let panner_cfg = reco_autocam::panners::FieldPannerConfig {
@@ -355,6 +371,8 @@ pub fn run_export(
                 cluster_bandwidth_rad: ac.cluster_bandwidth_rad,
                 dead_zone_rad: ac.dead_zone_rad,
                 ball_weight: ac.ball_weight,
+                ball_max_dist_from_cluster: ac.ball_reach_rad,
+                max_velocity_rad_per_sec: ac.max_pan_speed_rad_per_sec,
                 lock_pitch: ac.lock_pitch,
                 fov_tight: ac.fov_tight,
                 fov_wide: ac.fov_wide,
@@ -373,6 +391,9 @@ pub fn run_export(
                 .with_10bit(is_10bit);
             if !ac.player_model_path.is_empty() {
                 autocam_config = autocam_config.with_player_model(&ac.player_model_path);
+            }
+            if !ac.ball_crop_model_path.is_empty() {
+                autocam_config = autocam_config.with_ball_crop_model(&ac.ball_crop_model_path);
             }
             autocam_config.field_panner_config = Some(panner_cfg);
             let autocam_config = if let Some(roi) = field_roi.as_ref() {

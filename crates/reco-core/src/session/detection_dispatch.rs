@@ -126,6 +126,9 @@ impl StitchSession {
             crate::detect::panner::DispatchContext {
                 detections: &self.detection.last_detections,
                 calibration,
+                // Trackers only: no panner runs on this path.
+                coverage: None,
+                aspect: 1.0,
                 frame_index: produce_index,
                 timestamp_ms,
                 caller: "lookahead_produce",
@@ -265,6 +268,9 @@ impl StitchSession {
 
         let _ = fresh_detection;
         let calibration = self.core.pipeline().calibration();
+        // director_position clamps to the coverage whenever there is one.
+        let coverage = self.core.coverage();
+        let aspect = self.core.pipeline().viewport().aspect_ratio();
         let dispatch_result = crate::detect::panner::dispatch(
             self.panner.as_mut(),
             self.player_tracker.as_mut(),
@@ -275,6 +281,8 @@ impl StitchSession {
             crate::detect::panner::DispatchContext {
                 detections: &self.detection.last_detections,
                 calibration,
+                coverage,
+                aspect,
                 frame_index: self.frame_count,
                 timestamp_ms,
                 caller: "StitchSession",

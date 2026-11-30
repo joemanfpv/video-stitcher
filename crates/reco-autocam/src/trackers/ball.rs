@@ -25,9 +25,12 @@
 //!
 //!    Detections of the continuation class, and detections that fail
 //!    the player anchor (a ball high in the air), are not dropped but
-//!    marked *weak*: they may only continue an existing track (while
-//!    tracking or coasting), never start one, and only when no strong
-//!    candidate is within the jump gate.
+//!    marked *weak*: they continue an existing track (while tracking or
+//!    coasting) only when no strong candidate is within the jump gate.
+//!    A weak continuation-class ball starts a track only when it stays
+//!    in one place at a high score for a while
+//!    ([`with_outside_start`](BallTracker::with_outside_start)): a
+//!    throw-in or corner taken just outside the field mask.
 //! 4. **Nearest-to-last with max-jump** — among survivors, pick the
 //!    one whose panorama position is closest to the last accepted
 //!    tracked position, provided the jump is below `max_jump_rad`.
@@ -37,7 +40,9 @@
 //!    which worked in pixels and had to special-case cross-cam).
 //! 5. **Coaster** — if no candidate survived this frame, hold the
 //!    last known position for up to `max_coast_frames` frames, then
-//!    transition to `Lost`.
+//!    transition to `Lost`. While coasting the jump gate widens
+//!    ([`with_coast`](BallTracker::with_coast)), so a ball that
+//!    reappears somewhere else after a hold is picked up again.
 //!
 //! # Logging
 //!
@@ -69,6 +74,11 @@ pub const DEFAULT_MAX_JUMP_RAD: f32 = 0.35;
 /// POC's 4-minute DJI+GoPro evaluations settled on.
 pub const DEFAULT_COAST_FRAMES: u32 = 20;
 
+/// How far a continuation-class ball may move between frames and
+/// still count as the same candidate for starting a track, radians
+/// (~1.7°).
+const OUTSIDE_START_RADIUS_RAD: f32 = 0.03;
+
 /// Default player-anchor radius in radians (~11°). Equivalent to
 /// the POC's 250-500 px pixel threshold on a 3840-wide frame.
 pub const DEFAULT_PLAYER_ANCHOR_RAD: f32 = 0.20;
@@ -96,6 +106,31 @@ pub struct BallTracker {
     /// Persistent age counter; singleton ball so `id` is always 0
     /// but `age_frames` ticks every frame we're actively tracking.
     age_frames: u64,
+    /// Jump-gate growth per coasting frame, radians.
+    coast_gate_growth_rad: f32,
+    /// Starting a track from a continuation-class ball; `None` = never.
+    outside_start: Option<OutsideStart>,
+    /// The continuation-class ball being watched as a track start.
+    pending_outside: Option<PendingOutside>,
+}
+
+/// When a continuation-class ball may start a track (see
+/// [`BallTracker::with_outside_start`]).
+#[derive(Debug, Clone, Copy)]
+struct OutsideStart {
+    /// Consecutive frames the ball must be seen.
+    frames: u32,
+    /// Lowest score accepted on each of those frames.
+    min_conf: f32,
+}
+
+/// A continuation-class ball seen on consecutive frames while no track
+/// runs.
+#[derive(Debug, Clone, Copy)]
+struct PendingOutside {
+    yaw: f32,
+    pitch: f32,
+    frames: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -118,6 +153,108 @@ impl BallTracker {
             player_anchor_max_rad: DEFAULT_PLAYER_ANCHOR_RAD,
             current_players: Vec::new(),
             age_frames: 0,
+            coast_gate_growth_rad: 0.0,
+            outside_start: None,
+            pending_outside: None,
+        }
+    }
+
+    /// Hold the last position for `secs` of video after the ball is no
+    /// longer detected (a keeper holding it, a crowd in front of it),
+    /// widening the jump gate by `gate_growth_rad_per_sec` while
+    /// holding. `fps` is the video frame rate: the tracker runs once per
+    /// frame, so the budget is kept in frames. Replaces
+    /// [`with_max_coast_frames`](Self::with_max_coast_frames).
+    pub fn with_coast(mut self, secs: f32, gate_growth_rad_per_sec: f32, fps: f32) -> Self {
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            30.0
+        };
+        let frames = (secs.max(0.0) * fps).round() as u32;
+        self.coaster = Coaster::new(frames);
+        self.coast_gate_growth_rad = gate_growth_rad_per_sec.max(0.0) / fps;
+        self
+    }
+
+    /// Let a continuation-class ball (outside the field mask) start a
+    /// track when no track runs and it is seen on `secs` of consecutive
+    /// frames (at `fps`), within about 1.7° of where it was the frame
+    /// before, scoring at least `min_conf` each time: a ball held for a
+    /// throw-in or placed for a corner. A spare ball lying by the line
+    /// passes this too, so static-object rejection upstream matters.
+    pub fn with_outside_start(mut self, secs: f32, min_conf: f32, fps: f32) -> Self {
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            30.0
+        };
+        self.outside_start = Some(OutsideStart {
+            frames: ((secs.max(0.0) * fps).round() as u32).max(1),
+            min_conf: min_conf.clamp(0.0, 1.0),
+        });
+        self
+    }
+
+    /// The jump gate now: the base gate, widened while coasting.
+    fn gate(&self) -> f32 {
+        self.max_jump_rad + self.coast_gate_growth_rad * self.coaster.frames_coasting() as f32
+    }
+
+    /// Watch continuation-class balls while no track runs. Returns the
+    /// detection that starts a track once one has persisted long enough.
+    fn watch_outside<'a>(
+        &mut self,
+        outside: &[&'a MappedDetection],
+    ) -> Option<&'a MappedDetection> {
+        let Some(rule) = self.outside_start else {
+            self.pending_outside = None;
+            return None;
+        };
+        let near = |d: &MappedDetection, p: &PendingOutside| {
+            d.position.is_some_and(|pos| {
+                ((pos.yaw - p.yaw).powi(2) + (pos.pitch - p.pitch).powi(2)).sqrt()
+                    <= OUTSIDE_START_RADIUS_RAD
+            })
+        };
+        let confident = outside.iter().filter(|d| d.confidence >= rule.min_conf);
+        // Continue the watched ball if it is still there, else watch the
+        // most confident one.
+        let next = match self.pending_outside {
+            Some(p) => confident
+                .clone()
+                .find(|d| near(d, &p))
+                .map(|d| (*d, p.frames + 1))
+                .or_else(|| {
+                    confident
+                        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+                        .map(|d| (*d, 1))
+                }),
+            None => confident
+                .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+                .map(|d| (*d, 1)),
+        };
+        self.pending_outside = next.and_then(|(d, frames)| {
+            d.position.map(|pos| PendingOutside {
+                yaw: pos.yaw,
+                pitch: pos.pitch,
+                frames,
+            })
+        });
+        match (next, self.pending_outside) {
+            (Some((d, _)), Some(p)) if p.frames >= rule.frames => {
+                self.pending_outside = None;
+                log::info!(
+                    "BallTracker: starting from a ball outside the field mask, held {} frames \
+                     (yaw={:.3} pitch={:.3} conf={:.2})",
+                    p.frames,
+                    p.yaw,
+                    p.pitch,
+                    d.confidence
+                );
+                Some(d)
+            }
+            _ => None,
         }
     }
 
@@ -182,7 +319,7 @@ impl BallTracker {
                 let dy = pos.yaw - last.yaw;
                 let dp = pos.pitch - last.pitch;
                 let dist = (dy * dy + dp * dp).sqrt();
-                if dist > self.max_jump_rad {
+                if dist > self.gate() {
                     None
                 } else {
                     // Balance proximity and confidence; the 0.1-rad
@@ -222,6 +359,9 @@ impl Tracker for BallTracker {
         // only continue a track.
         let mut survivors: Vec<&MappedDetection> = Vec::with_capacity(detections.len());
         let mut weak: Vec<&MappedDetection> = Vec::new();
+        // Continuation-class balls seen while no track runs, for
+        // `with_outside_start`.
+        let mut outside: Vec<&MappedDetection> = Vec::new();
         for det in detections {
             let continuation = self.continuation_class == Some(det.class_id);
             if det.class_id != self.class_id && !continuation {
@@ -239,6 +379,9 @@ impl Tracker for BallTracker {
                 if self.last.is_some() {
                     weak.push(det);
                 } else {
+                    if continuation {
+                        outside.push(det);
+                    }
                     log::trace!(
                         "BallTracker: drop — outside field or off-player, no track to continue \
                          (yaw={:.3} pitch={:.3})",
@@ -253,7 +396,12 @@ impl Tracker for BallTracker {
 
         // Step 5: nearest-to-last selection; weak candidates only when
         // no regular one passes the jump gate.
-        let best: Option<&MappedDetection> = self.pick(&survivors).or_else(|| self.pick(&weak));
+        let mut best: Option<&MappedDetection> = self.pick(&survivors).or_else(|| self.pick(&weak));
+        if self.last.is_none() && best.is_none() {
+            best = self.watch_outside(&outside);
+        } else {
+            self.pending_outside = None;
+        }
 
         // Step 6: lifecycle.
         if let Some(det) = best {
@@ -631,6 +779,77 @@ mod tests {
         // Beyond the jump gate it is ignored (coasting instead).
         let out = t.update(&[outside(0.9, 0.9)], 66.0);
         assert_eq!(out[0].state, TrackState::Coasting);
+    }
+
+    #[test]
+    fn coast_is_set_in_seconds_of_video() {
+        // 2 s at 30 fps = 60 frames of hold, then lost.
+        let mut t = BallTracker::new(0).with_coast(2.0, 0.0, 30.0);
+        t.update(&[det(CameraId::Left, 0.0, 0.0, 0.9, 0.5, 0.5)], 0.0);
+        for _ in 0..60 {
+            assert_eq!(t.update(&[], 0.0)[0].state, TrackState::Coasting);
+        }
+        assert_eq!(t.update(&[], 0.0)[0].state, TrackState::Lost);
+    }
+
+    #[test]
+    fn jump_gate_widens_while_coasting() {
+        // Gate 0.3 rad, +0.6 rad/s at 30 fps = +0.02 rad per coast frame.
+        let mut t = BallTracker::new(0)
+            .with_max_jump_rad(0.3)
+            .with_coast(2.0, 0.6, 30.0);
+        t.update(&[det(CameraId::Left, 0.0, 0.0, 0.9, 0.5, 0.5)], 0.0);
+        let far = det(CameraId::Left, 0.5, 0.0, 0.9, 0.5, 0.5);
+        // Right away the ball 0.5 rad off is outside the gate.
+        assert_eq!(
+            t.update(std::slice::from_ref(&far), 0.0)[0].state,
+            TrackState::Coasting
+        );
+        for _ in 0..10 {
+            t.update(&[], 0.0);
+        }
+        // 11 coast frames: gate 0.3 + 0.22 = 0.52 rad, so it is taken.
+        let out = t.update(&[far], 0.0);
+        assert_eq!(out[0].state, TrackState::Tracking);
+        assert!((out[0].yaw - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steady_confident_outside_ball_starts_a_track() {
+        // 0.3 s at 30 fps = 9 frames.
+        let mut t = BallTracker::new(0)
+            .with_continuation_class(2)
+            .with_outside_start(0.3, 0.4, 30.0);
+        for _ in 0..8 {
+            assert!(t.update(&[outside(0.5, 0.7)], 0.0).is_empty());
+        }
+        let out = t.update(&[outside(0.51, 0.7)], 0.0);
+        assert_eq!(out[0].state, TrackState::Tracking);
+        assert_eq!(out[0].class_id, 0, "keeps the ball class");
+    }
+
+    #[test]
+    fn weak_or_jumpy_outside_ball_does_not_start_a_track() {
+        let mut t = BallTracker::new(0)
+            .with_continuation_class(2)
+            .with_outside_start(0.3, 0.4, 30.0);
+        // Too weak.
+        for _ in 0..20 {
+            assert!(t.update(&[outside(0.5, 0.3)], 0.0).is_empty());
+        }
+        // Confident but jumping around: the count restarts each frame.
+        for i in 0..20 {
+            let yaw = if i % 2 == 0 { 0.5 } else { 0.7 };
+            assert!(t.update(&[outside(yaw, 0.9)], 0.0).is_empty());
+        }
+        // A gap restarts the count too.
+        for _ in 0..5 {
+            t.update(&[outside(0.5, 0.9)], 0.0);
+        }
+        t.update(&[], 0.0);
+        for _ in 0..5 {
+            assert!(t.update(&[outside(0.5, 0.9)], 0.0).is_empty());
+        }
     }
 
     #[test]

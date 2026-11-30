@@ -444,6 +444,8 @@ impl StitchSession {
                         timestamp_ms: frame.elapsed_ms,
                         previous_position: session.previous_panner_pose,
                         calibration: session.core.pipeline().calibration(),
+                        coverage: session.core.coverage(),
+                        aspect: session.core.pipeline().viewport().aspect_ratio(),
                     };
                     let p = panner.decide_with_lookahead(
                         &frame.world_state,

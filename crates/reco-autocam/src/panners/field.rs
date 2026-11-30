@@ -74,6 +74,15 @@ pub enum ClusterMode {
     /// result as `TrimmedMean` for a single tight group.
     #[default]
     Density,
+    /// Aim where a window about a frame wide
+    /// ([`players_in_frame_width_deg`](FieldPannerConfig::players_in_frame_width_deg))
+    /// holds the most players, the way an operator keeps as many players
+    /// in shot as possible. Unlike `Density`, the window can sit between
+    /// players, so a spread-out group on one side can outnumber a tight
+    /// group elsewhere. The current window is kept unless another holds
+    /// at least [`players_in_frame_switch`](FieldPannerConfig::players_in_frame_switch)
+    /// more players, so the aim does not flip between two similar groups.
+    MostInFrame,
 }
 
 /// All tunable parameters for the field panner.
@@ -128,8 +137,18 @@ pub struct FieldPannerConfig {
     /// FOV (degrees) the panner starts at before it has a cluster to size.
     pub fov_default: f32,
     /// EMA factor in `(0, 1]` for the cluster centroid - smooths the aim
-    /// target frame-to-frame. Smaller = steadier (laggier) follow.
+    /// target frame-to-frame. Smaller = steadier (laggier) follow. Used
+    /// when there is no lookahead (or
+    /// [`cluster_centre_secs`](Self::cluster_centre_secs) is `0`).
     pub cluster_alpha: f32,
+    /// With lookahead, the cluster centroid is the plain average of the
+    /// raw centroid over this many seconds before and after the current
+    /// frame (as far as the buffer reaches, kept symmetric) instead of
+    /// the trailing EMA. Just as steady, but centred on where the players
+    /// are now: the EMA at `cluster_alpha = 0.012` trailed a moving group
+    /// by about 3 s, so when the ball's pull let go the camera fell back
+    /// to where the players had been. `0.0` = always the EMA.
+    pub cluster_centre_secs: f32,
     /// Max pan/tilt speed (radians per second), converted to a per-frame
     /// clamp using the source fps. The hard ceiling on how fast the camera
     /// can swing.
@@ -175,14 +194,19 @@ pub struct FieldPannerConfig {
     /// displacement (mean of the future window minus the current
     /// target) added to the aim, so the camera moves *ahead* of the
     /// play. `0.0` = no lead. Only applies when future frames exist.
+    /// Not applied while [`cluster_centre_secs`](Self::cluster_centre_secs)
+    /// centres the cluster on the lookahead window, which already leads.
     pub lead_gain: f32,
     /// EMA factor for the lead, in `(0, 1]`. The lead is a *trend*, so
     /// it must be smoothed - otherwise per-frame centroid noise makes
     /// the aim wobble left-right. Smaller = smoother (and laggier) lead.
     pub lead_alpha: f32,
-    /// Soft radial dead-zone (radians): the camera holds when the target
-    /// is within this distance of the current aim, and larger errors are
-    /// shrunk by it - removes residual micro-wobble on near-static play.
+    /// Radial dead-zone (radians): while the camera is holding, it stays
+    /// put until the target is farther than this from the current aim -
+    /// removes residual micro-wobble on near-static play. Once it moves,
+    /// it follows the target all the way and holds again only when it has
+    /// caught up (within [`DEAD_ZONE_SETTLE`] of the dead-zone), so it
+    /// re-centres on the action instead of stopping a dead-zone short.
     /// Viable because lookahead absorbs the latency a dead-zone adds.
     /// `0.0` = off.
     pub dead_zone_rad: f32,
@@ -211,6 +235,56 @@ pub struct FieldPannerConfig {
     /// Tilt held when [`lock_pitch`](Self::lock_pitch) is set, in radians
     /// (panorama frame; `0.0` = level). Ignored otherwise.
     pub locked_pitch_rad: f32,
+    /// [`ClusterMode::MostInFrame`]: the window's width, degrees. Fixed
+    /// rather than the current zoom: a window that shrank with the zoom
+    /// would lock onto whichever tight group it zoomed in on.
+    pub players_in_frame_width_deg: f32,
+    /// [`ClusterMode::MostInFrame`]: how many more players another window
+    /// must hold before the aim leaves the current one.
+    pub players_in_frame_switch: usize,
+    /// Ball support window, seconds each side of the current frame
+    /// (uses the lookahead buffer for the future side). The ball's pull
+    /// scales with its *support*: the share of frames in the window where
+    /// the ball track had a fresh detection rather than coasting. A lone
+    /// weak hit the tracker then holds gets almost no pull; a ball
+    /// detected step after step gets the full pull. `0.0` = off (full
+    /// pull whenever the ball is tracked).
+    pub ball_support_secs: f32,
+    /// Support at or below which the ball has no pull, in `[0, 1]`.
+    pub ball_support_min: f32,
+    /// Support at or above which the ball has its full pull, in `[0, 1]`;
+    /// the pull ramps linearly from [`ball_support_min`](Self::ball_support_min).
+    pub ball_support_full: f32,
+    /// Still-ball window, seconds each side of the current frame. A ball
+    /// whose fresh detections in the window all lie within
+    /// [`ball_still_rad`](Self::ball_still_rad) of their mean is *still*;
+    /// a still ball farther than [`ball_still_far_rad`](Self::ball_still_far_rad)
+    /// from the player cluster has no pull (a spare ball, a cone, a ball
+    /// waiting for a goal kick far from play). `0.0` = off.
+    pub ball_still_secs: f32,
+    /// Radius (radians) within which a ball counts as still.
+    pub ball_still_rad: f32,
+    /// Distance (radians) from the player cluster beyond which a still
+    /// ball is ignored.
+    pub ball_still_far_rad: f32,
+    /// Aim smoothing window, seconds each side of the current frame: the
+    /// camera aims at the mean of the ball's fresh detections in the
+    /// window instead of the latest position, removing detection jitter.
+    /// `0.0` = aim at the latest position.
+    pub ball_smooth_secs: f32,
+    /// Keep the ball in frame: after framing the players (and any ball
+    /// blend), shift the aim the least amount that keeps the ball inside
+    /// the frame, less [`ball_keep_margin`](Self::ball_keep_margin) at each
+    /// edge. While the ball is already inside, it does not move the camera
+    /// at all. The zoom also widens toward the ball (see
+    /// [`ball_frame_margin_deg`](Self::ball_frame_margin_deg)), so the
+    /// players stay in frame too while both fit. The shift is scaled by
+    /// the ball's presence, so it fades in and out with the ball gate.
+    pub ball_keep_in_frame: bool,
+    /// Share of the frame (width and height) kept clear between the ball
+    /// and each edge by [`ball_keep_in_frame`](Self::ball_keep_in_frame),
+    /// in `[0, 0.45]`. `0.15` keeps the ball within the middle 70%.
+    pub ball_keep_margin: f32,
 }
 
 impl Default for FieldPannerConfig {
@@ -230,6 +304,7 @@ impl Default for FieldPannerConfig {
             fov_wide: 58.0,
             fov_default: 40.0,
             cluster_alpha: 0.012,
+            cluster_centre_secs: 1.5,
             max_velocity_rad_per_sec: 0.18,
             velocity_alpha: 0.06,
             pitch_bias: 0.05,
@@ -248,12 +323,29 @@ impl Default for FieldPannerConfig {
             frame_all_margin_deg: 8.0,
             lock_pitch: false,
             locked_pitch_rad: 0.0,
+            players_in_frame_width_deg: 40.0,
+            players_in_frame_switch: 2,
+            ball_support_secs: 0.0,
+            ball_support_min: 0.2,
+            ball_support_full: 0.6,
+            ball_still_secs: 0.0,
+            ball_still_rad: 1.5_f32.to_radians(),
+            ball_still_far_rad: 10.0_f32.to_radians(),
+            ball_smooth_secs: 0.0,
+            ball_keep_in_frame: false,
+            ball_keep_margin: 0.15,
         }
     }
 }
 
 /// Names accepted by [`FieldPannerConfig::from_preset_name`].
-pub const PRESET_NAMES: &[&str] = &["broadcast", "action", "frame_all"];
+pub const PRESET_NAMES: &[&str] = &[
+    "broadcast",
+    "action",
+    "frame_all",
+    "ball_led",
+    "ball_framed",
+];
 
 impl FieldPannerConfig {
     /// Calm, anticipatory broadcast framing - the validated default.
@@ -290,12 +382,74 @@ impl FieldPannerConfig {
         }
     }
 
+    /// Follow the tracked ball; the player cluster is the fallback.
+    ///
+    /// The ball's pull is full weight and reaches nearly anywhere in the
+    /// panorama (1.5 rad, about 86 degrees, from the cluster), so play on
+    /// the near touchline, where a few metres span a wide angle, stays
+    /// framed. When the ball is lost its presence decays and the aim
+    /// returns to the players. The faster pan limit keeps up with long
+    /// balls near the camera.
+    ///
+    /// Only a well-supported ball pulls (detected on most steps within
+    /// half a second either side), a still ball far from the players is
+    /// ignored, and the aim follows the ball's smoothed position. Without
+    /// these, single weak detections the tracker held and spare balls
+    /// beside the pitch swung the camera away from play.
+    pub fn ball_led() -> Self {
+        Self {
+            ball_weight: 1.0,
+            ball_max_dist_from_cluster: 1.5,
+            max_velocity_rad_per_sec: 0.35,
+            dead_zone_rad: 0.12,
+            ball_support_secs: 0.5,
+            ball_still_secs: 1.0,
+            ball_smooth_secs: 0.25,
+            ..Self::default()
+        }
+    }
+
+    /// Broadcast framing of the players, with the ball kept in frame.
+    ///
+    /// The camera frames the players as [`broadcast`](Self::broadcast)
+    /// does and the ball does not pull the aim; instead the ball must stay
+    /// inside the middle 70% of the frame. While it is there the camera
+    /// stays as calm as broadcast; when it would leave, the zoom widens to
+    /// hold both and the camera shifts just enough to keep it. A ball far
+    /// from the players (a long ball down the touchline) is followed, with
+    /// the players dropping out of frame only when both cannot fit. The
+    /// ball gate of [`ball_led`](Self::ball_led) keeps lone weak hits and
+    /// still spare balls from counting.
+    ///
+    /// The ball's presence fades slowly (half-life about 1.5 s at 30 fps)
+    /// once its detections stop: a ball near a goal or in a crowd is
+    /// often detected in bursts with second-long gaps, and a fast fade let
+    /// the keep-in-frame shift drop out in each gap, rocking the camera
+    /// back toward the players and out again during a shot.
+    pub fn ball_framed() -> Self {
+        Self {
+            ball_weight: 0.0,
+            ball_presence_decay: 0.985,
+            ball_keep_in_frame: true,
+            ball_keep_margin: 0.15,
+            ball_frame_margin_deg: 6.0,
+            ball_max_dist_from_cluster: 1.5,
+            max_velocity_rad_per_sec: 0.35,
+            ball_support_secs: 0.5,
+            ball_still_secs: 1.0,
+            ball_smooth_secs: 0.25,
+            ..Self::default()
+        }
+    }
+
     /// Resolve a [`PRESET_NAMES`] entry to its config (case-insensitive).
     pub fn from_preset_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "broadcast" => Some(Self::broadcast()),
             "action" => Some(Self::action()),
             "frame_all" => Some(Self::frame_all()),
+            "ball_led" => Some(Self::ball_led()),
+            "ball_framed" => Some(Self::ball_framed()),
             _ => None,
         }
     }
@@ -330,11 +484,21 @@ impl FieldPannerConfig {
         self.lead_gain = self.lead_gain.max(0.0);
         self.lead_alpha = self.lead_alpha.clamp(1e-3, 1.0);
         self.cluster_alpha = self.cluster_alpha.clamp(1e-3, 1.0);
+        self.cluster_centre_secs = self.cluster_centre_secs.clamp(0.0, 10.0);
         self.fov_alpha = self.fov_alpha.clamp(1e-3, 1.0);
         self.velocity_alpha = self.velocity_alpha.clamp(1e-3, 1.0);
         self.lookahead_reactivity = self.lookahead_reactivity.clamp(1.0, 10.0);
         self.ball_presence_decay = self.ball_presence_decay.clamp(0.0, 1.0);
         self.ball_presence_attack = self.ball_presence_attack.clamp(0.0, 1.0);
+        self.ball_support_secs = self.ball_support_secs.clamp(0.0, 5.0);
+        self.ball_support_min = self.ball_support_min.clamp(0.0, 1.0);
+        self.ball_support_full = self.ball_support_full.clamp(self.ball_support_min, 1.0);
+        self.ball_still_secs = self.ball_still_secs.clamp(0.0, 5.0);
+        self.ball_still_rad = self.ball_still_rad.max(0.0);
+        self.ball_still_far_rad = self.ball_still_far_rad.max(0.0);
+        self.ball_smooth_secs = self.ball_smooth_secs.clamp(0.0, 5.0);
+        self.ball_keep_margin = self.ball_keep_margin.clamp(0.0, 0.45);
+        self.players_in_frame_width_deg = self.players_in_frame_width_deg.clamp(1.0, 180.0);
         if self != before {
             log::warn!(
                 "FieldPannerConfig: clamped out-of-range values to valid ranges \
@@ -344,6 +508,14 @@ impl FieldPannerConfig {
         self
     }
 }
+
+/// Share of [`FieldPannerConfig::dead_zone_rad`] within which a moving
+/// camera counts as caught up with its target and starts holding again.
+pub const DEAD_ZONE_SETTLE: f32 = 0.15;
+
+/// How long the camera takes to brake from full pan speed to a stop at
+/// the panorama's edge, seconds.
+const EDGE_BRAKE_SECS: f32 = 0.5;
 
 /// Intermediate cluster descriptor produced by the pipeline.
 struct Cluster {
@@ -366,6 +538,8 @@ pub struct FieldPanner {
     velocity_yaw: f32,
     velocity_pitch: f32,
     max_velocity: f32,
+    /// Deceleration toward the panorama's edge, radians per frame².
+    edge_brake: f32,
     ball_presence: f32,
     last_ball_yaw: f32,
     last_ball_pitch: f32,
@@ -379,6 +553,40 @@ pub struct FieldPanner {
     /// drain tail (where the future window shrinks back to empty).
     lookahead_active: bool,
     last_debug: Option<FieldPannerDebug>,
+    /// Source frame rate, for the ball windows.
+    fps: f32,
+    /// Dead-zone state: holding still (`true`) until the target leaves
+    /// the dead-zone, or following it until caught up (`false`).
+    dz_holding: bool,
+    /// Raw cluster centroid on recent frames, newest last (`None`: no
+    /// cluster), for the centred average (`cluster_centre_secs`).
+    cluster_past: std::collections::VecDeque<Option<(f32, f32)>>,
+    /// The ball on recent frames, newest last: position and whether it
+    /// was a fresh detection (`None`: no ball).
+    ball_past: std::collections::VecDeque<Option<BallSample>>,
+}
+
+/// One frame's ball for the ball gate: yaw, pitch (radians), and whether
+/// it was a fresh detection rather than a held (coasting) position.
+type BallSample = (f32, f32, bool);
+
+fn ball_sample(world: &WorldState) -> Option<BallSample> {
+    world.ball.as_ref().and_then(|b| match b.state {
+        TrackState::Lost => None,
+        state => Some((b.yaw, b.pitch, matches!(state, TrackState::Tracking))),
+    })
+}
+
+/// What the ball gate decided for this frame.
+struct BallGate {
+    /// Pull factor in `[0, 1]`: support ramp, zeroed for a still far ball.
+    quality: f32,
+    /// Where to aim at the ball (smoothed when enabled).
+    aim: Option<(f32, f32)>,
+    /// Support (share of fresh detections) in the window.
+    support: f32,
+    /// The ball is still and far from the players.
+    still_far: bool,
 }
 
 struct FieldPannerDebug {
@@ -415,6 +623,7 @@ impl FieldPanner {
             velocity_yaw: 0.0,
             velocity_pitch: 0.0,
             max_velocity,
+            edge_brake: max_velocity / (EDGE_BRAKE_SECS * fps),
             ball_presence: 0.0,
             last_ball_yaw: 0.0,
             last_ball_pitch: 0.0,
@@ -423,7 +632,100 @@ impl FieldPanner {
             frame_index: 0,
             lookahead_active: false,
             last_debug: None,
+            fps,
+            dz_holding: true,
+            cluster_past: std::collections::VecDeque::new(),
+            ball_past: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Frames each side of the current one for a window of `secs`.
+    fn window_frames(&self, secs: f32) -> usize {
+        (secs * self.fps).round().max(0.0) as usize
+    }
+
+    /// The ball samples within `k` frames of the current one: past
+    /// (including the current frame) then future.
+    fn ball_window<'a>(
+        &'a self,
+        future: &'a [WorldState],
+        k: usize,
+    ) -> impl Iterator<Item = Option<BallSample>> + 'a {
+        let past = self.ball_past.len().saturating_sub(k + 1);
+        self.ball_past
+            .iter()
+            .skip(past)
+            .copied()
+            .chain(future.iter().take(k).map(ball_sample))
+    }
+
+    /// Support, still-far and smoothed aim for the current ball (the
+    /// newest entry of `ball_past`). See the `ball_*` config fields.
+    fn ball_gate(&self, future: &[WorldState], cluster: Option<(f32, f32)>) -> BallGate {
+        let cfg = &self.config;
+        let current = self.ball_past.back().copied().flatten();
+        let mut gate = BallGate {
+            quality: 1.0,
+            aim: current.map(|(y, p, _)| (y, p)),
+            support: 1.0,
+            still_far: false,
+        };
+        let Some(_) = current else {
+            gate.quality = 0.0;
+            return gate;
+        };
+
+        if cfg.ball_support_secs > 0.0 {
+            let k = self.window_frames(cfg.ball_support_secs);
+            let (mut fresh, mut total) = (0u32, 0u32);
+            for s in self.ball_window(future, k) {
+                total += 1;
+                if matches!(s, Some((_, _, true))) {
+                    fresh += 1;
+                }
+            }
+            gate.support = fresh as f32 / total.max(1) as f32;
+            let span = (cfg.ball_support_full - cfg.ball_support_min).max(1e-3);
+            gate.quality = ((gate.support - cfg.ball_support_min) / span).clamp(0.0, 1.0);
+        }
+
+        if cfg.ball_still_secs > 0.0
+            && let Some((cy, cp)) = cluster
+        {
+            let k = self.window_frames(cfg.ball_still_secs);
+            let pts: Vec<(f32, f32)> = self
+                .ball_window(future, k)
+                .flatten()
+                .filter(|s| s.2)
+                .map(|(y, p, _)| (y, p))
+                .collect();
+            if pts.len() >= 3 {
+                let n = pts.len() as f32;
+                let my = pts.iter().map(|p| p.0).sum::<f32>() / n;
+                let mp = pts.iter().map(|p| p.1).sum::<f32>() / n;
+                let still = pts
+                    .iter()
+                    .all(|p| (p.0 - my).hypot(p.1 - mp) <= cfg.ball_still_rad);
+                if still && (my - cy).hypot(mp - cp) > cfg.ball_still_far_rad {
+                    gate.still_far = true;
+                    gate.quality = 0.0;
+                }
+            }
+        }
+
+        if cfg.ball_smooth_secs > 0.0 {
+            let k = self.window_frames(cfg.ball_smooth_secs);
+            let (mut sy, mut sp, mut n) = (0.0_f32, 0.0_f32, 0u32);
+            for (y, p, _) in self.ball_window(future, k).flatten().filter(|s| s.2) {
+                sy += y;
+                sp += p;
+                n += 1;
+            }
+            if n > 0 {
+                gate.aim = Some((sy / n as f32, sp / n as f32));
+            }
+        }
+        gate
     }
 
     pub fn with_ball_weight(mut self, weight: f32) -> Self {
@@ -552,7 +854,100 @@ impl FieldPanner {
         match self.config.cluster_mode {
             ClusterMode::TrimmedMean => self.cluster_and_trim(points),
             ClusterMode::Density => self.densest_cluster(points),
+            ClusterMode::MostInFrame => self.most_in_frame(points),
         }
+    }
+
+    /// [`ClusterMode::MostInFrame`]: the players inside the yaw window,
+    /// `players_in_frame_width_deg` wide, that holds the most of them. The window centred on the current aim is kept unless
+    /// the best one holds `players_in_frame_switch` more players.
+    fn most_in_frame(&self, points: &[(f32, f32, f32)]) -> Vec<(f32, f32, f32)> {
+        let pts: Vec<(f32, f32, f32)> = points
+            .iter()
+            .filter(|p| p.0.is_finite() && p.1.is_finite())
+            .copied()
+            .collect();
+        if pts.len() < self.config.min_cluster {
+            return Vec::new();
+        }
+        let width = self.config.players_in_frame_width_deg.to_radians();
+        let in_window = |lo: f32| {
+            pts.iter()
+                .filter(|p| p.0 >= lo && p.0 <= lo + width)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        // The best window can always be slid until its low edge touches
+        // a player, so those are the only windows to try.
+        let mut best = Vec::new();
+        for p in &pts {
+            let w = in_window(p.0);
+            if w.len() > best.len() {
+                best = w;
+            }
+        }
+        let core = if self.ema_initialized {
+            let current = in_window(self.ema_yaw - width / 2.0);
+            if current.len() + self.config.players_in_frame_switch > best.len() {
+                current
+            } else {
+                best
+            }
+        } else {
+            best
+        };
+        if core.len() < self.config.min_cluster {
+            return Vec::new();
+        }
+        core
+    }
+
+    /// Raw cluster centroid (confidence-weighted unless the config opts
+    /// out), no smoothing.
+    fn raw_centroid(&self, core: &[(f32, f32, f32)]) -> Option<(f32, f32)> {
+        let weight = |c: f32| {
+            if self.config.confidence_weighted {
+                c
+            } else {
+                1.0
+            }
+        };
+        let total: f32 = core.iter().map(|p| weight(p.2)).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let y = core.iter().map(|p| p.0 * weight(p.2)).sum::<f32>() / total;
+        let p = core.iter().map(|p| p.1 * weight(p.2)).sum::<f32>() / total;
+        (y.is_finite() && p.is_finite()).then_some((y, p))
+    }
+
+    /// Average raw centroid over `cluster_centre_secs` either side of the
+    /// current frame (the newest `cluster_past` entry), symmetric as far
+    /// as the lookahead reaches. `None` without lookahead or when off.
+    fn centred_centroid(&self, future: &[WorldState]) -> Option<(f32, f32)> {
+        if self.config.cluster_centre_secs <= 0.0 || future.is_empty() {
+            return None;
+        }
+        let k = self
+            .window_frames(self.config.cluster_centre_secs)
+            .min(future.len())
+            .min(self.cluster_past.len().saturating_sub(1));
+        let past = self
+            .cluster_past
+            .iter()
+            .skip(self.cluster_past.len() - (k + 1))
+            .copied();
+        let ahead = future.iter().take(k).map(|w| {
+            let pts = self.to_points(&w.players);
+            self.raw_centroid(&self.select_core(&pts))
+        });
+        let (mut sy, mut sp, mut n) = (0.0_f32, 0.0_f32, 0u32);
+        for (y, p) in past.chain(ahead).flatten() {
+            sy += y;
+            sp += p;
+            n += 1;
+        }
+        (n > 0).then(|| (sy / n as f32, sp / n as f32))
     }
 
     /// Cluster centroid (confidence-weighted unless the config opts out)
@@ -605,10 +1000,14 @@ impl FieldPanner {
         (self.ema_yaw, self.ema_pitch)
     }
 
-    fn compute_cluster(&mut self, players: &[TrackedEntity]) -> Option<Cluster> {
+    fn compute_cluster(
+        &mut self,
+        players: &[TrackedEntity],
+        future: &[WorldState],
+    ) -> Option<Cluster> {
         let points = self.to_points(players);
         match self.config.framing {
-            FramingMode::Action => self.cluster_action(&points),
+            FramingMode::Action => self.cluster_action(&points, future),
             FramingMode::FrameAll => self.cluster_frame_all(&points),
         }
     }
@@ -616,12 +1015,32 @@ impl FieldPanner {
     /// Action framing: trimmed, (optionally) confidence-weighted cluster
     /// centroid; `spread` is the max radial distance of a kept player, so
     /// the FOV path frames the cluster tightly.
-    fn cluster_action(&mut self, points: &[(f32, f32, f32)]) -> Option<Cluster> {
+    fn cluster_action(
+        &mut self,
+        points: &[(f32, f32, f32)],
+        future: &[WorldState],
+    ) -> Option<Cluster> {
         let core = self.select_core(points);
+        let raw = self.raw_centroid(&core);
+        self.cluster_past.push_back(raw);
+        let keep = self.window_frames(self.config.cluster_centre_secs) + 1;
+        while self.cluster_past.len() > keep {
+            self.cluster_past.pop_front();
+        }
         if core.is_empty() {
             return None;
         }
-        let (centroid_yaw, centroid_pitch) = self.smooth_centroid(&core);
+        let (centroid_yaw, centroid_pitch) = match self.centred_centroid(future) {
+            Some(c) => {
+                // Keep the EMA warm (and the most-in-frame window
+                // anchored) for when the lookahead runs out.
+                self.ema_yaw = c.0;
+                self.ema_pitch = c.1;
+                self.ema_initialized = true;
+                c
+            }
+            None => self.smooth_centroid(&core),
+        };
         let spread = core
             .iter()
             .map(|&(y, p, _)| {
@@ -794,7 +1213,7 @@ impl Panner for FieldPanner {
         &mut self,
         world: &WorldState,
         future: &[WorldState],
-        _ctx: &PanContext<'_>,
+        ctx: &PanContext<'_>,
     ) -> ViewportPosition {
         reco_core::profile_scope!("field_panner_decide");
 
@@ -810,15 +1229,29 @@ impl Panner for FieldPanner {
         };
 
         self.frame_index = self.frame_index.wrapping_add(1);
-        let cluster = self.compute_cluster(&world.players);
+        let cluster = self.compute_cluster(&world.players, future);
 
-        let ball_detected = self.config.ball_weight > 0.0
+        let ball_detected = (self.config.ball_weight > 0.0 || self.config.ball_keep_in_frame)
             && world
                 .ball
                 .as_ref()
                 .is_some_and(|b| !matches!(b.state, TrackState::Lost));
 
+        // Ball gate: support, still-far and smoothed aim (see the
+        // `ball_*` config fields; all off by default).
+        let keep = self
+            .window_frames(self.config.ball_support_secs)
+            .max(self.window_frames(self.config.ball_still_secs))
+            .max(self.window_frames(self.config.ball_smooth_secs))
+            + 1;
+        self.ball_past.push_back(ball_sample(world));
+        while self.ball_past.len() > keep {
+            self.ball_past.pop_front();
+        }
+        let gate = self.ball_gate(future, cluster.as_ref().map(|c| (c.yaw, c.pitch)));
+
         let ball_near_cluster = ball_detected
+            && gate.quality > 0.0
             && cluster.as_ref().is_some_and(|c| {
                 let b = world.ball.as_ref().unwrap();
                 let dist = ((b.yaw - c.yaw).powi(2) + (b.pitch - c.pitch).powi(2)).sqrt();
@@ -826,10 +1259,18 @@ impl Panner for FieldPanner {
             });
 
         if ball_near_cluster {
-            let b = world.ball.as_ref().unwrap();
-            self.last_ball_yaw = b.yaw;
-            self.last_ball_pitch = b.pitch;
-            self.ball_presence += self.config.ball_presence_attack * (1.0 - self.ball_presence);
+            if let Some((y, p)) = gate.aim {
+                self.last_ball_yaw = y;
+                self.last_ball_pitch = p;
+            }
+            // Presence moves toward the gate's quality: up at the attack
+            // rate, down at the decay rate (a full-quality ball reaches 1).
+            let q = gate.quality;
+            if self.ball_presence < q {
+                self.ball_presence += self.config.ball_presence_attack * (q - self.ball_presence);
+            } else {
+                self.ball_presence = q + (self.ball_presence - q) * self.config.ball_presence_decay;
+            }
         } else {
             self.ball_presence *= self.config.ball_presence_decay;
         }
@@ -877,9 +1318,15 @@ impl Panner for FieldPanner {
         // of the future window (averaging kills per-frame centroid
         // noise), then EMA-smoothed across frames so it tracks the
         // trend rather than jitter - a noisy lead makes the camera
-        // wobble left-right. This is the only consumer of the future
-        // world-states, and the reason the camera moves ahead of play.
+        // wobble left-right. The reason the camera moves ahead of play
+        // with the trailing EMA. Off while the centred average is in use
+        // (`cluster_centre_secs`): that average already takes in the
+        // future window, so a lead on top counts the anticipation twice
+        // and the camera overshoots and swings back whenever the players
+        // turn (seen after a throw-in, about 7 degrees each way).
+        let centred = self.config.cluster_centre_secs > 0.0 && !future.is_empty();
         if !future.is_empty()
+            && !centred
             && let Some((ty, tp)) = target
             && let Some((cur_y, cur_p)) = self.raw_target(world)
         {
@@ -904,6 +1351,32 @@ impl Panner for FieldPanner {
             }
         }
 
+        // Keep the ball in frame: shift the aim the least amount that puts
+        // the ball inside the frame less the keep margin, scaled by the
+        // ball's presence so it fades with the gate. The dead-zone is off
+        // while shifting, or the ball could sit outside by up to its width.
+        let mut keep_shifting = false;
+        if self.config.ball_keep_in_frame
+            && self.ball_presence > 0.01
+            && let Some((ty, tp)) = target
+        {
+            let inner = 1.0 - 2.0 * self.config.ball_keep_margin;
+            let half_yaw = self.current_fov.to_radians() / 2.0 * inner;
+            let half_pitch = half_yaw / ctx.aspect.max(0.1);
+            let shift = |t: f32, b: f32, half: f32| {
+                let d = b - t;
+                if d.abs() > half {
+                    d - d.signum() * half
+                } else {
+                    0.0
+                }
+            };
+            let sy = shift(ty, self.last_ball_yaw, half_yaw) * self.ball_presence;
+            let sp = shift(tp, self.last_ball_pitch, half_pitch) * self.ball_presence;
+            keep_shifting = sy.abs() > 1e-4 || sp.abs() > 1e-4;
+            target = Some((ty + sy, tp + sp));
+        }
+
         // Horizontal-only: pin the tilt so the camera pans in yaw alone.
         // Applied after the lead/blend so nothing can reintroduce pitch
         // motion downstream.
@@ -911,6 +1384,19 @@ impl Panner for FieldPanner {
             && let Some((ty, _)) = target
         {
             target = Some((ty, self.config.locked_pitch_rad));
+        }
+
+        // Aim only where the camera can point. The session clamps the
+        // presented view to the panorama's edge after this panner; an aim
+        // past the edge would stop the camera dead there and wind the
+        // chase up beyond it, so the view would sit frozen when play
+        // comes back. Clamping the aim lets the chase ease into the edge.
+        let mut at_edge = false;
+        if let (Some(coverage), Some((ty, tp))) = (ctx.coverage, target) {
+            let fov = self.current_fov.min(coverage.max_fov_degrees());
+            let c = coverage.safe_clamp(ty, tp, fov, ctx.aspect, 0.0);
+            at_edge = (c.yaw - ty).abs() > 1e-4 || (c.pitch - tp).abs() > 1e-4;
+            target = Some((c.yaw, c.pitch));
         }
 
         // Velocity-clamped chase toward the resolved target (shared by
@@ -926,27 +1412,79 @@ impl Panner for FieldPanner {
             let mut err_yaw = target_yaw - self.yaw;
             let mut err_pitch = target_pitch - self.pitch;
 
-            // Soft radial dead-zone: hold for sub-threshold moves, and
-            // shrink larger errors by the threshold so the camera eases
-            // in/out instead of a hard hold-then-jump.
-            let dz = self.config.dead_zone_rad;
-            if dz > 0.0 {
-                let mag = (err_yaw * err_yaw + err_pitch * err_pitch).sqrt();
-                if mag > 1e-6 {
-                    let scale = (mag - dz).max(0.0) / mag;
-                    err_yaw *= scale;
-                    err_pitch *= scale;
+            // Dead-zone with hysteresis: hold until the target leaves the
+            // dead-zone, then follow it all the way (the velocity EMA
+            // eases the start and stop) and hold again once caught up.
+            // A dead-zone that only shrank the error would park the
+            // camera a dead-zone short of the action for good. Off at the
+            // edge (the target is already as far as the camera can go)
+            // and while keeping the ball in frame.
+            let dz = if at_edge || keep_shifting {
+                0.0
+            } else {
+                self.config.dead_zone_rad
+            };
+            let mag = (err_yaw * err_yaw + err_pitch * err_pitch).sqrt();
+            if dz <= 0.0 {
+                self.dz_holding = false;
+            } else if self.dz_holding {
+                if mag > dz {
+                    self.dz_holding = false;
+                } else {
+                    err_yaw = 0.0;
+                    err_pitch = 0.0;
                 }
+            } else if mag < dz * DEAD_ZONE_SETTLE {
+                self.dz_holding = true;
             }
 
-            let desired_yaw = err_yaw.clamp(-max_v, max_v);
-            let desired_pitch = err_pitch.clamp(-max_v, max_v);
+            // At the edge, brake: ask for no more speed than can be shed
+            // over the remaining distance at a constant deceleration
+            // (v = sqrt(2 a d)). Full speed from afar, then a smooth stop
+            // on the edge over about EDGE_BRAKE_SECS, instead of arriving
+            // at full speed and being cut off there.
+            let brake = |err: f32| {
+                if at_edge {
+                    let v = (2.0 * self.edge_brake * err.abs()).sqrt();
+                    err.signum() * v.min(err.abs())
+                } else {
+                    err
+                }
+            };
+            let desired_yaw = brake(err_yaw).clamp(-max_v, max_v);
+            let desired_pitch = brake(err_pitch).clamp(-max_v, max_v);
 
-            self.velocity_yaw += v_alpha * (desired_yaw - self.velocity_yaw);
-            self.velocity_pitch += v_alpha * (desired_pitch - self.velocity_pitch);
+            // The velocity EMA lags by about 1 / v_alpha frames, longer
+            // than the braking itself, so near the edge a slow-down takes
+            // effect at once (speeding up stays smoothed).
+            let smooth = |v: f32, desired: f32| {
+                let braking = at_edge && desired.abs() < v.abs() && desired * v >= 0.0;
+                if braking {
+                    desired
+                } else {
+                    v + v_alpha * (desired - v)
+                }
+            };
+            self.velocity_yaw = smooth(self.velocity_yaw, desired_yaw);
+            self.velocity_pitch = smooth(self.velocity_pitch, desired_pitch);
 
             self.yaw += self.velocity_yaw;
             self.pitch += self.velocity_pitch;
+
+            // Momentum may carry the chase slightly past the edge; keep
+            // the state inside so it cannot wind up there.
+            if let Some(coverage) = ctx.coverage {
+                let fov = self.current_fov.min(coverage.max_fov_degrees());
+                let c = coverage.safe_clamp(self.yaw, self.pitch, fov, ctx.aspect, 0.0);
+                if (c.yaw - self.yaw).abs() > 1e-6 {
+                    self.yaw = c.yaw;
+                    self.velocity_yaw = 0.0;
+                }
+                if (c.pitch - self.pitch).abs() > 1e-6 {
+                    self.pitch = c.pitch;
+                    self.velocity_pitch = 0.0;
+                }
+            }
         }
 
         // Dynamic FOV needs the cluster spread; a ball-only target has
@@ -1005,6 +1543,7 @@ impl Panner for FieldPanner {
             log::debug!(
                 "FieldPanner frame {}: mode={mode} yaw={:.4} pitch={:.4} fov={:.1} \
                  players={} spread={:.3} world_players={} ball_blend={} \
+                 ball_support={:.2} ball_quality={:.2} ball_still_far={} \
                  lead=({:.4},{:.4}) lock_pitch={}",
                 self.frame_index,
                 self.yaw,
@@ -1014,6 +1553,9 @@ impl Panner for FieldPanner {
                 cluster.as_ref().map_or(0.0, |c| c.spread),
                 world.players.len(),
                 self.ball_presence > 0.001,
+                gate.support,
+                gate.quality,
+                gate.still_far,
                 self.lead_yaw,
                 self.lead_pitch,
                 self.config.lock_pitch,
@@ -1101,6 +1643,12 @@ mod tests {
         assert!(a.fov_wide < b.fov_wide);
         assert!(a.lookahead_reactivity > b.lookahead_reactivity);
 
+        let l = FieldPannerConfig::ball_led();
+        assert_eq!(l.ball_weight, 1.0);
+        assert!(l.ball_max_dist_from_cluster > b.ball_max_dist_from_cluster);
+        assert!(l.max_velocity_rad_per_sec > b.max_velocity_rad_per_sec);
+        assert_eq!(FieldPannerConfig::from_preset_name("Ball_Led"), Some(l));
+
         // Every preset must already be in valid ranges.
         for name in PRESET_NAMES {
             let c = FieldPannerConfig::from_preset_name(name).unwrap();
@@ -1123,6 +1671,307 @@ mod tests {
             age_frames: 5,
             origin: CameraId::Left,
         }
+    }
+
+    #[test]
+    fn camera_eases_into_the_panorama_edge_without_winding_up() {
+        use reco_core::projection::CoverageBoundary;
+        use reco_core::render::scene::SceneGeometry;
+        let cal = cal();
+        let scene = SceneGeometry::from_layout_with_aspect(&cal.layout, 16.0 / 9.0);
+        let coverage = CoverageBoundary::from_calibration(&cal, &scene);
+        let (_, yaw_max) = coverage.yaw_range();
+        let mut p = FieldPanner::with_config(30.0, FieldPannerConfig::ball_led());
+        let at = |f: u64| PanContext {
+            coverage: Some(&coverage),
+            ..ctx(f, &cal)
+        };
+        let lone_ball = |yaw: f32| WorldState {
+            ball: Some(ball(yaw, 0.0)),
+            players: vec![],
+        };
+
+        // The ball far past the right edge for 6 s.
+        let beyond = yaw_max + 0.5;
+        let mut poses = Vec::new();
+        for f in 0..180 {
+            poses.push(p.decide(&lone_ball(beyond), &at(f)));
+        }
+        let limit = |pose: &ViewportPosition| {
+            let fov = pose.fov_degrees.unwrap().min(coverage.max_fov_degrees());
+            coverage
+                .safe_clamp(beyond, pose.pitch, fov, 16.0 / 9.0, 0.0)
+                .yaw
+        };
+        // Never past what the session would show, and right at it in the end.
+        for pose in &poses {
+            assert!(
+                pose.yaw <= limit(pose) + 1e-4,
+                "{} > {}",
+                pose.yaw,
+                limit(pose)
+            );
+        }
+        let last = poses.last().unwrap();
+        assert!(
+            (last.yaw - limit(last)).abs() < 0.01,
+            "stopped short: {last:?}"
+        );
+        // Speed falls off approaching the edge: no full-speed stop.
+        let step = |i: usize| poses[i].yaw - poses[i - 1].yaw;
+        let fastest = (1..poses.len()).map(step).fold(0.0_f32, f32::max);
+        let at_stop = (1..poses.len()).find(|&i| (limit(&poses[i]) - poses[i].yaw) < 0.005);
+        if let Some(i) = at_stop {
+            assert!(step(i) < 0.5 * fastest, "hit the edge at full speed");
+        }
+
+        // The ball comes back inside: the camera turns back at once
+        // instead of first unwinding past the edge.
+        let back = last.yaw - 0.6;
+        let mut prev = last.yaw;
+        let mut moved_by = None;
+        for f in 180..200 {
+            let pose = p.decide(&lone_ball(back), &at(f));
+            if moved_by.is_none() && pose.yaw < prev - 1e-3 {
+                moved_by = Some(f - 180);
+            }
+            prev = pose.yaw;
+        }
+        assert!(
+            moved_by.is_some_and(|n| n <= 10),
+            "frozen at the edge: {moved_by:?}"
+        );
+    }
+
+    /// ball_led camera yaw after feeding `frames` frames of players
+    /// around yaw 0 plus the ball `ball_at(frame)` (`None`: no ball).
+    fn ball_led_yaw(
+        cfg: FieldPannerConfig,
+        frames: u64,
+        ball_at: impl Fn(u64) -> Option<TrackedEntity>,
+    ) -> f32 {
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, cfg);
+        let mut yaw = 0.0;
+        for f in 0..frames {
+            let world = WorldState {
+                ball: ball_at(f),
+                players: (0..6)
+                    .map(|i| player(-0.05 + 0.02 * i as f32, 0.0, i))
+                    .collect(),
+            };
+            yaw = p.decide(&world, &ctx(f, &cal)).yaw;
+        }
+        yaw
+    }
+
+    fn coasting(mut b: TrackedEntity) -> TrackedEntity {
+        b.state = TrackState::Coasting;
+        b
+    }
+
+    #[test]
+    fn ball_led_ignores_a_single_hit_the_tracker_holds() {
+        // One fresh detection 29 degrees off, then the tracker coasts on it.
+        let lone = |f: u64| {
+            Some(if f == 0 {
+                ball(0.5, 0.0)
+            } else {
+                coasting(ball(0.5, 0.0))
+            })
+        };
+        let gated = ball_led_yaw(FieldPannerConfig::ball_led(), 60, lone);
+        assert!(gated.abs() < 0.1, "camera chased a lone hit: {gated}");
+        // Without the support gate the same input swings the camera.
+        let ungated = FieldPannerConfig {
+            ball_support_secs: 0.0,
+            ..FieldPannerConfig::ball_led()
+        };
+        assert!(ball_led_yaw(ungated, 60, lone) > 0.2);
+    }
+
+    #[test]
+    fn ball_led_follows_a_moving_ball_detected_every_step() {
+        // A ball running away from the players, seen on every frame.
+        let run = |f: u64| Some(ball(0.1 + 0.006 * f as f32, 0.0));
+        let yaw = ball_led_yaw(FieldPannerConfig::ball_led(), 60, run);
+        assert!(yaw > 0.2, "camera stayed with the players: {yaw}");
+    }
+
+    #[test]
+    fn ball_led_ignores_a_still_ball_far_from_the_players() {
+        // A spare ball, detected every frame, never moving, 29 degrees off.
+        let spare = |_| Some(ball(0.5, 0.0));
+        let gated = ball_led_yaw(FieldPannerConfig::ball_led(), 90, spare);
+        assert!(gated.abs() < 0.1, "camera went to the spare ball: {gated}");
+        // The same ball close to the players (a set piece) still pulls
+        // (dead zone off: 0.12 rad would sit inside ball_led's).
+        let near = |_| Some(ball(0.12, 0.0));
+        let no_dead_zone = FieldPannerConfig {
+            dead_zone_rad: 0.0,
+            ..FieldPannerConfig::ball_led()
+        };
+        assert!(ball_led_yaw(no_dead_zone, 90, near) > 0.05);
+    }
+
+    #[test]
+    fn ball_framed_ignores_a_ball_already_in_frame() {
+        // A ball moving about inside the frame near the players: the
+        // camera does what it does with no ball at all.
+        let inside = |f: u64| Some(ball(0.05 + 0.03 * ((f as f32) * 0.3).sin(), 0.0));
+        let with_ball = ball_led_yaw(FieldPannerConfig::ball_framed(), 90, inside);
+        let without = ball_led_yaw(FieldPannerConfig::ball_framed(), 90, |_| None);
+        assert!(
+            (with_ball - without).abs() < 1e-4,
+            "{with_ball} vs {without}"
+        );
+    }
+
+    #[test]
+    fn ball_framed_keeps_a_far_moving_ball_in_frame() {
+        // A well-supported ball running away from the players, out to
+        // ~40 degrees: the camera shifts until the ball is inside the
+        // middle of the frame, short of centring it.
+        let cfg = FieldPannerConfig::ball_framed();
+        // Keeps moving (a still far ball is ignored by the gate).
+        let at = |f: u64| 0.6 + 0.1 * (f as f32 * 0.05).sin();
+        let run = |f: u64| Some(ball(at(f), 0.0));
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, cfg.clone());
+        let mut pose = ViewportPosition::default();
+        for f in 0..240 {
+            let world = WorldState {
+                ball: run(f),
+                players: (0..6)
+                    .map(|i| player(-0.05 + 0.02 * i as f32, 0.0, i))
+                    .collect(),
+            };
+            pose = p.decide(&world, &ctx(f, &cal));
+        }
+        let half = pose.fov_degrees.unwrap().to_radians() / 2.0;
+        let off = at(239) - pose.yaw;
+        assert!(
+            off.abs() < half,
+            "ball out of frame: offset {off}, half {half}"
+        );
+        assert!(
+            off > 0.05,
+            "centred on the ball instead of keeping the players: {off}"
+        );
+    }
+
+    /// ball_framed camera yaw range (and furthest yaw) over the last 300 of
+    /// 900 frames for a
+    /// ball 26 degrees off, detected for a second then held for a second,
+    /// over and over (a ball near a goal or in a crowd).
+    fn bursty_ball_range(cfg: FieldPannerConfig) -> (f32, f32) {
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, cfg);
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for f in 0..900u64 {
+            let yaw = 0.45;
+            let b = if (f / 30) % 2 == 0 {
+                ball(yaw, 0.0)
+            } else {
+                coasting(ball(0.45, 0.0))
+            };
+            let world = WorldState {
+                ball: Some(b),
+                players: (0..6)
+                    .map(|i| player(-0.05 + 0.02 * i as f32, 0.0, i))
+                    .collect(),
+            };
+            let cam = p.decide(&world, &ctx(f, &cal)).yaw;
+            if f >= 600 {
+                lo = lo.min(cam);
+                hi = hi.max(cam);
+            }
+        }
+        (hi - lo, hi)
+    }
+
+    #[test]
+    fn ball_framed_holds_steady_through_gaps_in_detection() {
+        // A fixed ball, still-ball rule off: the camera's movement is then
+        // only the rocking from the shift fading in each gap.
+        let cfg = FieldPannerConfig {
+            ball_still_secs: 0.0,
+            ..FieldPannerConfig::ball_framed()
+        };
+        let (slow, reached) = bursty_ball_range(cfg.clone());
+        let (fast, _) = bursty_ball_range(FieldPannerConfig {
+            ball_presence_decay: 0.90,
+            ..cfg
+        });
+        assert!(reached > 0.1, "never went toward the ball: {reached}");
+        assert!(slow < 0.5 * fast, "slow fade {slow} vs fast fade {fast}");
+    }
+
+    /// Camera yaw lag behind players drifting at a steady 3 deg/s, with a
+    /// 1.5 s lookahead buffer, after 10 s.
+    fn drift_lag(cfg: FieldPannerConfig) -> f32 {
+        let cal = cal();
+        let speed = 3.0_f32.to_radians() / 30.0;
+        let world_at = |f: u64| WorldState {
+            ball: None,
+            players: (0..6)
+                .map(|i| player(speed * f as f32 - 0.05 + 0.02 * i as f32, 0.0, i))
+                .collect(),
+        };
+        let mut p = FieldPanner::with_config(30.0, cfg);
+        let mut yaw = 0.0;
+        for f in 0..300u64 {
+            let future: Vec<WorldState> = (f + 1..=f + 45).map(world_at).collect();
+            yaw = p
+                .decide_with_lookahead(&world_at(f), &future, &ctx(f, &cal))
+                .yaw;
+        }
+        speed * 299.0 - yaw
+    }
+
+    #[test]
+    fn centred_smoothing_follows_moving_players_without_lag() {
+        // Edge push, lead and dead zone off: only the centroid smoothing.
+        let base = FieldPannerConfig {
+            edge_push: 0.0,
+            lead_gain: 0.0,
+            dead_zone_rad: 0.0,
+            ..FieldPannerConfig::broadcast()
+        };
+        let centred = drift_lag(base.clone());
+        let trailing = drift_lag(FieldPannerConfig {
+            cluster_centre_secs: 0.0,
+            ..base
+        });
+        assert!(
+            centred.abs().to_degrees() < 2.0,
+            "centred lags {} deg",
+            centred.to_degrees()
+        );
+        assert!(
+            trailing.to_degrees() > 5.0,
+            "trailing EMA lags only {} deg",
+            trailing.to_degrees()
+        );
+    }
+
+    #[test]
+    fn centred_smoothing_turns_the_lead_off() {
+        // The centred window already looks ahead: the lead gain must not
+        // change anything on top of it.
+        let base = FieldPannerConfig {
+            dead_zone_rad: 0.0,
+            ..FieldPannerConfig::broadcast()
+        };
+        let with_lead = drift_lag(base.clone());
+        let without = drift_lag(FieldPannerConfig {
+            lead_gain: 0.0,
+            ..base
+        });
+        assert!(
+            (with_lead - without).abs() < 1e-6,
+            "{with_lead} vs {without}"
+        );
     }
 
     fn ball(yaw: f32, pitch: f32) -> TrackedEntity {
@@ -1186,7 +2035,108 @@ mod tests {
             timestamp_ms: frame_index as f64 * (1000.0 / 30.0),
             previous_position: ViewportPosition::default(),
             calibration: cal,
+            coverage: None,
+            aspect: 16.0 / 9.0,
         }
+    }
+
+    #[test]
+    fn most_in_frame_holds_its_window_against_a_near_tie() {
+        // Two groups of 4 and 5 players far apart: starting on the
+        // smaller one, the aim stays (one more player is not enough).
+        let mut players: Vec<TrackedEntity> = (0..4)
+            .map(|i| player(-0.40 + 0.02 * i as f32, 0.0, i))
+            .collect();
+        players.extend((0..5).map(|i| player(0.40 + 0.02 * i as f32, 0.0, 10 + i)));
+        let cfg = FieldPannerConfig {
+            cluster_mode: ClusterMode::MostInFrame,
+            ..FieldPannerConfig::broadcast()
+        };
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, cfg);
+        // Start with only the left group, then the right group appears.
+        let left_only = WorldState {
+            ball: None,
+            players: players[..4].to_vec(),
+        };
+        for f in 0..300 {
+            p.decide(&left_only, &ctx(f, &cal));
+        }
+        let both = WorldState {
+            ball: None,
+            players,
+        };
+        let mut yaw = 0.0;
+        for f in 300..900 {
+            yaw = p.decide(&both, &ctx(f, &cal)).yaw;
+        }
+        assert!(yaw < 0.0, "flipped to the other group: {yaw}");
+    }
+
+    /// Broadcast camera yaw after `frames` frames of players around `at(f)`.
+    fn broadcast_yaw(frames: u64, at: impl Fn(u64) -> f32) -> f32 {
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, FieldPannerConfig::broadcast());
+        let mut yaw = 0.0;
+        for f in 0..frames {
+            let world = WorldState {
+                ball: None,
+                players: (0..6)
+                    .map(|i| player(at(f) - 0.05 + 0.02 * i as f32, 0.0, i))
+                    .collect(),
+            };
+            yaw = p.decide(&world, &ctx(f, &cal)).yaw;
+        }
+        yaw
+    }
+
+    #[test]
+    fn dead_zone_recentres_once_the_camera_moves() {
+        // Players settle at 0.1 rad, then move to 0.5 rad (past the 0.2
+        // rad dead-zone). The camera ends on them, not a dead-zone short.
+        let at = |f: u64| if f < 300 { 0.1 } else { 0.5 };
+        let yaw = broadcast_yaw(1500, at);
+        let target = 0.5 * (1.0 + FieldPannerConfig::broadcast().edge_push);
+        let dz = FieldPannerConfig::broadcast().dead_zone_rad;
+        assert!(
+            (yaw - target).abs() < dz * 0.5,
+            "stopped at {yaw}, target {target}"
+        );
+    }
+
+    #[test]
+    fn dead_zone_still_ignores_small_wobble() {
+        // Players settle, then wobble well inside the dead-zone: the
+        // camera does not follow the wobble.
+        let at = |f: u64| {
+            if f < 600 {
+                0.3
+            } else {
+                0.3 + 0.05 * ((f as f32) * 0.2).sin()
+            }
+        };
+        let settled = broadcast_yaw(600, at);
+        let cal = cal();
+        let mut p = FieldPanner::with_config(30.0, FieldPannerConfig::broadcast());
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for f in 0..1200 {
+            let world = WorldState {
+                ball: None,
+                players: (0..6)
+                    .map(|i| player(at(f) - 0.05 + 0.02 * i as f32, 0.0, i))
+                    .collect(),
+            };
+            let yaw = p.decide(&world, &ctx(f, &cal)).yaw;
+            if f >= 700 {
+                lo = lo.min(yaw);
+                hi = hi.max(yaw);
+            }
+        }
+        assert!(
+            hi - lo < 0.01,
+            "camera wobbled by {} (settled at {settled})",
+            hi - lo
+        );
     }
 
     fn tight_world() -> WorldState {

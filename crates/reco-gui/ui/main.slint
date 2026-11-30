@@ -982,6 +982,8 @@ export component RecoApp inherits Window {
     in-out property <int> export-detection-interval: 3;
     // Optional dedicated player model (field mode); "" = none.
     in-out property <string> export-player-model-path: "";
+    // Optional small ball model for crop tracking; "" = none.
+    in-out property <string> export-ball-crop-model-path: "";
     // The player model runs on every Nth ball-detection frame.
     in-out property <int> export-player-every: 3;
     // Minimum detection confidence per class.
@@ -1007,9 +1009,13 @@ export component RecoApp inherits Window {
     in-out property <string> export-framing: "action";
     in-out property <bool> export-lock-pitch: false;
     in-out property <string> export-cluster-mode: "density";
-    in-out property <float> export-cluster-bandwidth: 0.30;
-    in-out property <float> export-dead-zone: 0.20;
+    // Angles are in degrees here; main.rs converts to the engine's radians.
+    // main.rs refreshes these from the selected preset at startup.
+    in-out property <float> export-cluster-bandwidth-deg: 17.2;
+    in-out property <float> export-dead-zone-deg: 11.5;
     in-out property <float> export-ball-weight: 0.20;
+    in-out property <float> export-ball-reach-deg: 28.6;
+    in-out property <float> export-max-pan-speed-deg: 10.3;
     in-out property <float> export-fov-tight: 22.0;
     in-out property <float> export-fov-wide: 58.0;
     in-out property <float> export-fov-default: 40.0;
@@ -1218,6 +1224,8 @@ export component RecoApp inherits Window {
     callback pick-export-model();
     callback pick-export-player-model();
     callback clear-export-player-model();
+    callback pick-export-ball-crop-model();
+    callback clear-export-ball-crop-model();
     callback start-export();
     // Populate the visible panner controls from a named preset.
     callback apply-panner-preset(string);
@@ -3164,6 +3172,31 @@ export component RecoApp inherits Window {
                             }
                         }
 
+                        // Optional small ball model for crop tracking.
+                        LabelTip {
+                            text: "Ball crop model (optional)";
+                            tip: "Optional small ball model, e.g. a 640 export of your ball model. While the ball is tracked it looks at a full-resolution 640x640 area around it instead of the whole shrunk frame: far balls are found more often, at about half the detection time. The ball model above then only searches the whole frame to find the ball. Needs a ball model that finds only the ball (in Field mode, add a player model).";
+                        }
+                        HorizontalBox {
+                            spacing: 6px;
+                            padding: 0;
+                            LineEdit {
+                                text: root.export-ball-crop-model-path;
+                                placeholder-text: "None - the ball model searches the whole frame";
+                                read-only: true;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: "Select file…";
+                                clicked => { root.pick-export-ball-crop-model(); }
+                            }
+                            if root.export-ball-crop-model-path != "": ClearButton {
+                                label: "Remove ball crop model";
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.clear-export-ball-crop-model(); }
+                            }
+                        }
+
                         HorizontalBox {
                             spacing: 10px;
                             padding: 0;
@@ -3281,11 +3314,13 @@ export component RecoApp inherits Window {
                         // Style preset: sets the controls below; tweak after.
                         VerticalLayout {
                             spacing: 4px;
-                            LabelTip { text: "Style preset"; tip: "Sets the camera controls below in one go. You can adjust them afterwards."; }
+                            LabelTip { text: "Style preset"; tip: "Sets the camera controls below in one go. You can adjust them afterwards. broadcast: calm, follows the players with a light pull toward the ball. action: tighter and more reactive. frame_all: keeps every player in view. ball_led: follows the ball wherever it goes and returns to the players when the ball is lost. ball_framed: frames the players like broadcast and moves only to keep the ball in view."; }
                             ComboBox {
-                                model: ["broadcast", "action", "frame_all"];
+                                model: ["broadcast", "action", "frame_all", "ball_led", "ball_framed"];
                                 current-index: root.export-panner-preset == "action" ? 1
                                              : root.export-panner-preset == "frame_all" ? 2
+                                             : root.export-panner-preset == "ball_led" ? 3
+                                             : root.export-panner-preset == "ball_framed" ? 4
                                              : 0;
                                 selected(v) => {
                                     root.export-panner-preset = v;
@@ -3352,10 +3387,10 @@ export component RecoApp inherits Window {
                                 VerticalLayout {
                                     spacing: 4px;
                                     horizontal-stretch: 1;
-                                    LabelTip { text: "Cluster mode"; tip: "density: aims at the tightest group of players. trimmed_mean: aims at the average of most players."; }
+                                    LabelTip { text: "Cluster mode"; tip: "density: aims at the tightest group of players. trimmed_mean: aims at the average of most players. most_in_frame: aims where the frame holds the most players."; }
                                     ComboBox {
-                                        model: ["density", "trimmed_mean"];
-                                        current-index: root.export-cluster-mode == "trimmed_mean" ? 1 : 0;
+                                        model: ["density", "trimmed_mean", "most_in_frame"];
+                                        current-index: root.export-cluster-mode == "trimmed_mean" ? 1 : root.export-cluster-mode == "most_in_frame" ? 2 : 0;
                                         selected(v) => { root.export-cluster-mode = v; }
                                     }
                                 }
@@ -3375,23 +3410,45 @@ export component RecoApp inherits Window {
                                 }
                             }
 
+                            HorizontalBox {
+                                spacing: 10px;
+                                padding: 0;
+                                NumericSlider {
+                                    label: "Ball reach";
+                                    tip: "How far the ball can be from the players, in degrees of view, and still pull the camera. Beyond this the camera stays with the players. Raise it to follow balls on the near touchline.";
+                                    minimum: 10.0;
+                                    maximum: 120.0;
+                                    value <=> root.export-ball-reach-deg;
+                                    suffix: "\u{00B0}";
+                                    decimals: 0;
+                                }
+                                NumericSlider {
+                                    label: "Max pan speed";
+                                    tip: "The fastest the camera may turn, in degrees per second. Lower is calmer; higher keeps up with long balls near the camera.";
+                                    minimum: 3.0;
+                                    maximum: 45.0;
+                                    value <=> root.export-max-pan-speed-deg;
+                                    suffix: "\u{00B0}/s";
+                                    decimals: 0;
+                                }
+                            }
                             NumericSlider {
                                 label: "Cluster bandwidth";
-                                tip: "Size of the player group the camera aims at (density mode). Larger takes in a more spread-out group.";
-                                minimum: 0.1;
-                                maximum: 0.6;
-                                value <=> root.export-cluster-bandwidth;
-                                suffix: " rad";
-                                decimals: 2;
+                                tip: "Size of the player group the camera aims at (density mode), in degrees of view. Larger takes in a more spread-out group.";
+                                minimum: 5.0;
+                                maximum: 35.0;
+                                value <=> root.export-cluster-bandwidth-deg;
+                                suffix: "\u{00B0}";
+                                decimals: 0;
                             }
                             NumericSlider {
                                 label: "Dead-zone";
-                                tip: "The camera holds still while the target stays this close to the centre, which removes small wobbles.";
+                                tip: "The camera holds still while the target stays within this many degrees of the centre, which removes small wobbles.";
                                 minimum: 0.0;
-                                maximum: 0.5;
-                                value <=> root.export-dead-zone;
-                                suffix: " rad";
-                                decimals: 2;
+                                maximum: 30.0;
+                                value <=> root.export-dead-zone-deg;
+                                suffix: "\u{00B0}";
+                                decimals: 0;
                             }
 
                             LabelTip { text: "Field of view (degrees)"; tip: "Zoom limits, in degrees of view: Tight is the most zoomed in, Wide the most zoomed out, Default is where it starts."; }

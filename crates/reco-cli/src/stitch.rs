@@ -122,6 +122,9 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         {
             reco_autocam::validate_model_path(Path::new(p))?;
         }
+        if let Some(p) = &args.detection.ball_crop_model {
+            reco_autocam::validate_model_path(Path::new(p))?;
+        }
     }
 
     let progress = crate::helpers::ProgressReporter::new(30);

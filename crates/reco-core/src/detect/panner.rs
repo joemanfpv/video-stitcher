@@ -22,6 +22,7 @@ use super::director::{MappedDetection, ViewportPosition};
 use super::pipeline_event::{PipelineEvent, PipelineEventSink};
 use super::tracker::{Tracker, WorldState};
 use crate::calibration::MatchCalibration;
+use crate::projection::CoverageBoundary;
 
 /// Per-frame context a [`Panner`] receives alongside the world state.
 ///
@@ -44,6 +45,15 @@ pub struct PanContext<'a> {
     /// Borrowed for the duration of the [`decide`](Panner::decide)
     /// call; panners must not retain it.
     pub calibration: &'a MatchCalibration,
+    /// The panorama's coverage boundary when the session keeps the view
+    /// inside it ("constrained look"), else `None`. The session clamps
+    /// the presented view to it after the panner, which stops the camera
+    /// dead at the edge. A panner can clamp its own aim with
+    /// [`CoverageBoundary::safe_clamp`] (world space, `rig_tilt` 0) to
+    /// ease into the edge instead.
+    pub coverage: Option<&'a CoverageBoundary>,
+    /// Output aspect ratio (width / height), for that clamp.
+    pub aspect: f32,
 }
 
 /// The contract implemented by every camera-motion policy.
@@ -97,6 +107,10 @@ pub(crate) struct DispatchContext<'a> {
     pub detections: &'a [MappedDetection],
     /// Shared calibration handed to the panner via [`PanContext`].
     pub calibration: &'a MatchCalibration,
+    /// Coverage boundary handed to the panner via [`PanContext`].
+    pub coverage: Option<&'a CoverageBoundary>,
+    /// Output aspect ratio handed to the panner via [`PanContext`].
+    pub aspect: f32,
     /// Current frame index (0-based, monotonically increasing).
     pub frame_index: u64,
     /// Elapsed milliseconds since session start.
@@ -196,6 +210,8 @@ pub(crate) fn dispatch(
         timestamp_ms: ctx.timestamp_ms,
         previous_position: *previous_panner_pose,
         calibration: ctx.calibration,
+        coverage: ctx.coverage,
+        aspect: ctx.aspect,
     };
     let active_tracks = world.players.len() as u32;
     let ball_present = world
@@ -308,6 +324,8 @@ mod tests {
             timestamp_ms: 0.0,
             previous_position: ViewportPosition::default(),
             calibration: &cal,
+            coverage: None,
+            aspect: 16.0 / 9.0,
         };
         let out = p.decide(&world, &ctx);
         assert_eq!(out.yaw, 0.3);
@@ -324,6 +342,8 @@ mod tests {
             timestamp_ms: 0.0,
             previous_position: ViewportPosition::default(),
             calibration: &cal,
+            coverage: None,
+            aspect: 16.0 / 9.0,
         };
         let out = p.decide(&world, &ctx);
         assert_eq!(out.yaw, 0.0);

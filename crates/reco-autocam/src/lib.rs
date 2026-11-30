@@ -20,6 +20,9 @@
 //!   tracker.
 //! - [`StaticSpotFilter`] - drops ball detections that stay at one
 //!   place (cones, spare balls, logos).
+//! - [`crop_tracker::CropBallDetector`] - tracks the ball with a
+//!   native-resolution crop and a small model instead of the whole,
+//!   downscaled frame (see [`AutocamConfig::ball_crop_model_path`]).
 //! - [`TrackingMode`] + [`AutocamConfig`] + [`setup_autocam`] -
 //!   orchestration glue a consumer calls once per session.
 //!
@@ -47,6 +50,7 @@
 #![forbid(unsafe_code)]
 
 mod class_roles;
+pub mod crop_tracker;
 pub mod panners;
 mod roi_filter;
 mod static_spots;
@@ -131,6 +135,14 @@ pub struct AutocamConfig {
     /// Optional dedicated player model, loaded on the same backend as
     /// `model_path`. Only used in [`TrackingMode::Field`].
     pub player_model_path: Option<std::path::PathBuf>,
+    /// Optional small ball model (typically 640 input) for crop tracking:
+    /// while the ball is tracked it runs on a native-resolution crop
+    /// around it, and `model_path` (typically 1280) searches the whole
+    /// frame only when the ball is lost and on periodic checks. See
+    /// [`crop_tracker`]. Needs CPU-resident frames, a model that only
+    /// serves the ball (a player model, or no players wanted), and the
+    /// `ort` feature; otherwise it is ignored with a warning.
+    pub ball_crop_model_path: Option<std::path::PathBuf>,
     /// Tracking strategy (default: Field).
     pub tracking_mode: TrackingMode,
     /// Run the (ball) model every N frames (default: 1).
@@ -187,6 +199,19 @@ pub const DEFAULT_PLAYER_CONFIDENCE: f32 = 0.40;
 /// still counts as inside, for masks drawn slightly tight.
 const ROI_EDGE_TOLERANCE: f64 = 0.01;
 
+/// How long the ball tracker holds the last position after the ball
+/// disappears (a keeper holding it, a crowd in front of it), seconds of
+/// video.
+const BALL_HOLD_SECS: f32 = 2.0;
+/// How fast the ball tracker's jump gate widens while holding, radians
+/// per second, so a ball that reappears elsewhere is picked up again.
+const BALL_HOLD_GATE_GROWTH: f32 = 0.5;
+/// How long a ball outside the field mask (a throw-in held overhead)
+/// must stay in place before it may start a track, seconds of video.
+const OUTSIDE_START_SECS: f32 = 0.3;
+/// Lowest score such a ball needs on every one of those frames.
+const OUTSIDE_START_CONF: f32 = 0.4;
+
 /// Default [`AutocamConfig::player_interval`].
 pub const DEFAULT_PLAYER_INTERVAL: u64 = 3;
 
@@ -196,6 +221,7 @@ impl AutocamConfig {
         Self {
             model_path: model_path.into(),
             player_model_path: None,
+            ball_crop_model_path: None,
             tracking_mode: TrackingMode::Field,
             detection_interval: 1,
             player_interval: DEFAULT_PLAYER_INTERVAL,
@@ -224,6 +250,13 @@ impl AutocamConfig {
     /// Use a dedicated player model alongside `model_path` (Field mode).
     pub fn with_player_model(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.player_model_path = Some(path.into());
+        self
+    }
+
+    /// Track the ball with native-resolution crops using this small
+    /// ball model (see [`ball_crop_model_path`](Self::ball_crop_model_path)).
+    pub fn with_ball_crop_model(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.ball_crop_model_path = Some(path.into());
         self
     }
 
@@ -460,6 +493,119 @@ fn build_detector(
     }
 }
 
+/// Wrap the ball model `ball` in a [`crop_tracker::CropBallDetector`]
+/// when [`AutocamConfig::ball_crop_model_path`] is set and crop tracking
+/// can work here; otherwise return `ball` unchanged (with a warning
+/// saying why). `serves_players`: `ball` also provides the players,
+/// which a crop tracker (reporting only the ball) would drop.
+#[cfg_attr(not(feature = "ort"), allow(unused_variables))]
+fn with_crop_tracking(
+    target: &impl reco_core::detect::DetectionTarget,
+    ball: Box<dyn reco_core::detect::detector::UnifiedDetector>,
+    config: &AutocamConfig,
+    ball_conf: f32,
+    opts: &BuildOptions,
+    serves_players: bool,
+) -> Result<Box<dyn reco_core::detect::detector::UnifiedDetector>, Box<dyn std::error::Error>> {
+    let Some(crop_path) = config
+        .ball_crop_model_path
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Ok(ball);
+    };
+    if opts.use_zero_copy {
+        log::warn!(
+            "Autocam: crop ball tracking needs CPU-decoded frames; this source decodes on the \
+             GPU, so {} is not used",
+            crop_path.display()
+        );
+        return Ok(ball);
+    }
+    if serves_players {
+        log::warn!(
+            "Autocam: crop ball tracking needs a ball model that does not also find the players \
+             (add a player model); {} is not used",
+            crop_path.display()
+        );
+        return Ok(ball);
+    }
+
+    #[cfg(not(feature = "ort"))]
+    {
+        log::warn!(
+            "Autocam: crop ball tracking needs the `ort` feature; {} is not used",
+            crop_path.display()
+        );
+        Ok(ball)
+    }
+
+    #[cfg(feature = "ort")]
+    {
+        let crop = CpuYoloDetector::with_config(crop_path, ball_conf, Vec::new())?;
+        let crop_size = crop.input_size();
+        let full_names = ball
+            .class_names()
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
+        let (Some(full_ball), Some(crop_ball)) = (
+            class_roles::dedicated_ball_class(&full_names),
+            class_roles::dedicated_ball_class(crop.class_names()),
+        ) else {
+            log::warn!(
+                "Autocam: no ball class in the ball or crop model; crop ball tracking is off"
+            );
+            return Ok(ball);
+        };
+
+        let calibration = target.pipeline().calibration().clone();
+        let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
+        let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
+            &calibration.layout,
+            aspect,
+        );
+        let mapper: crop_tracker::CameraMapper = Box::new(move |camera, x, y| {
+            use reco_core::detect::detector::CameraId;
+            let pos =
+                reco_core::projection::camera_to_panorama(camera, x, y, &calibration, &scene)?;
+            let other = match camera {
+                CameraId::Left => CameraId::Right,
+                CameraId::Right => CameraId::Left,
+            };
+            reco_core::projection::panorama_to_camera(
+                pos.yaw,
+                pos.pitch,
+                other,
+                &calibration,
+                &scene,
+            )
+        });
+
+        let cfg = crop_tracker::CropTrackerConfig {
+            track_conf: ball_conf,
+            ..Default::default()
+        };
+        log::info!(
+            "Autocam: crop ball tracking - {} on {crop_size}x{crop_size} native crops while the \
+             ball is tracked, {} on the whole frame to find it (whole-frame check every {} \
+             steps; every {} steps in the camera without the ball; static objects learned)",
+            crop_path.display(),
+            config.model_path.display(),
+            cfg.check_every,
+            cfg.idle_check_every
+        );
+        Ok(Box::new(crop_tracker::CropBallDetector::new(
+            ball,
+            full_ball,
+            Box::new(crop),
+            crop_ball,
+            crop_size,
+            cfg,
+            Some(mapper),
+        )))
+    }
+}
+
 /// The field masks to filter with: `field_roi_changes` when given,
 /// else `field_roi` from the start. A mask only filters if at least one
 /// polygon has 3 or more points (a camera with fewer is not filtered).
@@ -535,6 +681,13 @@ pub fn setup_autocam(
     if let Some(p) = player_model {
         validate_model_path(p)?;
     }
+    if let Some(p) = config
+        .ball_crop_model_path
+        .as_deref()
+        .filter(|p| tracking_mode != TrackingMode::Sweep && !p.as_os_str().is_empty())
+    {
+        validate_model_path(p)?;
+    }
 
     #[cfg(not(any(feature = "ort", feature = "tensorrt-native", feature = "ncnn")))]
     {
@@ -560,7 +713,9 @@ pub fn setup_autocam(
     let detector = match player_model {
         _ if !has_model => None,
         Some(player_path) => {
-            let ball = build_detector(target, &config.model_path, ball_conf, &opts)?;
+            let ball = build_detector(target, &config.model_path, ball_conf, &opts)?
+                .map(|b| with_crop_tracking(target, b, config, ball_conf, &opts, false))
+                .transpose()?;
             let players = build_detector(target, player_path, player_conf, &opts)?;
             match (ball, players) {
                 (Some(ball), Some(players)) => {
@@ -613,9 +768,20 @@ pub fn setup_autocam(
             } else {
                 ball_conf
             };
-            build_detector(target, &config.model_path, model_conf, &opts)?.map(|d| {
-                ClassRoleDetector::single(d, ball_conf, wants_players.then_some(player_conf))
-            })
+            match build_detector(target, &config.model_path, model_conf, &opts)? {
+                Some(d) => {
+                    let serves_players =
+                        wants_players && d.class_names().is_some_and(class_roles::has_player_class);
+                    let d =
+                        with_crop_tracking(target, d, config, ball_conf, &opts, serves_players)?;
+                    Some(ClassRoleDetector::single(
+                        d,
+                        ball_conf,
+                        wants_players.then_some(player_conf),
+                    ))
+                }
+                None => None,
+            }
         }
     };
 
@@ -699,7 +865,9 @@ pub fn setup_autocam(
             TrackingMode::Field => {
                 let ball_tracker = crate::trackers::BallTracker::new(ball_id)
                     .with_max_jump_rad(0.8)
-                    .with_continuation_class(BALL_OUTSIDE_CLASS);
+                    .with_continuation_class(BALL_OUTSIDE_CLASS)
+                    .with_coast(BALL_HOLD_SECS, BALL_HOLD_GATE_GROWTH, fps)
+                    .with_outside_start(OUTSIDE_START_SECS, OUTSIDE_START_CONF, fps);
                 target.set_ball_tracker(Box::new(ball_tracker));
 
                 // Attach the player provider only when a model actually
@@ -738,7 +906,9 @@ pub fn setup_autocam(
             TrackingMode::Ball => {
                 let ball_tracker = crate::trackers::BallTracker::new(ball_id)
                     .with_max_jump_rad(0.5)
-                    .with_continuation_class(BALL_OUTSIDE_CLASS);
+                    .with_continuation_class(BALL_OUTSIDE_CLASS)
+                    .with_coast(BALL_HOLD_SECS, BALL_HOLD_GATE_GROWTH, fps)
+                    .with_outside_start(OUTSIDE_START_SECS, OUTSIDE_START_CONF, fps);
                 // No player provider - ball-only mode, even if the model
                 // has a player class (the user asked to track the ball).
                 target.set_ball_tracker(Box::new(ball_tracker));

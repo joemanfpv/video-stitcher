@@ -140,6 +140,8 @@ mod tests {
             timestamp_ms: frame_index as f64 * (1000.0 / 30.0),
             previous_position: ViewportPosition::default(),
             calibration: cal,
+            coverage: None,
+            aspect: 16.0 / 9.0,
         }
     }
 

@@ -32,7 +32,7 @@ cargo build --release -p reco-cli
 ./target/release/reco stitch left.mp4 right.mp4 -c match.json -o tracked.mp4 \
     --model yolo.onnx --tracking field
 
-# Pick a framing preset (broadcast | action | frame_all); --panner-config
+# Pick a framing preset (broadcast | action | frame_all | ball_led | ball_framed); --panner-config
 # JSON overlays individual knobs on top
 ./target/release/reco stitch left.mp4 right.mp4 -c match.json -o tracked.mp4 \
     --model yolo.onnx --tracking field --panner-preset action

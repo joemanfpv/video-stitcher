@@ -50,6 +50,13 @@ impl super::StitchCore {
             crate::detect::panner::DispatchContext {
                 detections: &self.last_detections,
                 calibration: &self.pipeline.calibration,
+                // Only when the pose below is clamped to it.
+                coverage: if self.constrained_look {
+                    self.coverage.as_ref()
+                } else {
+                    None
+                },
+                aspect: self.pipeline.viewport().aspect_ratio(),
                 frame_index: self.frame_count,
                 timestamp_ms,
                 caller: "StitchCore",

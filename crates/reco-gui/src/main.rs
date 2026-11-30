@@ -137,6 +137,8 @@ struct AutoExportSpec {
     model: Option<PathBuf>,
     /// Dedicated player model, from `RECO_AUTOEXPORT_PLAYER_MODEL`.
     player_model: Option<PathBuf>,
+    /// Small ball model for crop tracking, from `RECO_AUTOEXPORT_CROP_MODEL`.
+    crop_model: Option<PathBuf>,
     lookahead_secs: f32,
     /// Total number of exports to run back-to-back in one session, from
     /// `RECO_AUTOEXPORT_REPEAT` (default 1). Used to surface cross-export GPU
@@ -185,6 +187,9 @@ impl AutoloadSpec {
                     .ok()
                     .map(PathBuf::from),
                 player_model: std::env::var("RECO_AUTOEXPORT_PLAYER_MODEL")
+                    .ok()
+                    .map(PathBuf::from),
+                crop_model: std::env::var("RECO_AUTOEXPORT_CROP_MODEL")
                     .ok()
                     .map(PathBuf::from),
                 lookahead_secs: std::env::var("RECO_AUTOEXPORT_LOOKAHEAD")
@@ -3493,6 +3498,14 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or_default()
                     .into(),
             );
+            app.set_export_ball_crop_model_path(
+                s.user_settings
+                    .ai_ball_crop_model_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default()
+                    .into(),
+            );
             app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
             app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
             let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
@@ -3614,6 +3627,33 @@ fn main() -> anyhow::Result<()> {
     });
 
     let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_pick_export_ball_crop_model(move || {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Select small (640) YOLO ONNX ball model for crop tracking")
+            .add_filter("ONNX", &["onnx"]);
+        if let Some(path) = dialog.pick_file()
+            && let Some(app) = app_weak.upgrade()
+        {
+            app.set_export_ball_crop_model_path(path.to_string_lossy().to_string().into());
+            let mut s = state_ref.borrow_mut();
+            s.user_settings.ai_ball_crop_model_path = Some(path);
+            s.user_settings.save();
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_clear_export_ball_crop_model(move || {
+        if let Some(app) = app_weak.upgrade() {
+            app.set_export_ball_crop_model_path("".into());
+        }
+        let mut s = state_ref.borrow_mut();
+        s.user_settings.ai_ball_crop_model_path = None;
+        s.user_settings.save();
+    });
+
+    let app_weak = app.as_weak();
     app.on_apply_panner_preset(move |name| {
         #[cfg(feature = "autocam")]
         if let Some(app) = app_weak.upgrade() {
@@ -3624,17 +3664,20 @@ fn main() -> anyhow::Result<()> {
             } else {
                 "action"
             };
-            let cluster = if cfg.cluster_mode == ClusterMode::TrimmedMean {
-                "trimmed_mean"
-            } else {
-                "density"
+            let cluster = match cfg.cluster_mode {
+                ClusterMode::TrimmedMean => "trimmed_mean",
+                ClusterMode::MostInFrame => "most_in_frame",
+                ClusterMode::Density => "density",
             };
             app.set_export_framing(framing.into());
             app.set_export_cluster_mode(cluster.into());
             app.set_export_lock_pitch(cfg.lock_pitch);
-            app.set_export_cluster_bandwidth(cfg.cluster_bandwidth_rad);
-            app.set_export_dead_zone(cfg.dead_zone_rad);
+            // The engine works in radians; the GUI shows degrees.
+            app.set_export_cluster_bandwidth_deg(cfg.cluster_bandwidth_rad.to_degrees());
+            app.set_export_dead_zone_deg(cfg.dead_zone_rad.to_degrees());
             app.set_export_ball_weight(cfg.ball_weight);
+            app.set_export_ball_reach_deg(cfg.ball_max_dist_from_cluster.to_degrees());
+            app.set_export_max_pan_speed_deg(cfg.max_velocity_rad_per_sec.to_degrees());
             app.set_export_fov_tight(cfg.fov_tight);
             app.set_export_fov_wide(cfg.fov_wide);
             app.set_export_fov_default(cfg.fov_default);
@@ -3642,6 +3685,9 @@ fn main() -> anyhow::Result<()> {
         #[cfg(not(feature = "autocam"))]
         let _ = (&app_weak, &name);
     });
+    // Fill the panner controls from the initial preset, so they show the
+    // engine's own values rather than the UI file's approximations.
+    app.invoke_apply_panner_preset(app.get_export_panner_preset());
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -3742,6 +3788,7 @@ fn main() -> anyhow::Result<()> {
             tracking_mode: app.get_export_tracking_mode().to_string(),
             detection_interval: app.get_export_detection_interval().max(1) as u32,
             player_model_path: app.get_export_player_model_path().to_string(),
+            ball_crop_model_path: app.get_export_ball_crop_model_path().to_string(),
             player_interval: (app.get_export_detection_interval().max(1)
                 * app.get_export_player_every().max(1)) as u32,
             ball_confidence: app.get_export_ball_confidence(),
@@ -3752,9 +3799,11 @@ fn main() -> anyhow::Result<()> {
             framing: app.get_export_framing().to_string(),
             lock_pitch: app.get_export_lock_pitch(),
             cluster_mode: app.get_export_cluster_mode().to_string(),
-            cluster_bandwidth_rad: app.get_export_cluster_bandwidth(),
-            dead_zone_rad: app.get_export_dead_zone(),
+            cluster_bandwidth_rad: app.get_export_cluster_bandwidth_deg().to_radians(),
+            dead_zone_rad: app.get_export_dead_zone_deg().to_radians(),
             ball_weight: app.get_export_ball_weight(),
+            ball_reach_rad: app.get_export_ball_reach_deg().to_radians(),
+            max_pan_speed_rad_per_sec: app.get_export_max_pan_speed_deg().to_radians(),
             fov_tight: app.get_export_fov_tight(),
             fov_wide: app.get_export_fov_wide(),
             fov_default: app.get_export_fov_default(),
@@ -5096,6 +5145,9 @@ fn run_autoload(
         }
         if let Some(player_model) = &exp.player_model {
             app.set_export_player_model_path(player_model.display().to_string().into());
+        }
+        if let Some(crop_model) = &exp.crop_model {
+            app.set_export_ball_crop_model_path(crop_model.display().to_string().into());
         }
         log::info!(
             "RECO_AUTOEXPORT: baseline {}; starting export 1/{} -> {} (lookahead {}s)",

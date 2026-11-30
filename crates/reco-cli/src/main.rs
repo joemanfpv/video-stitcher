@@ -283,7 +283,7 @@ enum Commands {
         #[arg(long = "panner-config")]
         panner_config: Option<String>,
 
-        /// Named panner preset: broadcast (default), action, frame_all.
+        /// Named panner preset: broadcast (default), action, frame_all, ball_led, ball_framed.
         #[arg(long = "panner-preset")]
         panner_preset: Option<String>,
 
@@ -710,6 +710,14 @@ pub(crate) struct DetectionArgs {
     #[arg(long)]
     pub player_model: Option<String>,
 
+    /// Small ball model (typically 640 input) for crop tracking: while
+    /// the ball is tracked it runs on a native-resolution crop around it,
+    /// and --model searches the whole frame only to find the ball and on
+    /// periodic checks. Needs CPU decoding and a --model that finds only
+    /// the ball (use --player-model in field mode).
+    #[arg(long)]
+    pub ball_crop_model: Option<String>,
+
     /// Run the player model every N frames. Rounded up to a multiple of
     /// --detection-interval (the ball model's). Only used with
     /// --player-model.
@@ -741,6 +749,10 @@ impl DetectionArgs {
             .with_ball_confidence(self.ball_conf)
             .with_player_confidence(self.player_conf)
             .with_static_spot_secs(self.static_ball_secs);
+        let config = match &self.ball_crop_model {
+            Some(p) => config.with_ball_crop_model(p),
+            None => config,
+        };
         match &self.player_model {
             Some(p) => config.with_player_model(p),
             None => config,
