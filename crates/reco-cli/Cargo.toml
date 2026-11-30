@@ -66,3 +66,11 @@ tracing-log = { workspace = true }
 tracing-chrome = { version = "0.7", optional = true }
 ctrlc = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# DirectML EP (Windows-only, see reco-detect/src/ort_session.rs) needs the
+# `directml` cargo feature on `ort` compiled in; without it detection runs
+# on the CPU (2.0 vs 5.8 fps exporting on an MX450 laptop). Same arrangement as
+# reco-gui: Windows-only so other platforms are unaffected, and optional so
+# it only applies when autocam is on.
+[target.'cfg(windows)'.dependencies]
+reco-autocam = { path = "../reco-autocam", optional = true, default-features = false, features = ["directml"] }

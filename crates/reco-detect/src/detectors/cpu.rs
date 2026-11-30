@@ -40,6 +40,8 @@ pub struct CpuYoloDetector {
     /// M7 plan §M7.5 hotspots; this buffer is filled in place and handed
     /// to `TensorRef::from_array_view` without moving ownership.
     rgb_chw_buf: Vec<f32>,
+    /// Scratch for the per-column bilinear taps of [`letterbox_chw`].
+    col_taps: Vec<ColTap>,
 }
 
 impl CpuYoloDetector {
@@ -83,6 +85,7 @@ impl CpuYoloDetector {
             confidence_threshold,
             labels,
             rgb_chw_buf,
+            col_taps: Vec::new(),
         })
     }
 
@@ -108,57 +111,92 @@ impl CpuYoloDetector {
     /// Returns `(scale, pad_x, pad_y)` for mapping detection coordinates
     /// back to the original frame.
     fn preprocess(&mut self, frame: &RawFrame<'_>) -> (f32, f32, f32) {
-        let (fw, fh) = (frame.width as f32, frame.height as f32);
-        let is = self.input_size as f32;
+        let (scale, pad_x, pad_y) = letterbox_chw(
+            frame,
+            self.input_size,
+            &mut self.col_taps,
+            &mut self.rgb_chw_buf,
+        );
+        (scale, pad_x, pad_y)
+    }
+}
 
-        // Letterbox: scale to fit, then pad.
-        let scale = (is / fw).min(is / fh);
-        let new_w = (fw * scale).round() as u32;
-        let new_h = (fh * scale).round() as u32;
-        let pad_x = (self.input_size - new_w) as f32 / 2.0;
-        let pad_y = (self.input_size - new_h) as f32 / 2.0;
+/// Bilinear taps for one output column: left and right source column and
+/// the weight of the right one.
+type ColTap = (u32, u32, f32);
 
-        let sz = self.input_size as usize;
+/// Letterbox `frame` into `out` (`3 * size * size` f32, CHW, `[0, 1]`).
+///
+/// Output rows are filled in parallel on the rayon pool: this runs on
+/// the session thread for every model call, and single-threaded it cost
+/// about 65 ms per 1280 call on a 4-core laptop. Each pixel gets exactly
+/// the arithmetic of the serial version, so the result is bit-identical.
+/// `col_taps` is scratch for the per-column source taps.
+fn letterbox_chw(
+    frame: &RawFrame<'_>,
+    size: u32,
+    col_taps: &mut Vec<ColTap>,
+    out: &mut [f32],
+) -> (f32, f32, f32) {
+    use rayon::prelude::*;
 
-        // Refill grey pad. Resetting the whole buffer is cheaper than
-        // tracking which pixels were last written — at 640×640×3 f32
-        // this is a single ~5 MB contiguous write ~2× / sec at 30 fps
-        // on the detection interval, not per-frame.
-        let grey = 114.0 / 255.0_f32;
-        self.rgb_chw_buf.fill(grey);
+    let (fw, fh) = (frame.width as f32, frame.height as f32);
+    let is = size as f32;
 
-        let pad_x_i = pad_x as u32;
-        let pad_y_i = pad_y as u32;
-        let plane = sz * sz;
+    // Letterbox: scale to fit, then pad.
+    let scale = (is / fw).min(is / fh);
+    let new_w = (fw * scale).round() as u32;
+    let new_h = (fh * scale).round() as u32;
+    let pad_x = (size - new_w) as f32 / 2.0;
+    let pad_y = (size - new_h) as f32 / 2.0;
 
-        let w_max = frame.width - 1;
-        let h_max = frame.height - 1;
+    let sz = size as usize;
+    let plane = sz * sz;
+    let grey = 114.0 / 255.0_f32;
+    let pad_x_i = pad_x as u32;
+    let pad_y_i = pad_y as u32;
+    let w_max = frame.width - 1;
+    let h_max = frame.height - 1;
 
-        for dy in 0..new_h {
-            for dx in 0..new_w {
-                // Bilinear interpolation: map destination pixel to
-                // fractional source coordinates, sample 4 neighbors.
-                let src_x = (dx as f32) / scale;
-                let src_y = (dy as f32) / scale;
-                let x0 = (src_x.floor() as u32).min(w_max);
-                let y0 = (src_y.floor() as u32).min(h_max);
-                let x1 = (x0 + 1).min(w_max);
-                let y1 = (y0 + 1).min(h_max);
-                let fx = src_x - src_x.floor();
-                let fy = src_y - src_y.floor();
+    col_taps.clear();
+    col_taps.extend((0..new_w).map(|dx| {
+        let src_x = (dx as f32) / scale;
+        let x0 = (src_x.floor() as u32).min(w_max);
+        (x0, (x0 + 1).min(w_max), src_x - src_x.floor())
+    }));
+    let cols: &[ColTap] = col_taps;
 
-                let sample_rgb = |sx: u32, sy: u32| -> (f32, f32, f32) {
-                    let y_val = frame.y[(sy * frame.width + sx) as usize] as f32;
-                    let (u_val, v_val) = chroma_sample(frame, sx, sy);
-                    // BT.601 full-range YUV -> RGB (matches JPEG/OpenCV
-                    // training pipeline and NPP GPU path)
-                    let r = (y_val + 1.402 * (v_val - 128.0)).clamp(0.0, 255.0);
-                    let g = (y_val - 0.344136 * (u_val - 128.0) - 0.714136 * (v_val - 128.0))
-                        .clamp(0.0, 255.0);
-                    let b = (y_val + 1.772 * (u_val - 128.0)).clamp(0.0, 255.0);
-                    (r, g, b)
-                };
+    let sample_rgb = |sx: u32, sy: u32| -> (f32, f32, f32) {
+        let y_val = frame.y[(sy * frame.width + sx) as usize] as f32;
+        let (u_val, v_val) = chroma_sample(frame, sx, sy);
+        // BT.601 full-range YUV -> RGB (matches JPEG/OpenCV
+        // training pipeline and NPP GPU path)
+        let r = (y_val + 1.402 * (v_val - 128.0)).clamp(0.0, 255.0);
+        let g = (y_val - 0.344136 * (u_val - 128.0) - 0.714136 * (v_val - 128.0)).clamp(0.0, 255.0);
+        let b = (y_val + 1.772 * (u_val - 128.0)).clamp(0.0, 255.0);
+        (r, g, b)
+    };
 
+    let (r_plane, rest) = out[..3 * plane].split_at_mut(plane);
+    let (g_plane, b_plane) = rest.split_at_mut(plane);
+    r_plane
+        .par_chunks_mut(sz)
+        .zip(g_plane.par_chunks_mut(sz))
+        .zip(b_plane.par_chunks_mut(sz))
+        .enumerate()
+        .for_each(|(oy, ((r_row, g_row), b_row))| {
+            r_row.fill(grey);
+            g_row.fill(grey);
+            b_row.fill(grey);
+            let oy = oy as u32;
+            if oy < pad_y_i || oy >= pad_y_i + new_h {
+                return;
+            }
+            let src_y = ((oy - pad_y_i) as f32) / scale;
+            let y0 = (src_y.floor() as u32).min(h_max);
+            let y1 = (y0 + 1).min(h_max);
+            let fy = src_y - src_y.floor();
+            for (dx, &(x0, x1, fx)) in cols.iter().enumerate() {
                 let (r00, g00, b00) = sample_rgb(x0, y0);
                 let (r10, g10, b10) = sample_rgb(x1, y0);
                 let (r01, g01, b01) = sample_rgb(x0, y1);
@@ -170,21 +208,14 @@ impl CpuYoloDetector {
                         + c * (1.0 - fx) * fy
                         + d * fx * fy
                 };
-                let r = lerp(r00, r10, r01, r11);
-                let g = lerp(g00, g10, g01, g11);
-                let b = lerp(b00, b10, b01, b11);
-
-                let ox = (pad_x_i + dx) as usize;
-                let oy = (pad_y_i + dy) as usize;
-
-                self.rgb_chw_buf[oy * sz + ox] = r / 255.0;
-                self.rgb_chw_buf[plane + oy * sz + ox] = g / 255.0;
-                self.rgb_chw_buf[2 * plane + oy * sz + ox] = b / 255.0;
+                let ox = pad_x_i as usize + dx;
+                r_row[ox] = lerp(r00, r10, r01, r11) / 255.0;
+                g_row[ox] = lerp(g00, g10, g01, g11) / 255.0;
+                b_row[ox] = lerp(b00, b10, b01, b11) / 255.0;
             }
-        }
+        });
 
-        (scale, pad_x, pad_y)
-    }
+    (scale, pad_x, pad_y)
 }
 
 /// Sample chroma (U, V) values at a given pixel position.
@@ -532,6 +563,112 @@ mod tests {
     fn parse_names_dict_string_rejects_non_dict() {
         assert!(parse_names_dict_string("[0: 'x']").is_none());
         assert!(parse_names_dict_string("random garbage").is_none());
+    }
+
+    /// The serial letterbox `letterbox_chw` replaced, kept verbatim as
+    /// the reference.
+    fn letterbox_serial(frame: &RawFrame<'_>, size: u32, out: &mut [f32]) {
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        let is = size as f32;
+        let scale = (is / fw).min(is / fh);
+        let new_w = (fw * scale).round() as u32;
+        let new_h = (fh * scale).round() as u32;
+        let pad_x = (size - new_w) as f32 / 2.0;
+        let pad_y = (size - new_h) as f32 / 2.0;
+        let sz = size as usize;
+        out.fill(114.0 / 255.0);
+        let (pad_x_i, pad_y_i, plane) = (pad_x as u32, pad_y as u32, sz * sz);
+        let (w_max, h_max) = (frame.width - 1, frame.height - 1);
+        for dy in 0..new_h {
+            for dx in 0..new_w {
+                let src_x = (dx as f32) / scale;
+                let src_y = (dy as f32) / scale;
+                let x0 = (src_x.floor() as u32).min(w_max);
+                let y0 = (src_y.floor() as u32).min(h_max);
+                let x1 = (x0 + 1).min(w_max);
+                let y1 = (y0 + 1).min(h_max);
+                let fx = src_x - src_x.floor();
+                let fy = src_y - src_y.floor();
+                let sample_rgb = |sx: u32, sy: u32| -> (f32, f32, f32) {
+                    let y_val = frame.y[(sy * frame.width + sx) as usize] as f32;
+                    let (u_val, v_val) = chroma_sample(frame, sx, sy);
+                    let r = (y_val + 1.402 * (v_val - 128.0)).clamp(0.0, 255.0);
+                    let g = (y_val - 0.344136 * (u_val - 128.0) - 0.714136 * (v_val - 128.0))
+                        .clamp(0.0, 255.0);
+                    let b = (y_val + 1.772 * (u_val - 128.0)).clamp(0.0, 255.0);
+                    (r, g, b)
+                };
+                let (r00, g00, b00) = sample_rgb(x0, y0);
+                let (r10, g10, b10) = sample_rgb(x1, y0);
+                let (r01, g01, b01) = sample_rgb(x0, y1);
+                let (r11, g11, b11) = sample_rgb(x1, y1);
+                let lerp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+                    a * (1.0 - fx) * (1.0 - fy)
+                        + b * fx * (1.0 - fy)
+                        + c * (1.0 - fx) * fy
+                        + d * fx * fy
+                };
+                let ox = (pad_x_i + dx) as usize;
+                let oy = (pad_y_i + dy) as usize;
+                out[oy * sz + ox] = lerp(r00, r10, r01, r11) / 255.0;
+                out[plane + oy * sz + ox] = lerp(g00, g10, g01, g11) / 255.0;
+                out[2 * plane + oy * sz + ox] = lerp(b00, b10, b01, b11) / 255.0;
+            }
+        }
+    }
+
+    /// Deterministic noise bytes.
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2654435761).max(1);
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_letterbox_matches_serial_bit_for_bit() {
+        // Wide frame (pads top/bottom), tall frame (pads left/right),
+        // a crop at native size, and both chroma layouts.
+        for (w, h, size) in [(336u32, 190u32, 128u32), (100, 180, 96), (64, 64, 64)] {
+            let (wu, hu) = (w as usize, h as usize);
+            let y = noise(wu * hu, w);
+            let u = noise(wu * hu / 4, h);
+            let v = noise(wu * hu / 4, size);
+            let uv = noise(wu * hu / 2, w + h);
+            let frames = [
+                RawFrame {
+                    y: &y,
+                    chroma: ChromaFormat::Yuv420p { u: &u, v: &v },
+                    width: w,
+                    height: h,
+                },
+                RawFrame {
+                    y: &y,
+                    chroma: ChromaFormat::Nv12 { uv: &uv },
+                    width: w,
+                    height: h,
+                },
+            ];
+            for frame in &frames {
+                let n = 3 * (size * size) as usize;
+                let mut want = vec![0.0; n];
+                letterbox_serial(frame, size, &mut want);
+                // Stale contents must not leak through.
+                let mut got = vec![7.0; n];
+                letterbox_chw(frame, size, &mut Vec::new(), &mut got);
+                assert!(
+                    want.iter()
+                        .zip(&got)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{w}x{h} -> {size}"
+                );
+            }
+        }
     }
 
     /// Compile-time: `CpuYoloDetector` must satisfy the `UnifiedDetector`

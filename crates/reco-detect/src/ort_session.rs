@@ -266,7 +266,18 @@ pub fn create_ort_session(
     // DirectML EP for Windows (AMD/Intel/NVIDIA via DX12).
     #[cfg(target_os = "windows")]
     let mut builder = {
-        match builder.with_execution_providers([ort::ep::DirectML::default().build()]) {
+        // High-performance GPU, the same preference the wgpu stitcher uses.
+        // The default preference lets Windows pick, which on a hybrid
+        // laptop is the integrated GPU: an Intel iGPU beside an NVIDIA
+        // MX450 ran the 1280 ball model about 2x slower than the MX450.
+        // `error_on_failure` makes a failed registration (e.g. `ort`
+        // built without its `directml` feature) take the fallback branch
+        // below instead of logging success and running on the CPU.
+        match builder.with_execution_providers([ort::ep::DirectML::default()
+            .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+            .build()
+            .error_on_failure()])
+        {
             Ok(b) => {
                 log::info!("ORT: DirectML execution provider enabled");
                 b
