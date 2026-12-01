@@ -202,6 +202,10 @@ pub struct AutocamConfig {
     /// camera removes them from saved detections, matching the stabilized
     /// view; live detections are corrected by the session.
     pub sway_corrections: Option<std::sync::Arc<std::collections::BTreeMap<u64, [f32; 3]>>>,
+    /// Camera sync per recording, `(left input frame, offset)` (see
+    /// [`reco_core::sync`]); empty for one offset over the whole match.
+    /// Saved detections record it: the right camera's frames move with it.
+    pub sync_changes: Vec<(u64, i64)>,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -263,6 +267,7 @@ impl AutocamConfig {
             planned_camera: None,
             planned_camera_mode: planner::PlanMode::Full,
             sway_corrections: None,
+            sync_changes: Vec::new(),
         }
     }
 

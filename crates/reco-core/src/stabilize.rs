@@ -536,9 +536,25 @@ pub struct SwaySettings {
     pub search: String,
     /// Frames per second of the source.
     pub fps: f64,
+    /// Camera sync changes per recording (`frame:offset,...`, see
+    /// [`crate::sync`]); empty when one offset holds for the whole match.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sync: String,
 }
 
 impl SwaySettings {
+    /// These settings with camera sync `changes` (`(left input frame,
+    /// offset)`): the right camera's frames, and so the measured sway,
+    /// move with them.
+    pub fn with_sync(mut self, changes: &[(u64, i64)]) -> Self {
+        self.sync = changes
+            .iter()
+            .map(|(f, o)| format!("{f}:{o}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        self
+    }
+
     /// Settings for `videos` (left, right) with `calibration` and `config`.
     pub fn new(
         videos: &[std::path::PathBuf],
@@ -568,6 +584,7 @@ impl SwaySettings {
             calibration: calibration_fingerprint(calibration),
             search: format!("{:?} / {:?}", config.search, config.exclude),
             fps: (fps * 1000.0).round() / 1000.0,
+            sync: String::new(),
         }
     }
 }
@@ -1820,6 +1837,7 @@ mod tests {
             calibration: serde_json::json!({"a": 1}),
             search: "x".into(),
             fps: 30.0,
+            sync: String::new(),
         };
         // A run: a 1.6 Hz sway on a slow drift, one unmeasured frame.
         let entries: Vec<SwayEntry> = (0..300u64)
@@ -1865,9 +1883,13 @@ mod tests {
         // Other settings: refused.
         let other = SwaySettings {
             search: "y".into(),
-            ..settings
+            ..settings.clone()
         };
         assert!(SwayFile::read(&path, &other).is_err());
+        // A camera sync change makes it another measurement too.
+        let resynced = settings.with_sync(&[(0, 0), (5000, 3)]);
+        assert_eq!(resynced.sync, "0:0,5000:3");
+        assert!(SwayFile::read(&path, &resynced).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

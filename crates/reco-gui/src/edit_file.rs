@@ -94,6 +94,32 @@ impl CameraFraming {
     }
 }
 
+/// One recording's camera sync (see [`reco_core::sync`]): the cameras
+/// were (re)started together here, and `offset` holds from `left_frame`
+/// on. Measured by Auto sync and adjustable by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordingSync {
+    /// First frame of the recording on the joined left input.
+    pub left_frame: u64,
+    /// Sync offset from here on, frames (right frame minus left frame).
+    pub offset: i64,
+    /// The recording's first files, for display.
+    #[serde(default)]
+    pub files: String,
+    /// The offset Auto sync measured (differs from `offset` when edited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<i64>,
+    /// Lag from sound, frames, within the recording's first files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_frames: Option<f64>,
+    /// Lag from rig sway, frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sway_frames: Option<f64>,
+    /// How the measurement went, for the user.
+    #[serde(default)]
+    pub note: String,
+}
+
 /// Contents of an `_edit.json` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditFile {
@@ -132,6 +158,10 @@ pub struct EditFile {
     /// The planned camera's framing for this match (see [`CameraFraming`]).
     #[serde(default, skip_serializing_if = "CameraFraming::is_empty")]
     pub camera_framing: CameraFraming,
+    /// Camera sync per recording (empty: the calibration's sync offset
+    /// for the whole match). The first entry starts at frame 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_sync: Vec<RecordingSync>,
 }
 
 impl EditFile {
@@ -142,6 +172,7 @@ impl EditFile {
         self.cuts.is_empty()
             && self.field_masks.is_empty()
             && self.camera_framing.is_empty()
+            && self.recording_sync.is_empty()
             && self.start_secs <= 0.0
             && self.end_secs >= self.duration_secs
     }
@@ -420,6 +451,7 @@ mod tests {
             calibration_path: None,
             field_masks: Vec::new(),
             camera_framing: CameraFraming::default(),
+            recording_sync: Vec::new(),
             duration_secs: 100.0,
             start_secs: 5.0,
             end_secs: 95.0,

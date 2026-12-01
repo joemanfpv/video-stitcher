@@ -116,7 +116,7 @@ pub enum CalibrationError {
 /// Chosen to be comfortably larger than any plausible physical offset
 /// (100000 frames is ~28 minutes at 60fps) while rejecting values that
 /// would hang the decode pairing loop. See [`CalibrationError::SyncOffsetOutOfRange`].
-const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
+pub const MAX_SYNC_OFFSET_FRAMES: i64 = 100_000;
 
 /// Camera intrinsic parameters from a lens profile.
 ///

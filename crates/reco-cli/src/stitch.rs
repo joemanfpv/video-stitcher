@@ -77,6 +77,8 @@ pub struct StitchArgs<'a> {
     pub panner_preset: Option<&'a str>,
     /// Field mask schedule JSON (`--field-masks`).
     pub field_masks_path: Option<&'a str>,
+    /// Camera sync per recording (`--sync-changes`).
+    pub sync_changes: Vec<(u64, i64)>,
 }
 
 /// Read a `--field-masks` file: a JSON list of mask changes, or a GUI
@@ -87,11 +89,13 @@ struct SwaySetup {
     videos: Vec<std::path::PathBuf>,
     calibration: reco_core::calibration::MatchCalibration,
     file: Option<std::path::PathBuf>,
+    sync_changes: Vec<(u64, i64)>,
 }
 
 impl SwaySetup {
     fn settings(&self, fps: f64) -> reco_core::stabilize::SwaySettings {
         reco_core::stabilize::SwaySettings::new(&self.videos, &self.calibration, &self.config, fps)
+            .with_sync(&self.sync_changes)
     }
 }
 
@@ -213,6 +217,9 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     if let Some(n) = args.max_frames {
         job = job.max_frames(n);
     }
+    if !args.sync_changes.is_empty() {
+        job = job.sync_changes(args.sync_changes.clone());
+    }
     if args.sync_offset != 0 {
         job = job.sync_offset(args.sync_offset);
     }
@@ -303,6 +310,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             videos: vec![first_segment(args.left), first_segment(args.right)],
             calibration: sway_calibration,
             file: args.sway_file.map(std::path::PathBuf::from),
+            sync_changes: args.sync_changes.clone(),
         };
         let start_secs = args.start_time.unwrap_or(0.0);
         let max_frames = args.max_frames;
@@ -396,6 +404,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         let interval = args.detection_interval;
         let detection = args.detection.clone();
         let videos = vec![first_segment(args.left), first_segment(args.right)];
+        let sync_changes = args.sync_changes.clone();
         let mode_str = args.tracking_mode.to_owned();
         let allow_fallback = args.allow_no_tracking;
         let tracking_failed = Arc::clone(&tracking_failed);
@@ -472,6 +481,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
                 autocam_config.sway_corrections =
                     Some(std::sync::Arc::new(file.corrections(&setup.config)));
             }
+            autocam_config.sync_changes = sync_changes.clone();
             let autocam_config = autocam_config.with_field_roi_changes(field_masks.clone());
             let autocam_config = if let Some(roi) = field_roi.clone() {
                 autocam_config.with_field_roi(roi)

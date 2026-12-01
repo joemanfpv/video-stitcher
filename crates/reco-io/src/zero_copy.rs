@@ -250,8 +250,7 @@ pub fn spawn_vt_decode_thread(
 
 /// Spawn paired VideoToolbox decode threads and return the pair receiver.
 ///
-/// `sync_offset` applies temporal alignment: positive skips right frames,
-/// negative skips left frames.
+/// `sync` aligns the cameras in time (see [`reco_core::sync`]).
 ///
 /// Spawns two VT decode threads (left + right) and a pairing thread
 /// that zips frames into [`VtFramePair`]s.
@@ -259,7 +258,7 @@ pub fn spawn_vt_decode_thread(
 pub fn spawn_vt_decode_pair(
     left: &crate::stitch_job::InputPath,
     right: &crate::stitch_job::InputPath,
-    sync_offset: i64,
+    sync: reco_core::sync::SyncPlan,
 ) -> std::sync::mpsc::Receiver<reco_core::interop::zero_copy::VtFramePair> {
     use reco_core::interop::zero_copy::VtFramePair;
 
@@ -270,29 +269,13 @@ pub fn spawn_vt_decode_pair(
     std::thread::Builder::new()
         .name("vt_pair".into())
         .spawn(move || {
-            // Apply sync offset.
-            if sync_offset > 0 {
-                for _ in 0..sync_offset {
-                    if right_rx.recv().is_err() {
-                        return;
-                    }
-                }
-                log::info!("VT sync offset: skipped {sync_offset} right frames");
-            } else if sync_offset < 0 {
-                let skip = sync_offset.unsigned_abs();
-                for _ in 0..skip {
-                    if left_rx.recv().is_err() {
-                        return;
-                    }
-                }
-                log::info!("VT sync offset: skipped {skip} left frames");
-            }
-
-            while let (Ok(left), Ok(right)) = (left_rx.recv(), right_rx.recv()) {
-                if pair_tx.send(VtFramePair { left, right }).is_err() {
-                    break;
-                }
-            }
+            crate::pairing::pair_by_plan(
+                &left_rx,
+                &right_rx,
+                sync.cursor(),
+                "VT",
+                |left, right| pair_tx.send(VtFramePair { left, right }).is_ok(),
+            );
         })
         .expect("spawn VT pairing thread");
 
@@ -349,13 +332,12 @@ fn spawn_d3d11_decode_thread_shared(
 /// on the same `ID3D11Device`. This is required for `CopySubresourceRegion`
 /// in the staging pool.
 ///
-/// `sync_offset` applies temporal alignment: positive skips right frames,
-/// negative skips left frames.
+/// `sync` aligns the cameras in time (see [`reco_core::sync`]).
 #[cfg(target_os = "windows")]
 pub fn spawn_d3d11_decode_pair(
     left: &crate::stitch_job::InputPath,
     right: &crate::stitch_job::InputPath,
-    sync_offset: i64,
+    sync: reco_core::sync::SyncPlan,
 ) -> std::sync::mpsc::Receiver<(
     crate::ffmpeg::decoder::D3d11Frame,
     crate::ffmpeg::decoder::D3d11Frame,
@@ -373,28 +355,13 @@ pub fn spawn_d3d11_decode_pair(
     std::thread::Builder::new()
         .name("d3d11_pair".into())
         .spawn(move || {
-            if sync_offset > 0 {
-                for _ in 0..sync_offset {
-                    if right_rx.recv().is_err() {
-                        return;
-                    }
-                }
-                log::info!("D3D11VA sync offset: skipped {sync_offset} right frames");
-            } else if sync_offset < 0 {
-                let skip = sync_offset.unsigned_abs();
-                for _ in 0..skip {
-                    if left_rx.recv().is_err() {
-                        return;
-                    }
-                }
-                log::info!("D3D11VA sync offset: skipped {skip} left frames");
-            }
-
-            while let (Ok(left), Ok(right)) = (left_rx.recv(), right_rx.recv()) {
-                if pair_tx.send((left, right)).is_err() {
-                    break;
-                }
-            }
+            crate::pairing::pair_by_plan(
+                &left_rx,
+                &right_rx,
+                sync.cursor(),
+                "D3D11VA",
+                |left, right| pair_tx.send((left, right)).is_ok(),
+            );
         })
         .expect("spawn D3D11VA pairing thread");
 

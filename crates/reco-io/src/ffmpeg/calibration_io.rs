@@ -127,6 +127,17 @@ pub fn extract_audio_pcm(
     video_path: &Path,
     sample_rate: u32,
 ) -> Result<Vec<i16>, CalibrationIoError> {
+    extract_audio_window(video_path, 0.0, 60.0, sample_rate)
+}
+
+/// Extract `secs` seconds of mono PCM audio from `start_secs` into a video
+/// file (a window to correlate, e.g. for per-recording sync).
+pub fn extract_audio_window(
+    video_path: &Path,
+    start_secs: f64,
+    secs: f64,
+    sample_rate: u32,
+) -> Result<Vec<i16>, CalibrationIoError> {
     let path_str = video_path
         .to_str()
         .ok_or_else(|| CalibrationIoError::AudioExtraction("non-UTF8 path".into()))?;
@@ -142,11 +153,17 @@ pub fn extract_audio_pcm(
     }
 
     let mut cmd = std::process::Command::new("ffmpeg");
+    let (start, dur) = (
+        format!("{:.3}", start_secs.max(0.0)),
+        format!("{:.3}", secs.max(0.1)),
+    );
     cmd.args([
+        "-ss",
+        &start,
         "-i",
         path_str,
         "-t",
-        "60",
+        &dur,
         "-vn",
         "-ac",
         "1",

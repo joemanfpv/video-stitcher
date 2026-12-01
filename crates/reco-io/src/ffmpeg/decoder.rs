@@ -650,6 +650,24 @@ impl VideoDecoder {
         }
     }
 
+    /// Number of video frames: the stream's frame count when the container
+    /// records it, else its duration times the frame rate.
+    pub fn frame_count(&self) -> Option<u64> {
+        let stream = self.input.stream(self.video_stream_index)?;
+        let frames = stream.frames();
+        if frames > 0 {
+            return Some(frames as u64);
+        }
+        let tb = stream.time_base();
+        let dur = stream.duration();
+        if dur > 0 && tb.1 != 0 {
+            let secs = dur as f64 * f64::from(tb.0) / f64::from(tb.1);
+            return Some((secs * self.fps()).round() as u64);
+        }
+        self.duration_secs()
+            .map(|d| (d * self.fps()).round() as u64)
+    }
+
     /// Seek to approximately the given timestamp in seconds.
     ///
     /// Seeks to the nearest keyframe before the target time, then the

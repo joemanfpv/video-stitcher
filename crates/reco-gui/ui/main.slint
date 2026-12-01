@@ -606,6 +606,14 @@ component SectionHeader inherits Rectangle {
 // Rust side can push via the generated `VecModel<Toast>` without
 // wrapping ceremony. `id` is an opaque Rust-side counter used as the
 // dismissal handle; UI code doesn't interpret it.
+// One recording's camera sync in the Auto sync list.
+export struct SyncRow {
+    label: string,
+    offset: int,
+    detail: string,
+    warn: bool,
+}
+
 export struct Toast {
     id: int,
     severity: string, // "info" | "warn" | "error"
@@ -1204,6 +1212,14 @@ export component RecoApp inherits Window {
     callback changed-rig-tilt(float);
     callback changed-rig-roll(float);
     callback changed-sync-offset(int);
+    // Auto sync: per-recording camera sync (see recording_sync.rs).
+    in-out property <[SyncRow]> sync-rows: [];
+    in-out property <bool> sync-running: false;
+    in-out property <string> sync-progress: "";
+    callback auto-sync();
+    callback cancel-sync();
+    callback set-recording-sync(int, int);
+    callback clear-recording-sync();
     callback changed-fov(float);
     // Live calibration editing.
     callback changed-cal-intersect(float);
@@ -1682,7 +1698,7 @@ export component RecoApp inherits Window {
                             changed(v) => { root.changed-rig-roll(v); }
                         }
 
-                        if root.files-loaded: HorizontalLayout {
+                        if root.files-loaded && root.sync-rows.length == 0: HorizontalLayout {
                             spacing: 4px;
                             Text { text: "Sync offset"; color: #aaa; font-size: 11px; vertical-alignment: center; }
                             sync-input := LineEdit {
@@ -1692,6 +1708,60 @@ export component RecoApp inherits Window {
                             }
                             Text { text: "frames"; color: #777; font-size: 10px; vertical-alignment: center; }
                             Button { text: "Apply"; clicked => { root.sync-offset = sync-input.text.to-float(); root.changed-sync-offset(sync-input.text.to-float()); } }
+                        }
+
+                        // Auto sync: the cameras' offset per recording.
+                        if root.files-loaded: HorizontalLayout {
+                            spacing: 4px;
+                            Button {
+                                text: root.sync-running ? "Cancel" : "Auto sync";
+                                clicked => {
+                                    if (root.sync-running) {
+                                        root.cancel-sync();
+                                    } else {
+                                        root.auto-sync();
+                                    }
+                                }
+                            }
+                            InfoTip {
+                                text: "Measures how far apart in time the two cameras are, for each recording (each time the cameras were started, e.g. after half-time), from the sound (a few seconds), or, when the sound is unclear, from the wind shaking the rig (about a minute per recording). The results are saved with the match and used by the preview and exports; if one looks wrong, type another offset (frames; positive when the right camera started first).";
+                                y: (parent.height - self.height) / 2;
+                            }
+                            if root.sync-rows.length > 0 && !root.sync-running: Button {
+                                text: "Clear";
+                                clicked => { root.clear-recording-sync(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.files-loaded && root.sync-running: Text {
+                            text: root.sync-progress;
+                            color: #ccc;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        if root.files-loaded: VerticalLayout {
+                            spacing: 6px;
+                            for row[i] in root.sync-rows: VerticalLayout {
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Text { text: row.label; color: #aaa; font-size: 11px; vertical-alignment: center; }
+                                    sync-row-input := LineEdit {
+                                        text: row.offset;
+                                        width: 60px;
+                                        accepted => { root.set-recording-sync(i, self.text.to-float()); }
+                                    }
+                                    Text { text: "frames"; color: #777; font-size: 10px; vertical-alignment: center; }
+                                    Button { text: "Apply"; clicked => { root.set-recording-sync(i, sync-row-input.text.to-float()); } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                Text {
+                                    text: row.detail;
+                                    color: row.warn ? #e6c36a : #888;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
 
                         if root.files-loaded && (root.cal-dirty || root.lens-dirty): Button {

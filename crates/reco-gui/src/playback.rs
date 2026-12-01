@@ -73,9 +73,9 @@ impl Playback {
         &mut self,
         left: &InputPath,
         right: &InputPath,
-        sync_offset: i64,
+        sync: impl Into<reco_core::sync::SyncPlan>,
     ) -> Result<(), SourceError> {
-        let source = FfmpegFileSource::open_from_inputs(left, right, sync_offset)?;
+        let source = FfmpegFileSource::open_from_inputs(left, right, sync)?;
         let info = source.info();
         let fps = info.fps;
         self.total_frames = source.total_frames();

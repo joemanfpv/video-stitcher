@@ -310,6 +310,12 @@ enum Commands {
         /// Times are seconds on the clip timeline.
         #[arg(long = "field-masks")]
         field_masks: Option<String>,
+
+        /// Camera sync per recording, as `reco sync` prints it:
+        /// `LEFT_FRAME:OFFSET,...` (frames on the joined left input; an
+        /// entry at 0 replaces the base sync offset).
+        #[arg(long = "sync-changes", value_parser = parse_sync_changes)]
+        sync_changes: Option<SyncChanges>,
     },
 
     /// Open an interactive preview window to debug the stitch.
@@ -690,6 +696,23 @@ enum Commands {
     /// Display information about the GPU and system capabilities.
     Info,
 
+    /// Measure the cameras' sync for each recording of a match (each
+    /// restart of the cameras) from sound and rig sway. Prints the sync
+    /// offset per recording and a --sync-changes value for `stitch`.
+    Sync {
+        /// Left video(s); separate chained segments with ';'.
+        left: String,
+        /// Right video(s); separate chained segments with ';'.
+        right: String,
+        /// Field masks (a JSON list or a GUI `_edit.json`): the sway is
+        /// watched in the background above the far touchline.
+        #[arg(long = "field-masks")]
+        field_masks: Option<String>,
+        /// Calibration whose field_roi to use when no field masks are given.
+        #[arg(short = 'c', long)]
+        calibration: Option<String>,
+    },
+
     /// Query a connected GoPro camera via USB or WiFi.
     #[cfg(feature = "gopro")]
     Gopro {
@@ -1008,6 +1031,7 @@ fn main() -> anyhow::Result<()> {
             panner_config,
             panner_preset,
             field_masks,
+            sync_changes,
         } => stitch::run_stitch(
             stitch::StitchArgs {
                 left: &left,
@@ -1044,6 +1068,7 @@ fn main() -> anyhow::Result<()> {
                 panner_config_path: panner_config.as_deref(),
                 panner_preset: panner_preset.as_deref(),
                 field_masks_path: field_masks.as_deref(),
+                sync_changes: sync_changes.map(|c| c.0).unwrap_or_default(),
             },
             &interrupted,
         ),
@@ -1302,6 +1327,18 @@ fn main() -> anyhow::Result<()> {
             &output,
         ),
 
+        Commands::Sync {
+            left,
+            right,
+            field_masks,
+            calibration,
+        } => sync_cmd(
+            &left,
+            &right,
+            field_masks.as_deref(),
+            calibration.as_deref(),
+        ),
+
         Commands::Info => {
             let gpu = reco_core::gpu::GpuContext::new_blocking()?;
             println!("GPU: {}", gpu.gpu_name());
@@ -1390,4 +1427,85 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// `reco sync`: measure and print each recording's sync.
+fn sync_cmd(
+    left: &str,
+    right: &str,
+    field_masks: Option<&str>,
+    calibration: Option<&str>,
+) -> anyhow::Result<()> {
+    let split = |s: &str| -> Vec<std::path::PathBuf> {
+        s.split(';')
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect()
+    };
+    let roi = match (field_masks, calibration) {
+        (Some(p), _) => stitch::load_field_masks(p)?
+            .into_iter()
+            .next()
+            .map(|c| c.roi),
+        (None, Some(c)) => {
+            reco_core::calibration::MatchCalibration::from_file(std::path::Path::new(c))?.field_roi
+        }
+        (None, None) => None,
+    };
+    let bands = reco_calibrate::recording_sync::SyncBands::from_field_roi(roi.as_ref());
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let results = reco_calibrate::recording_sync::measure_recordings(
+        &split(left),
+        &split(right),
+        &bands,
+        &mut |f, msg| eprintln!("[{:3.0}%] {msg}", f * 100.0),
+        &cancel,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+    let lag = |l: Option<reco_calibrate::stream_sync::LagEstimate>| {
+        l.map_or("-".to_string(), |l| {
+            format!("{:+.1} (score {:.2})", l.frames, l.score)
+        })
+    };
+    let mut changes = Vec::new();
+    for (k, r) in results.iter().enumerate() {
+        println!(
+            "Recording {} (files {}-{}, left frame {}): sound {}, sway {} -> offset {} ({})",
+            k + 1,
+            r.recording.files.start + 1,
+            r.recording.files.end,
+            r.recording.left_frame,
+            lag(r.audio),
+            lag(r.sway),
+            r.offset.map_or("?".into(), |o| format!("{o:+}")),
+            r.note
+        );
+        if let Some(o) = r.offset {
+            changes.push(format!("{}:{o}", r.recording.left_frame));
+        }
+    }
+    println!("--sync-changes {}", changes.join(","));
+    Ok(())
+}
+
+/// `--sync-changes` value: `(left input frame, offset)` pairs.
+#[derive(Debug, Clone)]
+struct SyncChanges(Vec<(u64, i64)>);
+
+/// Parse `--sync-changes`: `LEFT_FRAME:OFFSET` pairs, comma-separated.
+fn parse_sync_changes(s: &str) -> Result<SyncChanges, String> {
+    s.split(',')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            let (f, o) = p
+                .trim()
+                .split_once(':')
+                .ok_or_else(|| format!("'{p}': expected LEFT_FRAME:OFFSET"))?;
+            Ok((
+                f.parse().map_err(|e| format!("'{f}': {e}"))?,
+                o.parse().map_err(|e| format!("'{o}': {e}"))?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(SyncChanges)
 }

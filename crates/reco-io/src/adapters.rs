@@ -72,7 +72,8 @@ pub struct FfmpegFileSource {
     right_rotation: i32,
     left_input: crate::stitch_job::InputPath,
     right_input: crate::stitch_job::InputPath,
-    sync_offset: i64,
+    /// Sync between the cameras over the match (see [`reco_core::sync`]).
+    sync: reco_core::sync::SyncPlan,
     /// Total frame count (estimated from duration * fps).
     total_frame_count: Option<u64>,
     /// Current frame position (incremented on each next_frame).
@@ -111,12 +112,15 @@ impl FfmpegFileSource {
     /// Open from `InputPath` to support chained multi-segment files.
     ///
     /// Accepts `InputPath` to support chained multi-segment files
-    /// (GoPro/DJI auto-split). Probing uses the first segment.
+    /// (GoPro/DJI auto-split). Probing uses the first segment. `sync` is a
+    /// constant offset (frames) or a [`reco_core::sync::SyncPlan`] with
+    /// an offset per recording.
     pub fn open_from_inputs(
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
-        sync_offset: i64,
+        sync: impl Into<reco_core::sync::SyncPlan>,
     ) -> Result<Self, SourceError> {
+        let sync = sync.into();
         let left_probe_path = left.first_path();
         let right_probe_path = right.first_path();
 
@@ -190,8 +194,9 @@ impl FfmpegFileSource {
         let rx = Self::spawn_decode_pipeline_from_inputs(
             left_owned.clone(),
             right_owned.clone(),
-            sync_offset,
-            None,
+            &sync,
+            0,
+            fps,
         );
 
         Ok(Self {
@@ -203,7 +208,7 @@ impl FfmpegFileSource {
             right_rotation,
             left_input: left_owned,
             right_input: right_owned,
-            sync_offset,
+            sync,
             total_frame_count,
             current_frame: 0,
             exhausted: false,
@@ -353,45 +358,39 @@ impl FfmpegFileSource {
         rx
     }
 
+    /// Decode both inputs from stitched frame `start` and pair their
+    /// frames by `sync`.
     fn spawn_decode_pipeline_from_inputs(
         left: crate::stitch_job::InputPath,
         right: crate::stitch_job::InputPath,
-        sync_offset: i64,
-        seek_secs: Option<f64>,
+        sync: &reco_core::sync::SyncPlan,
+        start: u64,
+        fps: f64,
     ) -> std::sync::mpsc::Receiver<FramePair> {
-        let left_rx = Self::spawn_single_decoder_at(left, "left", seek_secs);
-        let right_rx = Self::spawn_single_decoder_at(right, "right", seek_secs);
+        // From the start the pairing loop drops the base offset's frames;
+        // elsewhere each input seeks to where the plan has it.
+        let (left_seek, right_seek, cursor) = if start > 0 {
+            let cursor = sync.cursor_at(start);
+            let (lp, rp) = cursor.positions();
+            (Some(lp as f64 / fps), Some(rp as f64 / fps), cursor)
+        } else {
+            (None, None, sync.cursor())
+        };
+        let left_rx = Self::spawn_single_decoder_at(left, "left", left_seek);
+        let right_rx = Self::spawn_single_decoder_at(right, "right", right_seek);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<FramePair>(4);
 
         std::thread::Builder::new()
             .name("decode_pair".into())
             .spawn(move || {
-                // Apply sync offset: skip frames from the camera that started first.
-                if sync_offset > 0 {
-                    // Right started first — skip N right frames.
-                    for _ in 0..sync_offset {
-                        if right_rx.recv().is_err() {
-                            return;
-                        }
-                    }
-                    log::debug!("Sync offset: skipped {sync_offset} right frames");
-                } else if sync_offset < 0 {
-                    // Left started first — skip N left frames.
-                    let skip = sync_offset.unsigned_abs();
-                    for _ in 0..skip {
-                        if left_rx.recv().is_err() {
-                            return;
-                        }
-                    }
-                    log::debug!("Sync offset: skipped {skip} left frames");
-                }
-
-                while let (Ok(left), Ok(right)) = (left_rx.recv(), right_rx.recv()) {
-                    if tx.send(FramePair { left, right }).is_err() {
-                        break;
-                    }
-                }
+                crate::pairing::pair_by_plan(
+                    &left_rx,
+                    &right_rx,
+                    cursor,
+                    "decode",
+                    |left, right| tx.send(FramePair { left, right }).is_ok(),
+                );
             })
             .expect("spawn pairing thread");
 
@@ -476,16 +475,20 @@ impl reco_core::source::FrameSource for FfmpegFileSource {
             }
         }
 
-        let secs = frame as f64 / self.info.fps;
-        log::debug!("Seeking to frame {frame} ({secs:.1}s)");
+        log::debug!(
+            "Seeking to frame {frame} ({:.1}s)",
+            frame as f64 / self.info.fps
+        );
         // Drop old receiver - disconnects current decode threads which
         // exit on the next send() failure. Spawns fresh decoders that
-        // seek to the target keyframe and skip to the exact PTS.
+        // seek to the target keyframe and skip to the exact PTS (each
+        // input to its own frame under the sync plan).
         self.rx = Self::spawn_decode_pipeline_from_inputs(
             self.left_input.clone(),
             self.right_input.clone(),
-            self.sync_offset,
-            Some(secs),
+            &self.sync,
+            frame,
+            self.info.fps,
         );
         self.current_frame = frame;
         self.exhausted = false;

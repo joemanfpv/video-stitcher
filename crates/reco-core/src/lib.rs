@@ -91,4 +91,5 @@ pub mod render;
 pub mod session;
 pub mod source;
 pub mod stabilize;
+pub mod sync;
 pub mod telemetry;

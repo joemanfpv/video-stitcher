@@ -23,6 +23,7 @@ mod export;
 mod field_masks;
 mod playback;
 mod preview;
+mod recording_sync;
 mod settings;
 mod telemetry_client;
 mod toast;
@@ -338,6 +339,11 @@ struct AppState {
     /// The planned camera's framing for the loaded match (saved in the
     /// edit file), set with the preview's "use this view as" buttons.
     camera_framing: edit_file::CameraFraming,
+    /// Camera sync per recording for the loaded match (saved in the edit
+    /// file); empty: the calibration's sync offset for the whole match.
+    recording_sync: Vec<edit_file::RecordingSync>,
+    /// Auto sync running in the background: its result and cancel flag.
+    sync_job: Option<recording_sync::SyncJob>,
     /// Clip time of the frame the ROI editor was opened on; the pasted
     /// mask applies from there.
     roi_edit_secs: Option<f64>,
@@ -567,6 +573,8 @@ impl AppState {
             pending_reload: None,
             field_masks: Vec::new(),
             camera_framing: edit_file::CameraFraming::default(),
+            recording_sync: Vec::new(),
+            sync_job: None,
             roi_edit_secs: None,
             shown_mask: None,
             toasts: ToastManager::default(),
@@ -687,9 +695,9 @@ impl AppState {
             .map_err(|e| format!("Calibration load error: {e}"))?;
 
         // Open video source.
-        let sync_offset = cal.sync_offset;
+        let sync = recording_sync::plan(cal.sync_offset, &self.recording_sync);
         self.playback
-            .open(&left, &right, sync_offset)
+            .open(&left, &right, sync)
             .map_err(|e| format!("Video open error: {e}"))?;
 
         let (input_w, input_h) = self
@@ -711,9 +719,9 @@ impl AppState {
             _ => return Err("Both video inputs required".into()),
         };
 
-        let sync_offset = cal.sync_offset;
+        let sync = recording_sync::plan(cal.sync_offset, &self.recording_sync);
         self.playback
-            .open(&left, &right, sync_offset)
+            .open(&left, &right, sync)
             .map_err(|e| format!("Video open error: {e}"))?;
 
         let (input_w, input_h) = self
@@ -996,7 +1004,8 @@ impl AppState {
         if let (Some(left), Some(right)) = (&self.left_input, &self.right_input) {
             let left = left.clone();
             let right = right.clone();
-            if let Err(e) = self.playback.open(&left, &right, offset) {
+            let sync = recording_sync::plan(offset, &self.recording_sync);
+            if let Err(e) = self.playback.open(&left, &right, sync) {
                 log::error!("Failed to reopen playback with sync offset {offset}: {e}");
                 return;
             }
@@ -1024,12 +1033,31 @@ impl AppState {
         if let (Some(left), Some(right)) = (&self.left_input, &self.right_input) {
             let left = left.clone();
             let right = right.clone();
-            if let Err(e) = self.playback.open(&left, &right, offset) {
+            let sync = recording_sync::plan(offset, &self.recording_sync);
+            if let Err(e) = self.playback.open(&left, &right, sync) {
                 log::error!("Failed to reopen playback after reorder: {e}");
                 return;
             }
             self.preview_dirty = true;
         }
+    }
+
+    /// Reopen the preview's source with the current camera sync (after
+    /// Auto sync or an edit), keeping the playhead where it was.
+    fn apply_recording_sync(&mut self) {
+        if self.bridge.is_none() {
+            return;
+        }
+        let frame = self.playback.frame_index();
+        let total = self.playback.total_frames().unwrap_or(0);
+        self.reopen_source();
+        if total > 0
+            && frame > 0
+            && let Err(e) = self.playback.seek(frame as f32 / total as f32)
+        {
+            log::warn!("Couldn't return to frame {frame} after a sync change: {e}");
+        }
+        self.preview_dirty = true;
     }
 
     fn set_rig_roll(&mut self, deg: f32) {
@@ -2110,7 +2138,10 @@ fn main() -> anyhow::Result<()> {
             let mut s = state_ref.borrow_mut();
             let frame_index = s.playback.frame_index();
             let secs = playhead_secs(&s);
-            let sync = s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0);
+            let sync = recording_sync::plan(
+                s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0),
+                &s.recording_sync,
+            );
             let frames_in = |p: &std::path::Path| {
                 reco_io::ffmpeg::calibration_io::probe_video(p)
                     .ok()
@@ -2120,7 +2151,7 @@ fn main() -> anyhow::Result<()> {
                 input.and_then(|i| {
                     field_masks::locate_frame(
                         i,
-                        field_masks::camera_frame(frame_index, sync, left),
+                        field_masks::camera_frame(frame_index, &sync, left),
                         frames_in,
                     )
                 })
@@ -3633,6 +3664,87 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Auto sync: measure the camera sync per recording in the background.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_auto_sync(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let (Some(left), Some(right)) = (s.left_input.clone(), s.right_input.clone()) else {
+            return;
+        };
+        if s.sync_job.is_some() {
+            return;
+        }
+        let base = s.calibration.as_ref().map_or(0, |c| c.sync_offset);
+        let roi = s
+            .field_masks
+            .first()
+            .map(|c| c.roi.clone())
+            .or_else(|| s.calibration.as_ref().and_then(|c| c.field_roi.clone()));
+        let weak = app.as_weak();
+        s.sync_job = Some(recording_sync::start(
+            &left,
+            &right,
+            roi,
+            base,
+            move |text| {
+                let weak = weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_sync_progress(text.into());
+                    }
+                })
+                .ok();
+            },
+        ));
+        app.set_sync_running(true);
+        app.set_sync_progress("Starting...".into());
+        log::info!("Auto sync started");
+    });
+
+    let state_ref = Rc::clone(&state);
+    app.on_cancel_sync(move || {
+        if let Some(job) = state_ref.borrow().sync_job.as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_set_recording_sync(move |index, frames| {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let Some(entry) = s.recording_sync.get_mut(index as usize) else {
+            return;
+        };
+        if entry.offset == i64::from(frames) {
+            return;
+        }
+        entry.offset = i64::from(frames);
+        log::info!("Recording {} sync set to {frames} frames", index + 1);
+        s.edit.dirty_since.set(Some(Instant::now()));
+        sync_recording_rows(&s, &app);
+        s.apply_recording_sync();
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_clear_recording_sync(move || {
+        let mut s = state_ref.borrow_mut();
+        s.recording_sync.clear();
+        s.edit.dirty_since.set(Some(Instant::now()));
+        if let Some(app) = app_weak.upgrade() {
+            sync_recording_rows(&s, &app);
+        }
+        s.apply_recording_sync();
+        log::info!("Camera sync per recording cleared");
+    });
+
     let app_weak = app.as_weak();
     app.on_apply_plan_style(move |style| {
         if let Some(app) = app_weak.upgrade()
@@ -3857,7 +3969,7 @@ fn main() -> anyhow::Result<()> {
                     .join(", ")
             );
         }
-        let autocam = autocam_ui_config(&app, &s.field_masks, s.camera_framing);
+        let autocam = autocam_ui_config(&app, &s.field_masks, s.camera_framing, &s.recording_sync);
         let replay_enabled = app.get_export_replay_enabled();
         let events_enabled = app.get_export_events_enabled();
         let events_path = if events_enabled {
@@ -4140,6 +4252,39 @@ fn main() -> anyhow::Result<()> {
                         log::info!("Toast pushed for update {tag}");
                         crate::toast::sync_to_ui(&s.toasts, &app);
                         let _ = open::that(&url);
+            }
+
+            // Auto sync finished?
+            if let Some(job) = s.sync_job.as_ref()
+                && let Ok(result) = job.rx.try_recv()
+            {
+                let cancelled = job.cancel.load(Ordering::Relaxed);
+                s.sync_job = None;
+                if let Some(app) = app_weak.upgrade() {
+                    app.set_sync_running(false);
+                    match result {
+                        Ok(entries) if !cancelled && !entries.is_empty() => {
+                            let shown: Vec<String> = entries
+                                .iter()
+                                .map(|e| format!("{:+}", e.offset))
+                                .collect();
+                            log::info!("Auto sync: offsets per recording {}", shown.join(", "));
+                            s.recording_sync = entries;
+                            s.edit.dirty_since.set(Some(Instant::now()));
+                            sync_recording_rows(&s, &app);
+                            s.apply_recording_sync();
+                            app.set_status_text(
+                                format!("Camera sync measured for {} recording(s)", shown.len())
+                                    .into(),
+                            );
+                        }
+                        Ok(_) => app.set_status_text("Auto sync cancelled".into()),
+                        Err(e) => {
+                            log::warn!("Auto sync failed: {e}");
+                            app.set_status_text(format!("Auto sync failed: {e}").into());
+                        }
+                    }
+                }
             }
 
             // Poll for calibration results from the background thread.
@@ -4553,6 +4698,25 @@ fn sync_framing(s: &AppState, app: &RecoApp) {
     app.set_framing_set(!f.is_empty());
 }
 
+/// Show the match's camera sync per recording in the Stitching section.
+fn sync_recording_rows(s: &AppState, app: &RecoApp) {
+    let rows: Vec<SyncRow> = s
+        .recording_sync
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (label, offset, detail, warn) = recording_sync::row(i, e);
+            SyncRow {
+                label: label.into(),
+                offset,
+                detail: detail.into(),
+                warn,
+            }
+        })
+        .collect();
+    app.set_sync_rows(Rc::new(slint::VecModel::from(rows)).into());
+}
+
 /// Lookahead fit for the light planned camera, `(comfortable, risky)`
 /// seconds: its buffer holds ~1.5 decoded stereo frames (NV12) per frame of
 /// lookahead in system RAM on CPU-decoded exports (always on Windows, and
@@ -4575,6 +4739,7 @@ fn autocam_ui_config(
     app: &RecoApp,
     field_masks: &[reco_core::calibration::FieldRoiChange],
     camera_framing: edit_file::CameraFraming,
+    recording_sync: &[edit_file::RecordingSync],
 ) -> crate::export::AutocamUiConfig {
     crate::export::AutocamUiConfig {
         enabled: app.get_export_autocam_enabled(),
@@ -4605,6 +4770,7 @@ fn autocam_ui_config(
         rerun_ai: app.get_export_rerun_ai(),
         planned: planned_ui(app),
         camera_framing,
+        sync_changes: recording_sync::changes(recording_sync),
     }
 }
 
@@ -4613,7 +4779,7 @@ fn autocam_ui_config(
 fn refresh_detections_status(app: &RecoApp, s: &AppState) {
     #[cfg(feature = "autocam")]
     {
-        let ac = autocam_ui_config(app, &s.field_masks, s.camera_framing);
+        let ac = autocam_ui_config(app, &s.field_masks, s.camera_framing, &s.recording_sync);
         let ready = ac.enabled && ac.tracking_mode != "sweep" && !ac.model_path.is_empty();
         let (Some(left), Some(right)) = (
             s.left_input.clone().or_else(|| {
@@ -4657,7 +4823,7 @@ fn refresh_detections_status(app: &RecoApp, s: &AppState) {
                         &left,
                         &right,
                         cal,
-                        &ac.field_masks,
+                        &ac,
                         &ranges,
                         f64::from(fps),
                     )
@@ -4773,6 +4939,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
             .collect(),
         field_masks: s.field_masks.clone(),
         camera_framing: s.camera_framing,
+        recording_sync: s.recording_sync.clone(),
     })
 }
 
@@ -4877,6 +5044,11 @@ fn restore_edit_file(s: &mut AppState, app: &RecoApp, source: Option<PathBuf>) {
                 sync_field_masks(s, app);
                 s.camera_framing = file.camera_framing;
                 sync_framing(s, app);
+                if s.recording_sync != file.recording_sync {
+                    s.recording_sync = file.recording_sync.clone();
+                    sync_recording_rows(s, app);
+                    s.apply_recording_sync();
+                }
                 let restored = s.cuts.borrow().len();
                 let masks = s.field_masks.len();
                 log::info!(
@@ -5610,6 +5782,13 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     sync_field_masks(&mut s, &app);
                     s.camera_framing = edit_file::CameraFraming::default();
                     sync_framing(&s, &app);
+                    // So does the sync measured for the old files.
+                    if let Some(job) = s.sync_job.take() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    app.set_sync_running(false);
+                    s.recording_sync.clear();
+                    sync_recording_rows(&s, &app);
                     log::info!(
                         "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
                     );

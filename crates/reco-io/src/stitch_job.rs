@@ -55,6 +55,9 @@ pub struct StitchJob {
     segments: Option<Vec<TimeRange>>,
     max_frames: Option<u64>,
     sync_offset: Option<i64>,
+    /// Later sync offsets: `(left input frame, offset)` (see
+    /// [`reco_core::sync`]).
+    sync_changes: Vec<(u64, i64)>,
     blend_width: f32,
 
     // Callbacks
@@ -353,6 +356,7 @@ impl StitchJob {
             segments: None,
             max_frames: None,
             sync_offset: None,
+            sync_changes: Vec::new(),
             blend_width: 0.15,
             on_progress: None,
             on_finalizing: None,
@@ -488,6 +492,18 @@ impl StitchJob {
     /// Default: use the value from calibration.
     pub fn sync_offset(mut self, frames: i64) -> Self {
         self.sync_offset = Some(frames);
+        self
+    }
+
+    /// Sync offsets that change during the match, one per later recording
+    /// (the cameras were restarted): `(left input frame, offset)`, frames
+    /// counted across chained files (see [`reco_core::sync`]). The base
+    /// offset stays [`Self::sync_offset`] or the calibration's unless a
+    /// change at frame 0 replaces it. Copied audio follows the left
+    /// camera: a change that drops left frames (the offset falls) leaves
+    /// it that many frames early from there on.
+    pub fn sync_changes(mut self, changes: Vec<(u64, i64)>) -> Self {
+        self.sync_changes = changes;
         self
     }
 
@@ -683,6 +699,16 @@ impl StitchJob {
         if self.sync_offset.is_none() && cal.sync_offset != 0 {
             log::info!("Sync offset: {} frames (from calibration)", effective_sync);
         }
+        let sync_plan =
+            reco_core::sync::SyncPlan::new(effective_sync, self.sync_changes.iter().copied())
+                .map_err(|e| StitchError::Calibration(format!("sync: {e}")))?;
+        for p in sync_plan.points().iter().skip(1) {
+            log::info!(
+                "Sync offset: {} frames from left input frame {}",
+                p.offset,
+                p.left_frame
+            );
+        }
 
         // Initialize GPU
         let gpu = reco_core::gpu::GpuContext::new_blocking()?;
@@ -691,9 +717,9 @@ impl StitchJob {
         log::debug!("StitchJob::run: force_cpu_decode={}", self.force_cpu_decode);
         let mut source = if self.force_cpu_decode {
             log::info!("Force CPU decode: zero-copy disabled by --no-zero-copy");
-            crate::SmartFileSource::open_cpu_only(&self.left, &self.right, effective_sync)?
+            crate::SmartFileSource::open_cpu_only(&self.left, &self.right, sync_plan.clone())?
         } else {
-            crate::SmartFileSource::open(&self.left, &self.right, &gpu, effective_sync)?
+            crate::SmartFileSource::open(&self.left, &self.right, &gpu, sync_plan.clone())?
         };
         let info = source.info();
         let (out_w, out_h) = self.resolution.unwrap_or((1920, 1080));

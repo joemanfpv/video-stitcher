@@ -52,15 +52,15 @@ pub fn set_mask(
 }
 
 /// Raw frame index in one camera's recording for a frame on the
-/// stitched timeline. `sync_offset` follows the calibration convention:
-/// positive skips that many right frames, negative skips left frames.
-pub fn camera_frame(timeline_frame: u64, sync_offset: i64, left: bool) -> u64 {
-    let skip = match (left, sync_offset) {
-        (true, o) if o < 0 => o.unsigned_abs(),
-        (false, o) if o > 0 => o as u64,
-        _ => 0,
-    };
-    timeline_frame + skip
+/// stitched timeline, under the match's camera sync (see
+/// [`reco_core::sync`]; a constant offset skips that many right frames
+/// when positive, left frames when negative).
+pub fn camera_frame(timeline_frame: u64, sync: &reco_core::sync::SyncPlan, left: bool) -> u64 {
+    let mut c = sync.cursor_at(timeline_frame);
+    let (l, r) = c.skips();
+    c.skipped(l, r);
+    let (lp, rp) = c.positions();
+    if left { lp } else { rp }
 }
 
 /// Which file of a (possibly split) recording holds frame `index`, and
@@ -124,10 +124,16 @@ mod tests {
 
     #[test]
     fn sync_offset_shifts_the_late_camera() {
-        assert_eq!(camera_frame(100, 5, true), 100);
-        assert_eq!(camera_frame(100, 5, false), 105);
-        assert_eq!(camera_frame(100, -7, true), 107);
-        assert_eq!(camera_frame(100, -7, false), 100);
+        let plan = |o: i64| reco_core::sync::SyncPlan::constant(o);
+        assert_eq!(camera_frame(100, &plan(5), true), 100);
+        assert_eq!(camera_frame(100, &plan(5), false), 105);
+        assert_eq!(camera_frame(100, &plan(-7), true), 107);
+        assert_eq!(camera_frame(100, &plan(-7), false), 100);
+        // A restart at left frame 50 with the right camera 3 frames late.
+        let restart = reco_core::sync::SyncPlan::new(0, [(50, 3)]).unwrap();
+        assert_eq!(camera_frame(40, &restart, false), 40);
+        assert_eq!(camera_frame(100, &restart, true), 100);
+        assert_eq!(camera_frame(100, &restart, false), 103);
     }
 
     #[test]

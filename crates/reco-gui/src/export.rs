@@ -212,6 +212,11 @@ pub struct AutocamUiConfig {
     pub planned: PlannedUi,
     /// The match's framing for the planned camera.
     pub camera_framing: CameraFraming,
+    /// Camera sync per recording, `(left input frame, offset)` (see
+    /// [`reco_core::sync`]); empty: the calibration's offset throughout.
+    /// Applies to the whole export, not only the AI: the frames paired,
+    /// the saved detections and the saved sway all depend on it.
+    pub sync_changes: Vec<(u64, i64)>,
 }
 
 impl AutocamUiConfig {
@@ -310,6 +315,7 @@ pub fn autocam_config(
     }
     // The match's own masks (changing during the video) take
     // precedence over the calibration's single mask.
+    config.sync_changes = ac.sync_changes.clone();
     config.with_field_roi_changes(ac.field_masks.clone())
 }
 
@@ -476,18 +482,19 @@ fn source_fps(left: &reco_io::stitch_job::InputPath) -> f64 {
 
 /// What the stabilizer measures with: search slots from the match's
 /// first field mask (else the calibration's), and the settings a sway
-/// file must match.
+/// file must match (including the camera sync).
 pub fn stabilizer_setup(
     left: &reco_io::stitch_job::InputPath,
     right: &reco_io::stitch_job::InputPath,
     cal: &MatchCalibration,
-    field_masks: &[reco_core::calibration::FieldRoiChange],
+    ac: &AutocamUiConfig,
     fps: f64,
 ) -> (
     reco_core::stabilize::StabilizerConfig,
     reco_core::stabilize::SwaySettings,
 ) {
-    let roi = field_masks
+    let roi = ac
+        .field_masks
         .first()
         .map(|c| c.roi.clone())
         .or_else(|| cal.field_roi.clone());
@@ -496,7 +503,8 @@ pub fn stabilizer_setup(
         left.first_path().to_path_buf(),
         right.first_path().to_path_buf(),
     ];
-    let settings = reco_core::stabilize::SwaySettings::new(&videos, cal, &config, fps);
+    let settings = reco_core::stabilize::SwaySettings::new(&videos, cal, &config, fps)
+        .with_sync(&ac.sync_changes);
     (config, settings)
 }
 
@@ -511,11 +519,11 @@ pub fn sway_file_covering(
     left: &reco_io::stitch_job::InputPath,
     right: &reco_io::stitch_job::InputPath,
     cal: &MatchCalibration,
-    field_masks: &[reco_core::calibration::FieldRoiChange],
+    ac: &AutocamUiConfig,
     ranges: &[(f32, f32)],
     fps: f64,
 ) -> Option<reco_core::stabilize::SwayFile> {
-    let (_, settings) = stabilizer_setup(left, right, cal, field_masks, fps);
+    let (_, settings) = stabilizer_setup(left, right, cal, ac, fps);
     let path = sway_path_for(left);
     let file = match reco_core::stabilize::SwayFile::read(&path, &settings) {
         Ok(f) => f,
@@ -542,14 +550,7 @@ pub fn sway_file_covering(
 
 /// [`sway_file_covering`] for an export.
 fn saved_sway_covering(p: &ExportParams<'_>, fps: f64) -> Option<reco_core::stabilize::SwayFile> {
-    sway_file_covering(
-        &p.left,
-        &p.right,
-        &p.cal,
-        &p.autocam.field_masks,
-        &ranges(p),
-        fps,
-    )
+    sway_file_covering(&p.left, &p.right, &p.cal, &p.autocam, &ranges(p), fps)
 }
 
 /// What a two-pass export's pass 1 must do: `(run the AI, measure the
@@ -706,6 +707,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
     .format(format)
     .resolution(width, height)
     .blend_width(p.blend)
+    .sync_changes(p.autocam.sync_changes.clone())
     .on_progress(move |pr: &reco_core::session::types::FrameProgress| {
         let frames = pr.frames_completed;
         let elapsed = progress_start.elapsed().as_secs_f64();
@@ -799,7 +801,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
     // save it beside the left video.
     #[cfg(feature = "autocam")]
     let sway_corrections = if autocam.planned.stabilize {
-        let (config, settings) = stabilizer_setup(left, right, &p.cal, &autocam.field_masks, fps);
+        let (config, settings) = stabilizer_setup(left, right, &p.cal, autocam, fps);
         let path = sway_path_for(left);
         match saved_sway_covering(p, fps) {
             Some(file) => {

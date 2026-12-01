@@ -75,7 +75,10 @@ pub mod live;
 pub mod optimizer;
 pub mod pipeline;
 mod ransac;
+#[cfg(feature = "io")]
+pub mod recording_sync;
 pub mod sampling;
+pub mod stream_sync;
 pub mod telemetry;
 pub mod traits;
 pub mod types;

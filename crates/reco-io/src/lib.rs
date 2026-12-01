@@ -31,6 +31,7 @@ pub mod adapters;
 /// to keep serialization off the render thread.
 pub mod jsonl_sink;
 pub mod output;
+mod pairing;
 
 /// Keep-segments: export only selected time ranges of the input
 /// (cutting downtime out of a match), video and audio.

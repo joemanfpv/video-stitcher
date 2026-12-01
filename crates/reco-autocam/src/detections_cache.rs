@@ -103,6 +103,10 @@ pub struct DetectionSettings {
     pub static_spot_secs: f64,
     /// The field masks in effect (as JSON).
     pub field_masks: String,
+    /// Camera sync per recording (`frame:offset,...`; empty when one
+    /// offset holds for the whole match).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sync: String,
 }
 
 impl DetectionSettings {
@@ -149,6 +153,12 @@ impl DetectionSettings {
             player_interval: config.player_interval,
             static_spot_secs: config.static_spot_secs,
             field_masks: serde_json::to_string(&masks).unwrap_or_default(),
+            sync: config
+                .sync_changes
+                .iter()
+                .map(|(f, o)| format!("{f}:{o}"))
+                .collect::<Vec<_>>()
+                .join(","),
         })
     }
 
@@ -205,6 +215,9 @@ impl DetectionSettings {
         }
         if self.field_masks != want.field_masks {
             return Some("made with other field masks".into());
+        }
+        if self.sync != want.sync {
+            return Some("made with another camera sync per recording".into());
         }
         None
     }
@@ -777,6 +790,7 @@ mod tests {
             player_interval: 6,
             static_spot_secs: 20.0,
             field_masks: "[]".into(),
+            sync: String::new(),
         }
     }
 

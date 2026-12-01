@@ -63,7 +63,7 @@ enum WindowsDecodeState {
     Pending {
         left: crate::stitch_job::InputPath,
         right: crate::stitch_job::InputPath,
-        sync_offset: i64,
+        sync: reco_core::sync::SyncPlan,
     },
     Running {
         pair_rx: std::sync::mpsc::Receiver<(
@@ -97,16 +97,11 @@ struct WindowsZeroCopyState {
 #[cfg(target_os = "windows")]
 impl WindowsZeroCopyState {
     fn ensure_running(&mut self) {
-        if let WindowsDecodeState::Pending {
-            left,
-            right,
-            sync_offset,
-        } = &self.decode
-        {
+        if let WindowsDecodeState::Pending { left, right, sync } = &self.decode {
             let left = left.clone();
             let right = right.clone();
-            let sync_offset = *sync_offset;
-            let pair_rx = crate::zero_copy::spawn_d3d11_decode_pair(&left, &right, sync_offset);
+            let sync = sync.clone();
+            let pair_rx = crate::zero_copy::spawn_d3d11_decode_pair(&left, &right, sync);
             self.decode = WindowsDecodeState::Running {
                 pair_rx,
                 join_handles: Vec::new(),
@@ -137,14 +132,16 @@ impl SmartFileSource {
     /// GPU zero-copy is available based on the decode backend and GPU
     /// capabilities.
     ///
-    /// `sync_offset` applies temporal alignment between cameras:
-    /// positive skips right frames, negative skips left frames.
+    /// `sync` aligns the cameras in time: a constant offset (positive
+    /// skips right frames, negative skips left frames) or a
+    /// [`reco_core::sync::SyncPlan`] with an offset per recording.
     pub fn open(
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         gpu: &reco_core::gpu::GpuContext,
-        sync_offset: i64,
+        sync: impl Into<reco_core::sync::SyncPlan>,
     ) -> Result<Self, SourceError> {
+        let sync = sync.into();
         let left_probe_path = left.first_path();
         let right_probe_path = right.first_path();
 
@@ -183,7 +180,13 @@ impl SmartFileSource {
         }
         let backend_capable = is_backend_zero_copy_capable(decode_backend);
         let gpu_capable = gpu.supports_zero_copy();
-        let use_zero_copy = !hwaccel_disabled && backend_capable && gpu_capable;
+        // The Linux zero-copy decoders skip frames only at the start, so a
+        // sync plan that changes mid-match decodes on the CPU there.
+        let plan_ok = sync.is_constant() || !cfg!(target_os = "linux");
+        if !plan_ok {
+            log::info!("Sync changes during the match: using the CPU decode path");
+        }
+        let use_zero_copy = !hwaccel_disabled && backend_capable && gpu_capable && plan_ok;
 
         if !use_zero_copy && !hwaccel_disabled {
             log::info!(
@@ -197,7 +200,7 @@ impl SmartFileSource {
                 left,
                 right,
                 gpu,
-                sync_offset,
+                sync,
                 info,
                 pixel_format,
                 full_range,
@@ -208,7 +211,7 @@ impl SmartFileSource {
             Self::open_cpu(
                 left,
                 right,
-                sync_offset,
+                sync,
                 info,
                 pixel_format,
                 full_range,
@@ -221,8 +224,9 @@ impl SmartFileSource {
     pub fn open_cpu_only(
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
-        sync_offset: i64,
+        sync: impl Into<reco_core::sync::SyncPlan>,
     ) -> Result<Self, SourceError> {
+        let sync = sync.into();
         let left_probe_path = left.first_path();
 
         let probe = crate::ffmpeg::decoder::VideoDecoder::open(left_probe_path).map_err(|e| {
@@ -254,7 +258,7 @@ impl SmartFileSource {
         Self::open_cpu(
             left,
             right,
-            sync_offset,
+            sync,
             info,
             pixel_format,
             full_range,
@@ -266,14 +270,14 @@ impl SmartFileSource {
     fn open_cpu(
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
-        sync_offset: i64,
+        sync: reco_core::sync::SyncPlan,
         info: SourceInfo,
         pixel_format: GpuPixelFormat,
         full_range: bool,
         left_rotation: i32,
         right_rotation: i32,
     ) -> Result<Self, SourceError> {
-        let source = crate::adapters::FfmpegFileSource::open_from_inputs(left, right, sync_offset)?;
+        let source = crate::adapters::FfmpegFileSource::open_from_inputs(left, right, sync)?;
         log::info!(
             "SmartFileSource: CPU decode ({}x{}, {pixel_format:?}{})",
             info.width,
@@ -298,7 +302,7 @@ impl SmartFileSource {
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         gpu: &reco_core::gpu::GpuContext,
-        sync_offset: i64,
+        sync: reco_core::sync::SyncPlan,
         info: SourceInfo,
         pixel_format: GpuPixelFormat,
         full_range: bool,
@@ -398,7 +402,7 @@ impl SmartFileSource {
             right_buf.clone(),
             left_slot_free_rx,
             right_slot_free_rx,
-            sync_offset,
+            sync.base(),
             shutdown.clone(),
         );
 
@@ -450,14 +454,14 @@ impl SmartFileSource {
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         _gpu: &reco_core::gpu::GpuContext,
-        sync_offset: i64,
+        sync: reco_core::sync::SyncPlan,
         info: SourceInfo,
         pixel_format: GpuPixelFormat,
         full_range: bool,
         left_rotation: i32,
         right_rotation: i32,
     ) -> Result<Self, SourceError> {
-        let pair_rx = crate::zero_copy::spawn_vt_decode_pair(left, right, sync_offset);
+        let pair_rx = crate::zero_copy::spawn_vt_decode_pair(left, right, sync);
 
         log::info!(
             "SmartFileSource: Metal zero-copy ({}x{}, VideoToolbox decode{})",
@@ -484,7 +488,7 @@ impl SmartFileSource {
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         _gpu: &reco_core::gpu::GpuContext,
-        sync_offset: i64,
+        sync: reco_core::sync::SyncPlan,
         info: SourceInfo,
         pixel_format: GpuPixelFormat,
         full_range: bool,
@@ -498,7 +502,7 @@ impl SmartFileSource {
                 decode: WindowsDecodeState::Pending {
                     left: left.clone(),
                     right: right.clone(),
-                    sync_offset,
+                    sync,
                 },
                 live_frame_guard: None,
             })),
@@ -518,7 +522,7 @@ impl SmartFileSource {
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         _gpu: &reco_core::gpu::GpuContext,
-        sync_offset: i64,
+        sync: reco_core::sync::SyncPlan,
         info: SourceInfo,
         pixel_format: GpuPixelFormat,
         full_range: bool,
@@ -529,7 +533,7 @@ impl SmartFileSource {
         Self::open_cpu(
             left,
             right,
-            sync_offset,
+            sync,
             info,
             pixel_format,
             full_range,
