@@ -69,6 +69,8 @@ pub struct StitchArgs<'a> {
     pub trajectory_path: Option<&'a str>,
     /// Cancel tripod sway (see `reco_core::stabilize`).
     pub stabilize: bool,
+    /// Sway file to reuse or save to (with `stabilize`).
+    pub sway_file: Option<&'a str>,
     /// FieldPanner tuning JSON (field mode); only present keys override.
     pub panner_config_path: Option<&'a str>,
     /// Named panner preset (base config); JSON overlays on top.
@@ -78,6 +80,21 @@ pub struct StitchArgs<'a> {
 }
 
 /// Read a `--field-masks` file: a JSON list of mask changes, or a GUI
+/// What the stabilizer measures with, and the sway file to reuse.
+#[derive(Clone)]
+struct SwaySetup {
+    config: reco_core::stabilize::StabilizerConfig,
+    videos: Vec<std::path::PathBuf>,
+    calibration: reco_core::calibration::MatchCalibration,
+    file: Option<std::path::PathBuf>,
+}
+
+impl SwaySetup {
+    fn settings(&self, fps: f64) -> reco_core::stabilize::SwaySettings {
+        reco_core::stabilize::SwaySettings::new(&self.videos, &self.calibration, &self.config, fps)
+    }
+}
+
 /// edit file whose `field_masks` are used. Sorted by start time.
 pub fn load_field_masks(path: &str) -> anyhow::Result<Vec<reco_core::calibration::FieldRoiChange>> {
     let text = std::fs::read_to_string(path)
@@ -138,6 +155,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     let cal = reco_core::calibration::MatchCalibration::from_file(Path::new(args.calibration))?;
     #[cfg_attr(not(feature = "autocam"), allow(unused_variables))]
     let field_roi = cal.field_roi.clone();
+    let sway_calibration = cal.clone();
     #[cfg_attr(not(feature = "autocam"), allow(unused_variables))]
     let field_masks = match args.field_masks_path {
         Some(p) => {
@@ -266,6 +284,8 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     }
 
     // Tripod sway: patches above the far edge of the (first) field mask.
+    #[cfg_attr(not(feature = "autocam"), allow(unused_mut, unused_variables))]
+    let mut sway_setup: Option<SwaySetup> = None;
     if args.stabilize {
         let roi = field_masks
             .first()
@@ -278,8 +298,53 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             );
         }
         let config = reco_core::stabilize::StabilizerConfig::from_field_roi(roi.as_ref());
+        let setup = SwaySetup {
+            config,
+            videos: vec![
+                std::path::PathBuf::from(args.left),
+                std::path::PathBuf::from(args.right),
+            ],
+            calibration: sway_calibration,
+            file: args.sway_file.map(std::path::PathBuf::from),
+        };
+        let start_secs = args.start_time.unwrap_or(0.0);
+        let max_frames = args.max_frames;
+        sway_setup = Some(setup.clone());
         job = job.on_session(move |session, source| {
-            session.set_stabilizer(config.clone(), source.info().fps);
+            let fps = source.info().fps;
+            let start = (start_secs * fps).round().max(0.0) as u64;
+            let Some(path) = setup.file.clone() else {
+                session.set_stabilizer(setup.config.clone(), fps, None);
+                return;
+            };
+            let settings = setup.settings(fps);
+            match reco_core::stabilize::SwayFile::read(&path, &settings) {
+                Ok(file) if max_frames.is_some_and(|n| file.covers(start, start + n)) => {
+                    log::info!(
+                        "Stabilization: replaying saved sway from {}",
+                        path.display()
+                    );
+                    session.set_saved_sway(file.corrections(&setup.config), fps);
+                }
+                read => {
+                    let why = match read {
+                        Ok(_) => "it doesn't cover this export".to_string(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            "there is none yet".to_string()
+                        }
+                        Err(e) => e.to_string(),
+                    };
+                    log::info!(
+                        "Stabilization: measuring the sway and saving it to {} ({why})",
+                        path.display()
+                    );
+                    session.set_stabilizer(
+                        setup.config.clone(),
+                        fps,
+                        Some(reco_core::stabilize::SwaySave { path, settings }),
+                    );
+                }
+            }
         });
     }
 
@@ -403,6 +468,15 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             }
             if let Some((ref cfg, mode)) = planner_cfg {
                 autocam_config = autocam_config.with_planned_camera(cfg.clone(), mode);
+            }
+            // Saved sway corrects saved detections for a two-pass plan.
+            if let Some(setup) = sway_setup.as_ref()
+                && let Some(path) = setup.file.as_ref()
+                && let Ok(file) =
+                    reco_core::stabilize::SwayFile::read(path, &setup.settings(info.fps))
+            {
+                autocam_config.sway_corrections =
+                    Some(std::sync::Arc::new(file.corrections(&setup.config)));
             }
             let autocam_config = autocam_config.with_field_roi_changes(field_masks.clone());
             let autocam_config = if let Some(roi) = field_roi.clone() {

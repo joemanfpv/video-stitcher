@@ -197,6 +197,11 @@ pub struct AutocamConfig {
     /// [`Light`](planner::PlanMode::Light) during the export over the
     /// lookahead buffer.
     pub planned_camera_mode: planner::PlanMode,
+    /// Saved tripod sway corrections by source frame (see
+    /// [`reco_core::stabilize::SwayFile::corrections`]). The full planned
+    /// camera removes them from saved detections, matching the stabilized
+    /// view; live detections are corrected by the session.
+    pub sway_corrections: Option<std::sync::Arc<std::collections::BTreeMap<u64, [f32; 3]>>>,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -257,6 +262,7 @@ impl AutocamConfig {
             ball_hindsight: false,
             planned_camera: None,
             planned_camera_mode: planner::PlanMode::Full,
+            sway_corrections: None,
         }
     }
 
@@ -660,12 +666,26 @@ fn with_crop_tracking(
 fn hindsight_replay(
     target: &impl reco_core::detect::DetectionTarget,
     file: detections_cache::CacheFile,
+    sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
 ) -> (
     detections_cache::Replay,
     detections_cache::BallSteps,
     Vec<Option<usize>>,
 ) {
-    let map = panorama_map(target);
+    let base = panorama_map(target);
+    let unsway = reco_core::stabilize::Unsway::from_calibration(target.pipeline().calibration());
+    let map = |f: u64, cam, x, y| {
+        base(cam, x, y).map(|(yaw, pitch)| match sway.and_then(|m| m.get(&f)) {
+            Some(c) => unsway.apply(yaw, pitch, *c),
+            None => (yaw, pitch),
+        })
+    };
+    if let Some(m) = sway {
+        log::info!(
+            "Autocam: saved detections corrected for tripod sway ({} frames of sway)",
+            m.len()
+        );
+    }
     let t0 = std::time::Instant::now();
     let steps = file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS);
     let path = hindsight::choose_ball_path(&steps.steps, &hindsight::BallPathConfig::default());
@@ -939,11 +959,12 @@ pub fn setup_autocam(
                 .as_ref()
                 .filter(|_| config.planned_camera_mode == planner::PlanMode::Full);
             let replay = if let Some(planner) = full_plan {
-                let (replay, steps, path) = hindsight_replay(target, file);
+                let (replay, steps, path) =
+                    hindsight_replay(target, file, config.sway_corrections.as_deref());
                 plan = Some(plan_inputs(target, config, planner, &steps, &path));
                 replay
             } else if config.ball_hindsight {
-                hindsight_replay(target, file).0
+                hindsight_replay(target, file, config.sway_corrections.as_deref()).0
             } else {
                 detections_cache::Replay::new(file)
             };

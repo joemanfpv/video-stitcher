@@ -112,7 +112,7 @@ pub struct StitchSession {
     pub(crate) source_secs: Option<f64>,
     /// Tripod sway measurement on a worker thread, when enabled
     /// ([`Self::set_stabilizer`]).
-    pub(crate) stabilizer: Option<crate::stabilize::BackgroundStabilizer>,
+    pub(crate) stabilizer: Option<crate::stabilize::SwayCorrections>,
     /// The newest sway correction available (detection mapping and
     /// rendering without lookahead).
     pub(crate) sway: [f32; 3],
@@ -356,14 +356,35 @@ impl StitchSession {
     /// Needed for zero-copy setup (configure_gpu_source) and viewport
     /// changes (resize, set_fov).
     /// Measure and cancel tripod sway (see [`crate::stabilize`]) from now
-    /// on, at `fps`, on a worker thread. Needs CPU-decoded frames; with
+    /// on, at `fps`, on a worker thread; with `save`, the measured sway is
+    /// saved to that file for reuse. Needs CPU-decoded frames; with
     /// GPU-resident frames it logs a warning and does nothing.
-    pub fn set_stabilizer(&mut self, config: crate::stabilize::StabilizerConfig, fps: f64) {
+    pub fn set_stabilizer(
+        &mut self,
+        config: crate::stabilize::StabilizerConfig,
+        fps: f64,
+        save: Option<crate::stabilize::SwaySave>,
+    ) {
         let calibration = self.core.pipeline().calibration().clone();
-        self.stabilizer = Some(crate::stabilize::BackgroundStabilizer::new(
-            config,
-            calibration,
-            fps,
+        let mut stab = crate::stabilize::SwayStabilizer::new(config, calibration, fps);
+        if let Some(save) = save {
+            stab = stab.with_save(save);
+        }
+        self.stabilizer = Some(crate::stabilize::SwayCorrections::Live(
+            crate::stabilize::BackgroundStabilizer::with(stab),
+        ));
+    }
+
+    /// Cancel tripod sway with saved per-frame `corrections` (by source
+    /// frame, see [`crate::stabilize::SwayFile::corrections`]) instead of
+    /// measuring it.
+    pub fn set_saved_sway(
+        &mut self,
+        corrections: std::collections::BTreeMap<u64, [f32; 3]>,
+        fps: f64,
+    ) {
+        self.stabilizer = Some(crate::stabilize::SwayCorrections::Saved(
+            crate::stabilize::SavedSway::new(corrections, fps),
         ));
     }
 

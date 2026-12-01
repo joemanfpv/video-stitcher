@@ -540,12 +540,13 @@ pub struct BallSteps {
 
 impl CacheFile {
     /// Lay the saved detections out as hindsight steps. `map` turns a
-    /// camera point (normalized) into panorama (yaw, pitch); detections
-    /// it can't map are left out. `ball` and `outside` are the ball
-    /// classes (in the field, outside it), `player` the player class.
+    /// camera point (normalized) in a source frame into panorama (yaw,
+    /// pitch); detections it can't map are left out. `ball` and `outside`
+    /// are the ball classes (in the field, outside it), `player` the
+    /// player class.
     pub fn ball_steps(
         &self,
-        map: impl Fn(CameraId, f32, f32) -> Option<(f32, f32)>,
+        map: impl Fn(u64, CameraId, f32, f32) -> Option<(f32, f32)>,
         ball: u16,
         outside: u16,
         player: u16,
@@ -562,7 +563,8 @@ impl CacheFile {
             for (ci, dets) in cams.iter().enumerate() {
                 let Some(dets) = dets else { continue };
                 for (k, d) in dets.iter().enumerate() {
-                    let Some((yaw, pitch)) = map(cam_of(ci as u8), d.center_x, d.center_y) else {
+                    let Some((yaw, pitch)) = map(f, cam_of(ci as u8), d.center_x, d.center_y)
+                    else {
                         continue;
                     };
                     if d.class_id == ball || d.class_id == outside {

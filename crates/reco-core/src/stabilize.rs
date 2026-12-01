@@ -31,6 +31,15 @@
 //! [`reference_refresh_secs`](StabilizerConfig::reference_refresh_secs)
 //! (following lighting changes), carrying the shift over. A jump in source
 //! time (a cut) starts over. Only CPU-resident frames can be measured.
+//!
+//! **Saving for reuse.** The measured rig rotation of every frame can be
+//! saved to a sway file ([`SwayFile`], JSONL, keyed by source frame) and
+//! replayed in later exports ([`SwayCorrections::Saved`]) instead of being
+//! measured again; the fast-sway filter ([`HighPass`]) runs the same way
+//! on replay, so the corrections match. The file records which videos,
+//! calibration and search settings it was made with and is only used when
+//! they match. Two-pass exports also use it to correct saved detections
+//! (see [`Unsway`]).
 
 use nalgebra::{Matrix3, UnitQuaternion, Vector3};
 
@@ -454,6 +463,306 @@ struct Patch {
     disabled: bool,
 }
 
+/// The fast-sway filter: subtracts the slow part (an exponential average
+/// over `highpass_secs`) from each measured rotation and caps the result.
+/// Frames that couldn't be measured let the correction fade out.
+#[derive(Debug, Clone)]
+pub struct HighPass {
+    secs: f64,
+    max_rad: f32,
+    slow: Vector3<f32>,
+    correction: Vector3<f32>,
+}
+
+impl HighPass {
+    /// A filter with `config`'s time constant and cap.
+    pub fn new(config: &StabilizerConfig) -> Self {
+        Self {
+            secs: config.highpass_secs,
+            max_rad: config.max_correction_deg.to_radians(),
+            slow: Vector3::zeros(),
+            correction: Vector3::zeros(),
+        }
+    }
+
+    /// Start over (a new measuring run).
+    pub fn reset(&mut self) {
+        self.slow = Vector3::zeros();
+        self.correction = Vector3::zeros();
+    }
+
+    /// The correction for a frame `dt` seconds after the last, measured as
+    /// `omega` (`None`: not measured).
+    pub fn step(&mut self, omega: Option<Vector3<f32>>, dt: f64) -> Vector3<f32> {
+        match omega {
+            Some(omega) => {
+                let alpha = (dt / self.secs.max(dt)) as f32;
+                self.slow += (omega - self.slow) * alpha;
+                let mut c = omega - self.slow;
+                if c.norm() > self.max_rad {
+                    c *= self.max_rad / c.norm();
+                }
+                self.correction = c;
+            }
+            None => self.correction *= 0.9,
+        }
+        self.correction
+    }
+}
+
+/// One frame of a measuring run, as saved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwayEntry {
+    /// Source frame (source time x fps, rounded).
+    pub frame: u64,
+    /// The measuring run it belongs to (references differ between runs).
+    pub run: u64,
+    /// The measured content rotation (scaled axis, radians), or `None`
+    /// when the frame couldn't be measured (or a run started on it).
+    pub omega: Option<[f32; 3]>,
+}
+
+/// What a sway file was made with; a file is only used when this matches.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SwaySettings {
+    /// The videos (left, right): file name, size and modification time.
+    pub videos: Vec<String>,
+    /// The calibration, as JSON (patch geometry depends on it).
+    pub calibration: serde_json::Value,
+    /// The search slots and exclusions, as text.
+    pub search: String,
+    /// Frames per second of the source.
+    pub fps: f64,
+}
+
+impl SwaySettings {
+    /// Settings for `videos` (left, right) with `calibration` and `config`.
+    pub fn new(
+        videos: &[std::path::PathBuf],
+        calibration: &MatchCalibration,
+        config: &StabilizerConfig,
+        fps: f64,
+    ) -> Self {
+        let stamp = |p: &std::path::PathBuf| {
+            let name = p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            match std::fs::metadata(p) {
+                Ok(m) => {
+                    let mtime = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs());
+                    format!("{name}:{}:{mtime}", m.len())
+                }
+                Err(_) => name,
+            }
+        };
+        Self {
+            videos: videos.iter().map(stamp).collect(),
+            calibration: serde_json::to_value(calibration).unwrap_or_default(),
+            search: format!("{:?} / {:?}", config.search, config.exclude),
+            fps: (fps * 1000.0).round() / 1000.0,
+        }
+    }
+}
+
+const SWAY_FORMAT: &str = "reco-sway";
+const SWAY_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwayHeader {
+    format: String,
+    version: u32,
+    settings: SwaySettings,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwayLine {
+    f: u64,
+    r: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    w: Option<[f32; 3]>,
+}
+
+/// Measured sway saved for reuse: one entry per frame.
+#[derive(Debug, Clone, Default)]
+pub struct SwayFile {
+    /// What it was made with.
+    pub settings: Option<SwaySettings>,
+    /// Entries by source frame.
+    pub entries: std::collections::BTreeMap<u64, SwayEntry>,
+}
+
+impl SwayFile {
+    /// Read `path`. Fails on I/O errors, another format, or settings that
+    /// differ from `want` (another video, calibration or search area).
+    pub fn read(path: &std::path::Path, want: &SwaySettings) -> std::io::Result<Self> {
+        use std::io::BufRead;
+        let bad = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
+        let mut lines = std::io::BufReader::new(std::fs::File::open(path)?).lines();
+        let first = lines.next().ok_or_else(|| bad("empty file".into()))??;
+        let header: SwayHeader =
+            serde_json::from_str(&first).map_err(|e| bad(format!("bad header: {e}")))?;
+        if header.format != SWAY_FORMAT || header.version != SWAY_VERSION {
+            return Err(bad(format!("not a {SWAY_FORMAT} v{SWAY_VERSION} file")));
+        }
+        if header.settings != *want {
+            let why = if header.settings.videos != want.videos {
+                "other videos"
+            } else if header.settings.calibration != want.calibration {
+                "another calibration"
+            } else if header.settings.search != want.search {
+                "another field mask"
+            } else {
+                "another frame rate"
+            };
+            return Err(bad(format!("made for {why}")));
+        }
+        let mut entries = std::collections::BTreeMap::new();
+        for (n, line) in lines.enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let l: SwayLine =
+                serde_json::from_str(&line).map_err(|e| bad(format!("line {}: {e}", n + 2)))?;
+            entries.insert(
+                l.f,
+                SwayEntry {
+                    frame: l.f,
+                    run: l.r,
+                    omega: l.w,
+                },
+            );
+        }
+        Ok(Self {
+            settings: Some(header.settings),
+            entries,
+        })
+    }
+
+    /// Whether frames `from..to` are all present.
+    pub fn covers(&self, from: u64, to: u64) -> bool {
+        to <= from || self.entries.range(from..to).count() as u64 >= to - from
+    }
+
+    /// Add `entries` (they replace saved frames with the same number) and
+    /// write the file to `path` (through a temporary file).
+    pub fn merge_and_write(
+        &mut self,
+        path: &std::path::Path,
+        settings: &SwaySettings,
+        entries: &[SwayEntry],
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.settings.as_ref() != Some(settings) {
+            self.entries.clear();
+            self.settings = Some(settings.clone());
+        }
+        for e in entries {
+            self.entries.insert(e.frame, *e);
+        }
+        let tmp = path.with_extension("partial");
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+            let header = SwayHeader {
+                format: SWAY_FORMAT.into(),
+                version: SWAY_VERSION,
+                settings: settings.clone(),
+            };
+            writeln!(w, "{}", serde_json::to_string(&header)?)?;
+            for e in self.entries.values() {
+                let line = SwayLine {
+                    f: e.frame,
+                    r: e.run,
+                    w: e.omega,
+                };
+                writeln!(w, "{}", serde_json::to_string(&line)?)?;
+            }
+            w.flush()?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Per-frame corrections, filtered as during measuring: the filter
+    /// starts over with each run and after a gap in frames.
+    pub fn corrections(
+        &self,
+        config: &StabilizerConfig,
+    ) -> std::collections::BTreeMap<u64, [f32; 3]> {
+        let fps = self.settings.as_ref().map_or(30.0, |s| s.fps).max(1.0);
+        let mut hp = HighPass::new(config);
+        let mut out = std::collections::BTreeMap::new();
+        let mut prev: Option<&SwayEntry> = None;
+        for e in self.entries.values() {
+            let dt = match prev {
+                Some(p) if p.run == e.run && (e.frame - p.frame) as f64 / fps <= 0.5 => {
+                    (e.frame - p.frame) as f64 / fps
+                }
+                _ => {
+                    hp.reset();
+                    prev = Some(e);
+                    out.insert(e.frame, [0.0; 3]);
+                    continue;
+                }
+            };
+            let c = hp.step(e.omega.map(|w| Vector3::new(w[0], w[1], w[2])), dt);
+            out.insert(e.frame, [c.x, c.y, c.z]);
+            prev = Some(e);
+        }
+        out
+    }
+}
+
+/// Where a measuring run saves its sway.
+#[derive(Debug, Clone)]
+pub struct SwaySave {
+    /// The sway file (merged into when it matches).
+    pub path: std::path::PathBuf,
+    /// What the run measures with.
+    pub settings: SwaySettings,
+}
+
+/// Removes a frame's sway from panorama directions measured in that
+/// frame: where they'd be without the sway, matching the stabilized view.
+#[derive(Debug, Clone, Copy)]
+pub struct Unsway {
+    vc: VirtualCamera,
+}
+
+impl Unsway {
+    /// For the scene a calibration describes (as the pipeline builds it).
+    pub fn from_calibration(calibration: &MatchCalibration) -> Self {
+        let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
+        let scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        Self::new(&scene.camera_position)
+    }
+
+    /// For a virtual camera at `camera_position`.
+    pub fn new(camera_position: &[f32; 3]) -> Self {
+        Self {
+            vc: VirtualCamera::new(camera_position),
+        }
+    }
+
+    /// (yaw, pitch) in radians with the frame's `correction` (see
+    /// [`SwayStabilizer::observe`]) removed.
+    pub fn apply(&self, yaw: f32, pitch: f32, correction: [f32; 3]) -> (f32, f32) {
+        let axis = Vector3::new(correction[0], correction[1], correction[2]);
+        if axis.norm() < 1e-9 {
+            return (yaw, pitch);
+        }
+        let q = UnitQuaternion::from_scaled_axis(axis).inverse();
+        let p = self
+            .vc
+            .direction_to_yaw_pitch(&(q * self.vc.yaw_pitch_to_direction(yaw, pitch)));
+        (p.yaw, p.pitch)
+    }
+}
+
 /// Measures rig sway and returns per-frame corrections.
 pub struct SwayStabilizer {
     config: StabilizerConfig,
@@ -464,8 +773,13 @@ pub struct SwayStabilizer {
     started: bool,
     last_secs: Option<f64>,
     last_refresh: f64,
-    slow: Vector3<f32>,
+    filter: HighPass,
     correction: Vector3<f32>,
+    /// This run's number (time-based, so runs saved to one file differ).
+    run: u64,
+    /// Entries recorded for saving.
+    record: Vec<SwayEntry>,
+    save: Option<SwaySave>,
     frames: u64,
     corrected: u64,
     sum_sq: Vector3<f64>,
@@ -485,6 +799,7 @@ impl SwayStabilizer {
     pub fn new(config: StabilizerConfig, calibration: MatchCalibration, fps: f64) -> Self {
         let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
         let scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        let filter = HighPass::new(&config);
         Self {
             config,
             calibration,
@@ -494,8 +809,11 @@ impl SwayStabilizer {
             started: false,
             last_secs: None,
             last_refresh: 0.0,
-            slow: Vector3::zeros(),
+            filter,
             correction: Vector3::zeros(),
+            run: 0,
+            record: Vec::new(),
+            save: None,
             frames: 0,
             corrected: 0,
             sum_sq: Vector3::zeros(),
@@ -504,6 +822,13 @@ impl SwayStabilizer {
             tracked: 0,
             no_luma_warned: false,
         }
+    }
+
+    /// Record every frame's measurement and save it to `save` when this
+    /// stabilizer is dropped (merged into a matching file).
+    pub fn with_save(mut self, save: SwaySave) -> Self {
+        self.save = Some(save);
+        self
     }
 
     /// Number of patches in use (not dropped).
@@ -609,9 +934,21 @@ impl SwayStabilizer {
             None => 1.0 / self.fps,
         };
         self.last_secs = Some(now);
+        let frame = (now * self.fps).round().max(0.0) as u64;
         if !self.started {
             self.start(&luma);
             self.last_refresh = now;
+            self.run = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+                .wrapping_add(frame);
+            if self.save.is_some() {
+                self.record.push(SwayEntry {
+                    frame,
+                    run: self.run,
+                    omega: None,
+                });
+            }
             return [0.0; 3];
         }
 
@@ -639,7 +976,7 @@ impl SwayStabilizer {
 
         // One rig rotation for all; drop disagreeing patches.
         let fit = self.fit(&obs);
-        let alpha = (dt / self.config.highpass_secs.max(dt)) as f32;
+        let measured = fit.as_ref().map(|(w, _)| [w.x, w.y, w.z]);
         match fit {
             Some((omega, inliers)) => {
                 for (k, _) in &obs {
@@ -670,12 +1007,7 @@ impl SwayStabilizer {
                     let (hw, hh) = half_dims(p.cam, lw, lh, rw, rh);
                     p.shift = (du * hw as f32 - p.offset.0, dv * hh as f32 - p.offset.1);
                 }
-                self.slow += (omega - self.slow) * alpha;
-                let mut c = omega - self.slow;
-                let max = self.config.max_correction_deg.to_radians();
-                if c.norm() > max {
-                    c *= max / c.norm();
-                }
+                let c = self.filter.step(Some(omega), dt);
                 self.correction = c;
                 self.corrected += 1;
                 self.sum_sq += Vector3::new(
@@ -688,7 +1020,14 @@ impl SwayStabilizer {
                     self.last_refresh = now;
                 }
             }
-            None => self.correction *= 0.9,
+            None => self.correction = self.filter.step(None, dt),
+        }
+        if self.save.is_some() {
+            self.record.push(SwayEntry {
+                frame,
+                run: self.run,
+                omega: measured,
+            });
         }
         [self.correction.x, self.correction.y, self.correction.z]
     }
@@ -696,7 +1035,7 @@ impl SwayStabilizer {
     /// Choose patches and set their references from this frame.
     fn start<'a>(&mut self, luma: &impl Fn(CameraId) -> Luma<'a>) {
         self.patches.clear();
-        self.slow = Vector3::zeros();
+        self.filter.reset();
         self.correction = Vector3::zeros();
         let cams = [CameraId::Left, CameraId::Right];
         for cam in cams {
@@ -963,7 +1302,12 @@ pub struct BackgroundStabilizer {
 impl BackgroundStabilizer {
     /// Start a worker measuring sway for a rig with `calibration`.
     pub fn new(config: StabilizerConfig, calibration: MatchCalibration, fps: f64) -> Self {
-        let mut stab = SwayStabilizer::new(config, calibration.clone(), fps);
+        Self::with(SwayStabilizer::new(config, calibration, fps))
+    }
+
+    /// Start a worker running `stab` (e.g. one that saves its sway).
+    pub fn with(mut stab: SwayStabilizer) -> Self {
+        let calibration = stab.calibration.clone();
         let rows = [
             stab.band_rows(CameraId::Left),
             stab.band_rows(CameraId::Right),
@@ -1100,6 +1444,96 @@ impl Drop for BackgroundStabilizer {
     }
 }
 
+/// Saved sway replayed by source time (see [`SwayFile::corrections`]).
+pub struct SavedSway {
+    corrections: std::collections::BTreeMap<u64, [f32; 3]>,
+    fps: f64,
+    last: [f32; 3],
+    missing: u64,
+    used: u64,
+}
+
+impl SavedSway {
+    /// Replay `corrections` (by source frame) for a `fps` source.
+    pub fn new(corrections: std::collections::BTreeMap<u64, [f32; 3]>, fps: f64) -> Self {
+        Self {
+            corrections,
+            fps: fps.max(1.0),
+            last: [0.0; 3],
+            missing: 0,
+            used: 0,
+        }
+    }
+
+    fn at(&mut self, secs: Option<f64>) -> [f32; 3] {
+        let c = secs
+            .map(|s| (s * self.fps).round().max(0.0) as u64)
+            .and_then(|f| self.corrections.get(&f).copied());
+        match c {
+            Some(_) => self.used += 1,
+            None => self.missing += 1,
+        }
+        self.last = c.unwrap_or([0.0; 3]);
+        self.last
+    }
+}
+
+impl Drop for SavedSway {
+    fn drop(&mut self) {
+        if self.missing > 0 {
+            log::warn!(
+                "Stabilization: {} of {} frames had no saved sway (not stabilized)",
+                self.missing,
+                self.missing + self.used
+            );
+        } else if self.used > 0 {
+            log::info!(
+                "Stabilization: replayed saved sway for {} frames",
+                self.used
+            );
+        }
+    }
+}
+
+/// Where per-frame sway corrections come from: measured on a worker, or
+/// replayed from a sway file.
+pub enum SwayCorrections {
+    /// Measured during the export.
+    Live(BackgroundStabilizer),
+    /// Replayed from a saved file.
+    Saved(SavedSway),
+}
+
+impl SwayCorrections {
+    /// Hand over the frame just pulled (at source time `secs`); returns
+    /// its number for [`wait`](Self::wait).
+    pub fn submit(&mut self, frame: &StereoFrame, secs: Option<f64>) -> Option<u64> {
+        match self {
+            Self::Live(b) => b.submit(frame, secs),
+            Self::Saved(s) => {
+                s.at(secs);
+                secs.map(|t| (t * s.fps).round().max(0.0) as u64)
+            }
+        }
+    }
+
+    /// The newest correction available.
+    pub fn latest(&mut self) -> [f32; 3] {
+        match self {
+            Self::Live(b) => b.latest(),
+            Self::Saved(s) => s.last,
+        }
+    }
+
+    /// The correction for the frame numbered `seq`.
+    pub fn wait(&mut self, seq: u64) -> [f32; 3] {
+        match self {
+            Self::Live(b) => b.wait(seq),
+            Self::Saved(s) => s.corrections.get(&seq).copied().unwrap_or([0.0; 3]),
+        }
+    }
+}
+
 fn half_dims(cam: CameraId, lw: usize, lh: usize, rw: usize, rh: usize) -> (usize, usize) {
     match cam {
         CameraId::Left => (lw / 2, lh / 2),
@@ -1109,6 +1543,23 @@ fn half_dims(cam: CameraId, lw: usize, lh: usize, rw: usize, rh: usize) -> (usiz
 
 impl Drop for SwayStabilizer {
     fn drop(&mut self) {
+        if let Some(save) = self.save.take()
+            && !self.record.is_empty()
+        {
+            let mut file = SwayFile::read(&save.path, &save.settings).unwrap_or_default();
+            match file.merge_and_write(&save.path, &save.settings, &self.record) {
+                Ok(()) => log::info!(
+                    "Stabilization: saved the sway of {} frames to {} ({} in the file)",
+                    self.record.len(),
+                    save.path.display(),
+                    file.entries.len()
+                ),
+                Err(e) => log::warn!(
+                    "Stabilization: couldn't save the sway to {}: {e}",
+                    save.path.display()
+                ),
+            }
+        }
         if self.frames == 0 || !self.started {
             return;
         }
@@ -1222,6 +1673,65 @@ mod tests {
             + u16::from(plane[13 * w + 7])) as f32
             * 0.25;
         assert_eq!(a[0], m);
+    }
+
+    #[test]
+    fn sway_file_round_trips_and_replays_the_same_filter() {
+        let cfg = StabilizerConfig::default();
+        let settings = SwaySettings {
+            videos: vec!["l.mp4:1:2".into(), "r.mp4:1:2".into()],
+            calibration: serde_json::json!({"a": 1}),
+            search: "x".into(),
+            fps: 30.0,
+        };
+        // A run: a 1.6 Hz sway on a slow drift, one unmeasured frame.
+        let entries: Vec<SwayEntry> = (0..300u64)
+            .map(|f| {
+                let t = f as f32 / 30.0;
+                SwayEntry {
+                    frame: 100 + f,
+                    run: 7,
+                    omega: (f != 0 && f != 150).then_some([
+                        0.003 * (t * 10.0).sin() + 0.0005 * t,
+                        0.0,
+                        0.001,
+                    ]),
+                }
+            })
+            .collect();
+        // Live filtering of the same run.
+        let mut hp = HighPass::new(&cfg);
+        let live: Vec<[f32; 3]> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                if i == 0 {
+                    hp.reset();
+                    return [0.0; 3];
+                }
+                let c = hp.step(e.omega.map(|w| Vector3::new(w[0], w[1], w[2])), 1.0 / 30.0);
+                [c.x, c.y, c.z]
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("reco_sway_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t_sway.jsonl");
+        let mut file = SwayFile::default();
+        file.merge_and_write(&path, &settings, &entries).unwrap();
+        let read = SwayFile::read(&path, &settings).unwrap();
+        assert!(read.covers(100, 400) && !read.covers(100, 401));
+        let replayed = read.corrections(&cfg);
+        for (e, l) in entries.iter().zip(&live) {
+            let r = replayed[&e.frame];
+            assert!((0..3).all(|k| (r[k] - l[k]).abs() < 1e-7), "{}", e.frame);
+        }
+        // Other settings: refused.
+        let other = SwaySettings {
+            search: "y".into(),
+            ..settings
+        };
+        assert!(SwayFile::read(&path, &other).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

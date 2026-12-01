@@ -284,6 +284,15 @@ enum Commands {
         #[arg(long)]
         stabilize: bool,
 
+        /// With --stabilize: a sway file (e.g. next to the left video) to
+        /// reuse. When it was made for these videos, calibration and field
+        /// mask and covers the export, the saved sway is replayed instead
+        /// of measured; otherwise it is measured and saved there. A
+        /// two-pass planned camera also uses it to correct saved
+        /// detections.
+        #[arg(long, requires = "stabilize")]
+        sway_file: Option<String>,
+
         /// FieldPanner tuning as a JSON file (field mode). Only the keys
         /// present override the base, e.g. {"framing":"frame_all",
         /// "dead_zone_rad":0.087}. Overlays on --panner-preset if both set.
@@ -995,6 +1004,7 @@ fn main() -> anyhow::Result<()> {
             events,
             trajectory,
             stabilize,
+            sway_file,
             panner_config,
             panner_preset,
             field_masks,
@@ -1030,6 +1040,7 @@ fn main() -> anyhow::Result<()> {
                 events_path: events.as_deref(),
                 trajectory_path: trajectory.as_deref(),
                 stabilize,
+                sway_file: sway_file.as_deref(),
                 panner_config_path: panner_config.as_deref(),
                 panner_preset: panner_preset.as_deref(),
                 field_masks_path: field_masks.as_deref(),
