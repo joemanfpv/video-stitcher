@@ -381,8 +381,8 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             if let Some(ref cfg) = panner_cfg {
                 autocam_config.field_panner_config = Some(cfg.clone());
             }
-            if let Some(ref cfg) = planner_cfg {
-                autocam_config = autocam_config.with_planned_camera(cfg.clone());
+            if let Some((ref cfg, mode)) = planner_cfg {
+                autocam_config = autocam_config.with_planned_camera(cfg.clone(), mode);
             }
             let autocam_config = autocam_config.with_field_roi_changes(field_masks.clone());
             let autocam_config = if let Some(roi) = field_roi.clone() {

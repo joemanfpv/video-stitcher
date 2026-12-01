@@ -188,11 +188,15 @@ pub struct AutocamConfig {
     /// saved run in hindsight (see [`hindsight`]) instead of the live
     /// tracker's frame-by-frame choice. Ignored without a replay.
     pub ball_hindsight: bool,
-    /// Plan the whole camera path in advance from the replayed
-    /// detections (see [`planner`]) instead of the live field panner.
-    /// Needs replayed detections and field tracking; the ball is chosen
-    /// in hindsight (as with [`ball_hindsight`](Self::ball_hindsight)).
+    /// Plan the camera path (see [`planner`]) instead of the live field
+    /// panner, with these settings. Needs field tracking.
     pub planned_camera: Option<planner::PlannerConfig>,
+    /// How the planned camera plans: [`Full`](planner::PlanMode::Full)
+    /// over the whole run from replayed detections (the ball chosen in
+    /// hindsight, as with [`ball_hindsight`](Self::ball_hindsight)), or
+    /// [`Light`](planner::PlanMode::Light) during the export over the
+    /// lookahead buffer.
+    pub planned_camera_mode: planner::PlanMode,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -252,15 +256,21 @@ impl AutocamConfig {
             detections: None,
             ball_hindsight: false,
             planned_camera: None,
+            planned_camera_mode: planner::PlanMode::Full,
         }
     }
 
     /// Record to or replay from a detection cache (see
     /// [`detections`](Self::detections)).
     /// Plan the camera path in advance with these settings (see
-    /// [`planned_camera`](Self::planned_camera)).
-    pub fn with_planned_camera(mut self, planner: planner::PlannerConfig) -> Self {
+    /// [`planned_camera`](Self::planned_camera)) in `mode`.
+    pub fn with_planned_camera(
+        mut self,
+        planner: planner::PlannerConfig,
+        mode: planner::PlanMode,
+    ) -> Self {
         self.planned_camera = Some(planner);
+        self.planned_camera_mode = mode;
         self
     }
 
@@ -924,7 +934,11 @@ pub fn setup_autocam(
                 cache.path.display(),
                 file.frame_count()
             );
-            let replay = if let Some(planner) = &config.planned_camera {
+            let full_plan = config
+                .planned_camera
+                .as_ref()
+                .filter(|_| config.planned_camera_mode == planner::PlanMode::Full);
+            let replay = if let Some(planner) = full_plan {
                 let (replay, steps, path) = hindsight_replay(target, file);
                 plan = Some(plan_inputs(target, config, planner, &steps, &path));
                 replay
@@ -937,9 +951,13 @@ pub fn setup_autocam(
         }
         _ => None,
     };
-    if config.planned_camera.is_some() && plan.is_none() {
-        return Err("the planned camera needs saved detections to replay \
-                    (save them with one export, then use them in the next)"
+    if config.planned_camera.is_some()
+        && config.planned_camera_mode == planner::PlanMode::Full
+        && plan.is_none()
+    {
+        return Err("the full planned camera needs saved detections to replay \
+                    (save them with one export, then use them in the next), \
+                    or use the light mode"
             .into());
     }
 
@@ -1167,7 +1185,26 @@ pub fn setup_autocam(
                     fp_config.confidence_weighted,
                     fp_config.lock_pitch,
                 );
-                if let (Some(inputs), Some(planner)) = (plan, &config.planned_camera) {
+                if let (Some(planner), planner::PlanMode::Light) =
+                    (&config.planned_camera, config.planned_camera_mode)
+                {
+                    let goals = field_end_yaws(target, config);
+                    log::info!(
+                        "Tracking mode: planned camera, light (re-planned every {:.1} s over \
+                         the lookahead; goals {})",
+                        planner.replan_secs,
+                        if goals.is_empty() {
+                            "off".to_string()
+                        } else {
+                            format!("at {:.0} and {:.0} deg", goals[0], goals[1])
+                        }
+                    );
+                    target.set_panner(Box::new(crate::panners::LivePlannedPanner::new(
+                        fps,
+                        goals,
+                        planner.clone(),
+                    )));
+                } else if let (Some(inputs), Some(planner)) = (plan, &config.planned_camera) {
                     log::info!(
                         "Tracking mode: planned camera ({} detection steps; planned on the \
                          first frame)",

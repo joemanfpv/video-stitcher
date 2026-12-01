@@ -411,8 +411,16 @@ impl StitchSession {
         );
 
         // Centered post-smooth: the panner runs AHEAD of rendering
-        // so we can average past + future poses symmetrically.
+        // so we can average past + future poses symmetrically. Skipped
+        // for panners that produce a finished path.
         let post_smooth_half: usize = (n / 2).max(1);
+        let smooth_poses = self
+            .panner
+            .as_ref()
+            .is_none_or(|p| p.wants_pose_smoothing());
+        if !smooth_poses {
+            log::info!("Lookahead: the panner plans its own path, poses are not averaged");
+        }
 
         // frame_count stays at 0 - produce_count drives detection
         // interval, frame_count counts rendered output.
@@ -503,11 +511,15 @@ impl StitchSession {
 
                 // Centered post-smooth: average past + current + future
                 // poses (yaw/pitch/fov) so zoom is smoothed like the angles.
-                let smoothed_pose = centered_smooth(
-                    raw_pose,
-                    pose_queue.iter().take(post_smooth_half).map(|(_, p)| *p),
-                    past_poses.iter().copied(),
-                );
+                let smoothed_pose = if smooth_poses {
+                    centered_smooth(
+                        raw_pose,
+                        pose_queue.iter().take(post_smooth_half).map(|(_, p)| *p),
+                        past_poses.iter().copied(),
+                    )
+                } else {
+                    raw_pose
+                };
                 past_poses.push_back(raw_pose);
                 if past_poses.len() > post_smooth_half {
                     past_poses.pop_front();
@@ -524,11 +536,15 @@ impl StitchSession {
             if self.frame_count >= frame_limit || interrupted.load(Ordering::Relaxed) {
                 break;
             }
-            let smoothed_pose = centered_smooth(
-                raw_pose,
-                pose_queue.iter().take(post_smooth_half).map(|(_, p)| *p),
-                past_poses.iter().copied(),
-            );
+            let smoothed_pose = if smooth_poses {
+                centered_smooth(
+                    raw_pose,
+                    pose_queue.iter().take(post_smooth_half).map(|(_, p)| *p),
+                    past_poses.iter().copied(),
+                )
+            } else {
+                raw_pose
+            };
             past_poses.push_back(raw_pose);
             if past_poses.len() > post_smooth_half {
                 past_poses.pop_front();

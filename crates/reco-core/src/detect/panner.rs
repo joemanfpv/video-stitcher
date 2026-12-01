@@ -101,6 +101,15 @@ pub trait Panner: Send {
     fn debug_event(&self, _frame_index: u64) -> Option<PipelineEvent> {
         None
     }
+
+    /// Whether the lookahead loop should centre-smooth this panner's
+    /// poses (average each with half a lookahead of past and future
+    /// poses). `true` by default. A panner that already produces a
+    /// finished path (a planned camera) returns `false`: the averaging
+    /// would stretch its short, deliberate moves into slow drifts.
+    fn wants_pose_smoothing(&self) -> bool {
+        true
+    }
 }
 
 /// Scalar inputs to [`dispatch`] bundled so the function stays under

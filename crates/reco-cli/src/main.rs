@@ -756,12 +756,14 @@ pub(crate) struct DetectionArgs {
     #[arg(long, requires = "use_detections")]
     pub ball_hindsight: bool,
 
-    /// With --use-detections: plan the whole camera path in advance (pan
-    /// and zoom, as little motion as keeps the play in view) instead of
-    /// the live panner. The ball is chosen in hindsight. Zoom range and
-    /// pan speed come from the panner preset/config.
-    #[arg(long, requires = "use_detections")]
-    pub planned_camera: bool,
+    /// Plan the camera path (pan and zoom, as little motion as keeps the
+    /// play in view) instead of the live panner. `full` (the default):
+    /// plan the whole run from --use-detections, the ball chosen in
+    /// hindsight. `light`: plan during the export over the --lookahead
+    /// buffer (use several seconds, ~10 s comes close to full). Zoom range
+    /// and pan speed come from the panner preset/config.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "full")]
+    pub planned_camera: Option<PlannedCameraMode>,
 
     /// Camera tilt for --planned-camera, degrees against the horizon
     /// (held level as the camera pans). Default: from the players'
@@ -775,18 +777,37 @@ pub(crate) struct DetectionArgs {
     pub plan_config: Option<String>,
 }
 
+/// How --planned-camera plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum PlannedCameraMode {
+    /// Whole run from saved detections (two passes).
+    Full,
+    /// During the export over the lookahead buffer (one pass).
+    Light,
+}
+
 impl DetectionArgs {
-    /// The planner settings for --planned-camera, or `None` without it:
+    /// The planner settings and mode for --planned-camera, or `None`
+    /// without it:
     /// zoom range and pan speed from `panner` (the field panner preset or
     /// config), then --plan-config, then --plan-pitch.
     #[cfg(feature = "autocam")]
     pub fn planner_config(
         &self,
         panner: Option<&reco_autocam::panners::FieldPannerConfig>,
-    ) -> anyhow::Result<Option<reco_autocam::planner::PlannerConfig>> {
-        if !self.planned_camera {
+    ) -> anyhow::Result<
+        Option<(
+            reco_autocam::planner::PlannerConfig,
+            reco_autocam::planner::PlanMode,
+        )>,
+    > {
+        let Some(mode) = self.planned_camera else {
             return Ok(None);
-        }
+        };
+        let mode = match mode {
+            PlannedCameraMode::Full => reco_autocam::planner::PlanMode::Full,
+            PlannedCameraMode::Light => reco_autocam::planner::PlanMode::Light,
+        };
         let mut cfg = reco_autocam::planner::PlannerConfig::default();
         let base = panner.cloned().unwrap_or_default();
         cfg.fov_tight_deg = f64::from(base.fov_tight);
@@ -808,7 +829,7 @@ impl DetectionArgs {
             cfg.pitch_deg = Some(p);
         }
         cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
-        Ok(Some(cfg))
+        Ok(Some((cfg, mode)))
     }
 
     /// Apply these options to an autocam config.
