@@ -131,6 +131,7 @@ impl StitchSession {
                 aspect: 1.0,
                 frame_index: produce_index,
                 timestamp_ms,
+                source_secs: self.source_secs,
                 caller: "lookahead_produce",
             },
         );
@@ -285,6 +286,7 @@ impl StitchSession {
                 aspect,
                 frame_index: self.frame_count,
                 timestamp_ms,
+                source_secs: self.source_secs,
                 caller: "StitchSession",
             },
         );

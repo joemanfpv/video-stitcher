@@ -383,6 +383,7 @@ impl StitchSession {
 
             buffer.push(BufferedFrame {
                 frame,
+                source_secs: session.source_secs,
                 world_state,
                 detections,
                 elapsed_ms: elapsed.as_secs_f64() * 1000.0,
@@ -442,6 +443,7 @@ impl StitchSession {
                     let pan_ctx = crate::detect::panner::PanContext {
                         frame_index: *panner_frame_idx,
                         timestamp_ms: frame.elapsed_ms,
+                        source_secs: frame.source_secs,
                         previous_position: session.previous_panner_pose,
                         calibration: session.core.pipeline().calibration(),
                         coverage: session.core.coverage(),
@@ -540,14 +542,17 @@ impl StitchSession {
         Ok(self.frame_count)
     }
 
-    /// Pass the source time of the frame just pulled from `source` to the
-    /// detector, when the source reports its position.
+    /// Note the source time of the frame just pulled from `source` (for
+    /// the panner) and pass it to the detector, when the source reports
+    /// its position.
     fn note_frame_position(&mut self, source: &dyn FrameSource) {
         let fps = source.info().fps;
-        if let Some(position) = source.frame_position()
-            && fps > 0.0
-        {
-            self.detection.set_frame_time(position as f64 / fps);
+        self.source_secs = source
+            .frame_position()
+            .filter(|_| fps > 0.0)
+            .map(|position| position as f64 / fps);
+        if let Some(secs) = self.source_secs {
+            self.detection.set_frame_time(secs);
         }
     }
 

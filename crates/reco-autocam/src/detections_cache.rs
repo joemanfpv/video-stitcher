@@ -515,6 +515,74 @@ pub struct Replay {
     frame: Option<u64>,
     hits: u64,
     misses: u64,
+    /// Hindsight ball path, see [`Replay::with_ball_path`].
+    ball_path: Option<BallPathFilter>,
+}
+
+/// The hindsight ball path a [`Replay`] reports.
+struct BallPathFilter {
+    /// Per saved frame: the one ball detection to report (camera, index).
+    chosen: std::collections::HashMap<u64, (usize, usize)>,
+    /// The ball classes it replaces.
+    ball_classes: Vec<u16>,
+    /// The class the chosen ball is reported as.
+    report_as: u16,
+}
+
+/// Saved ball detections laid out as [`hindsight`](crate::hindsight)
+/// steps, with where each candidate came from.
+pub struct BallSteps {
+    /// One step per saved frame, in time order.
+    pub steps: Vec<crate::hindsight::PathStep>,
+    /// Per step: the saved frame and, per candidate, (camera, index).
+    pub origin: Vec<(u64, Vec<(usize, usize)>)>,
+}
+
+impl CacheFile {
+    /// Lay the saved detections out as hindsight steps. `map` turns a
+    /// camera point (normalized) into panorama (yaw, pitch); detections
+    /// it can't map are left out. `ball` and `outside` are the ball
+    /// classes (in the field, outside it), `player` the player class.
+    pub fn ball_steps(
+        &self,
+        map: impl Fn(CameraId, f32, f32) -> Option<(f32, f32)>,
+        ball: u16,
+        outside: u16,
+        player: u16,
+    ) -> BallSteps {
+        let fps = self.header.settings.fps.max(1.0) as f64;
+        let mut steps = Vec::with_capacity(self.frames.len());
+        let mut origin = Vec::with_capacity(self.frames.len());
+        for (&f, cams) in &self.frames {
+            let mut step = crate::hindsight::PathStep {
+                t: f as f64 / fps,
+                ..Default::default()
+            };
+            let mut from = Vec::new();
+            for (ci, dets) in cams.iter().enumerate() {
+                let Some(dets) = dets else { continue };
+                for (k, d) in dets.iter().enumerate() {
+                    let Some((yaw, pitch)) = map(cam_of(ci as u8), d.center_x, d.center_y) else {
+                        continue;
+                    };
+                    if d.class_id == ball || d.class_id == outside {
+                        step.cands.push(crate::hindsight::PathCand {
+                            yaw,
+                            pitch,
+                            conf: d.confidence,
+                            outside: d.class_id == outside,
+                        });
+                        from.push((ci, k));
+                    } else if d.class_id == player {
+                        step.players.push((yaw, pitch));
+                    }
+                }
+            }
+            steps.push(step);
+            origin.push((f, from));
+        }
+        BallSteps { steps, origin }
+    }
 }
 
 impl Replay {
@@ -527,7 +595,34 @@ impl Replay {
             frame: None,
             hits: 0,
             misses: 0,
+            ball_path: None,
         }
+    }
+
+    /// Report only the ball on `path` (from [`choose_ball_path`] over
+    /// `steps`), as class `report_as`; other detections of the
+    /// `ball_classes` are dropped. Players and other classes are kept.
+    ///
+    /// [`choose_ball_path`]: crate::hindsight::choose_ball_path
+    pub fn with_ball_path(
+        mut self,
+        steps: &BallSteps,
+        path: &[Option<usize>],
+        ball_classes: Vec<u16>,
+        report_as: u16,
+    ) -> Self {
+        let chosen = steps
+            .origin
+            .iter()
+            .zip(path)
+            .filter_map(|((f, from), k)| k.map(|k| (*f, from[k])))
+            .collect();
+        self.ball_path = Some(BallPathFilter {
+            chosen,
+            ball_classes,
+            report_as,
+        });
+        self
     }
 
     /// Whether the saved detector reported players.
@@ -535,8 +630,15 @@ impl Replay {
         self.file.header.class_names.iter().any(|n| n == "person")
     }
 
-    fn lookup(&self, f: u64, cam: usize) -> Option<&Vec<Detection>> {
-        let at = |g: u64| self.file.frames.get(&g).and_then(|c| c[cam].as_ref());
+    /// The saved frame used for frame `f` and its detections.
+    fn lookup(&self, f: u64, cam: usize) -> Option<(u64, &Vec<Detection>)> {
+        let at = |g: u64| {
+            self.file
+                .frames
+                .get(&g)
+                .and_then(|c| c[cam].as_ref())
+                .map(|d| (g, d))
+        };
         (0..=self.window)
             .find_map(|d| at(f.saturating_sub(d)).or_else(|| if d > 0 { at(f + d) } else { None }))
     }
@@ -552,10 +654,35 @@ impl UnifiedDetector for Replay {
         camera: CameraId,
         _frame: &DetectorFrame<'_>,
     ) -> Result<Vec<Detection>, DetectorError> {
+        let ci = cam_index(camera);
         let found = self
             .frame
-            .and_then(|f| self.lookup(f, cam_index(camera)))
-            .cloned();
+            .and_then(|f| self.lookup(f, ci))
+            .map(|(g, dets)| match &self.ball_path {
+                None => dets.clone(),
+                Some(BallPathFilter {
+                    chosen,
+                    ball_classes,
+                    report_as,
+                }) => {
+                    let pick = chosen.get(&g).filter(|(c, _)| *c == ci).map(|(_, k)| *k);
+                    dets.iter()
+                        .enumerate()
+                        .filter_map(|(k, d)| {
+                            if !ball_classes.contains(&d.class_id) {
+                                Some(*d)
+                            } else if pick == Some(k) {
+                                Some(Detection {
+                                    class_id: *report_as,
+                                    ..*d
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                }
+            });
         match found {
             Some(d) => {
                 self.hits += 1;

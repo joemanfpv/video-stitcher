@@ -750,9 +750,67 @@ pub(crate) struct DetectionArgs {
     /// confidences, intervals or field masks.
     #[arg(long)]
     pub use_detections: Option<String>,
+
+    /// With --use-detections: choose the ball's path over the whole saved
+    /// run in hindsight instead of frame by frame.
+    #[arg(long, requires = "use_detections")]
+    pub ball_hindsight: bool,
+
+    /// With --use-detections: plan the whole camera path in advance (pan
+    /// and zoom, as little motion as keeps the play in view) instead of
+    /// the live panner. The ball is chosen in hindsight. Zoom range and
+    /// pan speed come from the panner preset/config.
+    #[arg(long, requires = "use_detections")]
+    pub planned_camera: bool,
+
+    /// Camera tilt for --planned-camera, degrees against the horizon
+    /// (held level as the camera pans). Default: from the players'
+    /// height in the picture.
+    #[arg(long, requires = "planned_camera", allow_hyphen_values = true)]
+    pub plan_pitch: Option<f64>,
+
+    /// JSON file with planner settings for --planned-camera (any fields
+    /// of reco_autocam::planner::PlannerConfig; the rest keep defaults).
+    #[arg(long, requires = "planned_camera")]
+    pub plan_config: Option<String>,
 }
 
 impl DetectionArgs {
+    /// The planner settings for --planned-camera, or `None` without it:
+    /// zoom range and pan speed from `panner` (the field panner preset or
+    /// config), then --plan-config, then --plan-pitch.
+    #[cfg(feature = "autocam")]
+    pub fn planner_config(
+        &self,
+        panner: Option<&reco_autocam::panners::FieldPannerConfig>,
+    ) -> anyhow::Result<Option<reco_autocam::planner::PlannerConfig>> {
+        if !self.planned_camera {
+            return Ok(None);
+        }
+        let mut cfg = reco_autocam::planner::PlannerConfig::default();
+        let base = panner.cloned().unwrap_or_default();
+        cfg.fov_tight_deg = f64::from(base.fov_tight);
+        cfg.fov_wide_deg = f64::from(base.fov_wide);
+        cfg.max_pan_speed_deg_s = f64::from(base.max_velocity_rad_per_sec).to_degrees();
+        if let Some(p) = &self.plan_config {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| anyhow::anyhow!("reading planner config {p}: {e}"))?;
+            let mut v = serde_json::to_value(&cfg).expect("planner config serializes");
+            let over: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("parsing planner config {p}: {e}"))?;
+            if let (Some(bm), serde_json::Value::Object(om)) = (v.as_object_mut(), over) {
+                bm.extend(om);
+            }
+            cfg = serde_json::from_value(v)
+                .map_err(|e| anyhow::anyhow!("applying planner config {p}: {e}"))?;
+        }
+        if let Some(p) = self.plan_pitch {
+            cfg.pitch_deg = Some(p);
+        }
+        cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Some(cfg))
+    }
+
     /// Apply these options to an autocam config.
     #[cfg(feature = "autocam")]
     /// `videos` (left, right) go into a detection cache's settings.
@@ -767,6 +825,8 @@ impl DetectionArgs {
             path: path.into(),
             videos: videos.to_vec(),
         };
+        let mut config = config;
+        config.ball_hindsight = self.ball_hindsight;
         let config = match (&self.save_detections, &self.use_detections) {
             (Some(p), _) => config.with_detections(cache(CacheMode::Record, p)),
             (None, Some(p)) => config.with_detections(cache(CacheMode::Replay, p)),

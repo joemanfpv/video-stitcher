@@ -1,0 +1,951 @@
+//! Camera path planning: choose the whole camera path (pan and zoom) at
+//! once from detections known in advance, instead of reacting frame by
+//! frame.
+//!
+//! The plan minimises camera motion the way a camera operator does: hold
+//! still while the play stays in view, then make one short, deliberate
+//! move. It is an L1-optimal path (after Grundmann, Kwatra & Essa, "Auto-
+//! directed video stabilization with robust L1 optimal camera paths",
+//! 2011), solved as a linear program with [Clarabel](https://clarabel.org):
+//!
+//! - **Cost:** pan and zoom speed, acceleration and jerk (L1, which gives
+//!   still holds joined by smooth moves), a cost per second spent moving
+//!   (reweighted L1, so a move is short instead of a slow drift), and a
+//!   preference for a tight shot.
+//! - **Ball in frame** with a margin: a strong (soft) rule where the ball
+//!   was seen, a weaker one across short gaps between sightings. When the
+//!   ball is beyond the panorama the camera waits at the edge.
+//! - **Players:** the middle of the player group (a percentile band) should
+//!   be in frame (weak).
+//! - **Goal ahead:** when the ball moves fast toward a goal near it, the
+//!   goal should come into view.
+//! - **Limits (hard):** zoom range, the panorama edges, maximum pan speed.
+//!
+//! Angles here are yaw in degrees; the zoom is the horizontal half-width
+//! of the view in degrees (the renderer's FOV is vertical, see
+//! [`fov_from_half_width`]). Pitch is not planned: the caller locks it.
+//!
+//! Long runs are planned in overlapping windows (see
+//! [`PlannerConfig::window_secs`]), each starting from where the previous
+//! committed part ended, which keeps the solve fast; a window of a minute
+//! or more plans almost exactly as the whole run would.
+
+use clarabel::algebra::CscMatrix;
+use clarabel::solver::{
+    DefaultSettingsBuilder, DefaultSolver, IPSolver, SolverStatus, SupportedConeT,
+};
+use serde::{Deserialize, Serialize};
+
+/// Planner tuning. All angles in degrees, times in seconds.
+///
+/// The user-facing knobs are [`still_weight`](Self::still_weight)
+/// (steady vs following), [`smooth_weights`](Self::smooth_weights)
+/// (gentle vs crisp moves), [`tight_weight`](Self::tight_weight) (tight vs
+/// wide) and the limits; the rest are fixed tuning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlannerConfig {
+    /// Plan time step, seconds. The plan is interpolated between steps.
+    pub step_secs: f64,
+    /// Tightest zoom, vertical FOV in degrees.
+    pub fov_tight_deg: f64,
+    /// Widest zoom, vertical FOV in degrees (also capped by what the
+    /// panorama allows, see [`PlanScene::fov_cap_deg`]).
+    pub fov_wide_deg: f64,
+    /// Hard pan speed limit, degrees per second.
+    pub max_pan_speed_deg_s: f64,
+    /// How far inside the frame edge the ball should stay, degrees.
+    pub ball_margin_deg: f64,
+    /// Margin around the player band, degrees.
+    pub player_margin_deg: f64,
+    /// Cost per degree per second of the ball outside its margin, where
+    /// the ball was seen.
+    pub ball_weight: f64,
+    /// The same across a short gap between two sightings (the ball's
+    /// position there is interpolated, so it counts less).
+    pub ball_gap_weight: f64,
+    /// Longest gap between ball sightings that is bridged, seconds.
+    pub max_ball_gap_secs: f64,
+    /// Cost per degree per second of the player band outside the frame.
+    pub player_weight: f64,
+    /// Lower and upper percentile (0..1) of player yaws that make the band.
+    pub player_band: (f64, f64),
+    /// Fewest players for a band.
+    pub min_players: usize,
+    /// How long a player detection counts after it was made, seconds.
+    pub player_hold_secs: f64,
+    /// Cost per degree per second of an approached goal outside the frame.
+    pub goal_weight: f64,
+    /// Ball speed toward a goal that counts as an attack, degrees/second.
+    pub goal_speed_deg_s: f64,
+    /// How close (degrees) to the goal the ball must be.
+    pub goal_near_deg: f64,
+    /// How long the goal is kept in view after an attack is seen, seconds.
+    pub goal_hold_secs: f64,
+    /// Cost per degree per second of view half-width: higher = tighter
+    /// shots, more moving.
+    pub tight_weight: f64,
+    /// Pan cost of speed, acceleration and jerk (per step differences).
+    /// Higher acceleration/jerk costs = gentler moves.
+    pub smooth_weights: [f64; 3],
+    /// The same for zoom.
+    pub zoom_smooth_weights: [f64; 3],
+    /// Cost per second the camera pans: higher = longer holds and short
+    /// moves ("steady"), lower = follows the play more ("following").
+    pub still_weight: f64,
+    /// The same for zoom changes.
+    pub zoom_still_weight: f64,
+    /// Speed (degrees/second) below which the camera counts as still for
+    /// the moving cost.
+    pub still_speed_deg_s: f64,
+    /// Rounds of reweighting for the moving cost (0 turns it off).
+    pub still_rounds: usize,
+    /// Planning window, seconds: each window sees this far ahead.
+    pub window_secs: f64,
+    /// How much of each window is kept before the next is planned.
+    pub commit_secs: f64,
+    /// A gap in the detections longer than this starts a new section,
+    /// planned on its own (cut parts of a video), seconds.
+    pub section_gap_secs: f64,
+    /// Camera tilt held against the horizon, degrees (level frame, see
+    /// [`RigLevel`](reco_core::lens::rig_correction::RigLevel)). `None`:
+    /// the players' median height plus the field panner's default framing
+    /// bias, as the field panner frames them.
+    pub pitch_deg: Option<f64>,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            step_secs: 0.1,
+            fov_tight_deg: 22.0,
+            fov_wide_deg: 58.0,
+            max_pan_speed_deg_s: 20.0,
+            ball_margin_deg: 6.0,
+            player_margin_deg: 2.0,
+            ball_weight: 100.0,
+            ball_gap_weight: 10.0,
+            max_ball_gap_secs: 2.0,
+            player_weight: 1.0,
+            player_band: (0.2, 0.8),
+            min_players: 4,
+            player_hold_secs: 0.5,
+            goal_weight: 5.0,
+            goal_speed_deg_s: 8.0,
+            goal_near_deg: 35.0,
+            goal_hold_secs: 2.0,
+            tight_weight: 1.0,
+            smooth_weights: [10.0, 20.0, 100.0],
+            zoom_smooth_weights: [10.0, 20.0, 100.0],
+            still_weight: 40.0,
+            zoom_still_weight: 10.0,
+            still_speed_deg_s: 0.5,
+            still_rounds: 4,
+            window_secs: 60.0,
+            commit_secs: 30.0,
+            section_gap_secs: 1.0,
+            pitch_deg: None,
+        }
+    }
+}
+
+impl PlannerConfig {
+    /// Check the values at the API boundary.
+    pub fn validate(&self) -> Result<(), String> {
+        let pos = |name: &str, v: f64| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("planner {name} must be > 0, got {v}"))
+            }
+        };
+        let nonneg = |name: &str, v: f64| {
+            if v.is_finite() && v >= 0.0 {
+                Ok(())
+            } else {
+                Err(format!("planner {name} must be >= 0, got {v}"))
+            }
+        };
+        pos("step_secs", self.step_secs)?;
+        pos("fov_tight_deg", self.fov_tight_deg)?;
+        pos("fov_wide_deg", self.fov_wide_deg)?;
+        if self.fov_tight_deg > self.fov_wide_deg || self.fov_wide_deg >= 170.0 {
+            return Err(format!(
+                "planner zoom range must be tight <= wide < 170 degrees, got {} and {}",
+                self.fov_tight_deg, self.fov_wide_deg
+            ));
+        }
+        pos("max_pan_speed_deg_s", self.max_pan_speed_deg_s)?;
+        pos("window_secs", self.window_secs)?;
+        pos("commit_secs", self.commit_secs)?;
+        if self.commit_secs > self.window_secs {
+            return Err("planner commit_secs must not exceed window_secs".into());
+        }
+        let (lo, hi) = self.player_band;
+        if !(0.0..=1.0).contains(&lo) || !(0.0..=1.0).contains(&hi) || lo > hi {
+            return Err(format!(
+                "planner player_band must be 0 <= lo <= hi <= 1, got {lo}, {hi}"
+            ));
+        }
+        for (name, v) in [
+            ("ball_margin_deg", self.ball_margin_deg),
+            ("player_margin_deg", self.player_margin_deg),
+            ("ball_weight", self.ball_weight),
+            ("ball_gap_weight", self.ball_gap_weight),
+            ("max_ball_gap_secs", self.max_ball_gap_secs),
+            ("player_weight", self.player_weight),
+            ("player_hold_secs", self.player_hold_secs),
+            ("goal_weight", self.goal_weight),
+            ("goal_speed_deg_s", self.goal_speed_deg_s),
+            ("goal_near_deg", self.goal_near_deg),
+            ("goal_hold_secs", self.goal_hold_secs),
+            ("tight_weight", self.tight_weight),
+            ("still_weight", self.still_weight),
+            ("zoom_still_weight", self.zoom_still_weight),
+            ("section_gap_secs", self.section_gap_secs),
+        ] {
+            nonneg(name, v)?;
+        }
+        pos("still_speed_deg_s", self.still_speed_deg_s)?;
+        if let Some(p) = self.pitch_deg
+            && !(p.is_finite() && p.abs() < 90.0)
+        {
+            return Err(format!(
+                "planner pitch_deg must be between -90 and 90, got {p}"
+            ));
+        }
+        for w in self.smooth_weights.iter().chain(&self.zoom_smooth_weights) {
+            nonneg("smooth weight", *w)?;
+        }
+        Ok(())
+    }
+}
+
+/// What was seen at one moment (one detector call), in panorama yaw.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanSample {
+    /// Source time, seconds.
+    pub secs: f64,
+    /// The ball, when one was chosen at this moment.
+    pub ball_yaw_deg: Option<f64>,
+    /// The players, when players were detected at this moment.
+    pub players_yaw_deg: Option<Vec<f64>>,
+}
+
+/// The panorama the plan must fit, from the renderer's coverage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanScene {
+    /// Leftmost (lowest) yaw the view may show, degrees.
+    pub view_yaw_min_deg: f64,
+    /// Rightmost (highest) yaw the view may show, degrees.
+    pub view_yaw_max_deg: f64,
+    /// Widest vertical FOV the renderer allows, degrees.
+    pub fov_cap_deg: f64,
+    /// Output aspect ratio (width / height).
+    pub aspect: f64,
+    /// Goal yaws (degrees) for "goal ahead"; empty turns it off.
+    pub goals_deg: Vec<f64>,
+}
+
+/// Horizontal half-width (degrees) of a view with vertical FOV `fov_v_deg`.
+pub fn half_width_from_fov(fov_v_deg: f64, aspect: f64) -> f64 {
+    ((fov_v_deg * 0.5).to_radians().tan() * aspect)
+        .atan()
+        .to_degrees()
+}
+
+/// Vertical FOV (degrees) of a view with horizontal half-width `half_deg`.
+pub fn fov_from_half_width(half_deg: f64, aspect: f64) -> f64 {
+    2.0 * (half_deg.to_radians().tan() / aspect).atan().to_degrees()
+}
+
+/// One continuously planned stretch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanSection {
+    /// Source time of the first step, seconds.
+    pub start_secs: f64,
+    /// Time between steps, seconds.
+    pub step_secs: f64,
+    /// Camera yaw per step, degrees.
+    pub yaw_deg: Vec<f64>,
+    /// View half-width per step, degrees.
+    pub half_width_deg: Vec<f64>,
+}
+
+impl PlanSection {
+    fn end_secs(&self) -> f64 {
+        self.start_secs + (self.yaw_deg.len().saturating_sub(1)) as f64 * self.step_secs
+    }
+
+    fn at(&self, secs: f64) -> (f64, f64) {
+        let n = self.yaw_deg.len();
+        let x = ((secs - self.start_secs) / self.step_secs).clamp(0.0, (n - 1) as f64);
+        let i = (x.floor() as usize).min(n - 1);
+        let j = (i + 1).min(n - 1);
+        let f = x - i as f64;
+        let lerp = |v: &[f64]| v[i] + (v[j] - v[i]) * f;
+        (lerp(&self.yaw_deg), lerp(&self.half_width_deg))
+    }
+}
+
+/// A planned camera path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraPlan {
+    /// Planned stretches in time order.
+    pub sections: Vec<PlanSection>,
+    /// Output aspect ratio the plan was made for.
+    pub aspect: f64,
+}
+
+/// Summary numbers for a plan (for logs and comparisons).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanStats {
+    /// Planned seconds.
+    pub secs: f64,
+    /// Total pan travel, degrees.
+    pub pan_travel_deg: f64,
+    /// Total change of the view half-width, degrees.
+    pub zoom_travel_deg: f64,
+    /// Fraction of the time the camera pans.
+    pub moving_fraction: f64,
+    /// Number of separate pans.
+    pub moves: usize,
+    /// Mean horizontal view width, degrees.
+    pub mean_width_deg: f64,
+}
+
+impl CameraPlan {
+    /// Camera yaw (degrees) and vertical FOV (degrees) at source time
+    /// `secs`, or `None` outside every section (before the first, the
+    /// first step is used; after the last, the last step).
+    pub fn at(&self, secs: f64) -> Option<(f64, f64)> {
+        let first = self.sections.first()?;
+        let last = self.sections.last()?;
+        let s = if secs <= first.start_secs {
+            first
+        } else if secs >= last.end_secs() {
+            last
+        } else {
+            self.sections
+                .iter()
+                .find(|s| s.start_secs <= secs && secs <= s.end_secs())?
+        };
+        let (yaw, half) = s.at(secs);
+        Some((yaw, fov_from_half_width(half, self.aspect)))
+    }
+
+    /// Summary numbers.
+    pub fn stats(&self) -> PlanStats {
+        let (mut secs, mut pan, mut zoom, mut moving, mut moves, mut width, mut n) =
+            (0.0, 0.0, 0.0, 0usize, 0usize, 0.0, 0usize);
+        let mut steps = 0usize;
+        for s in &self.sections {
+            secs += s.end_secs() - s.start_secs;
+            let mut was_moving = false;
+            for k in 1..s.yaw_deg.len() {
+                let d = (s.yaw_deg[k] - s.yaw_deg[k - 1]).abs();
+                pan += d;
+                zoom += (s.half_width_deg[k] - s.half_width_deg[k - 1]).abs();
+                let m = d / s.step_secs > 0.5;
+                moving += m as usize;
+                moves += (m && !was_moving) as usize;
+                was_moving = m;
+                steps += 1;
+            }
+            width += s.half_width_deg.iter().sum::<f64>() * 2.0;
+            n += s.half_width_deg.len();
+        }
+        PlanStats {
+            secs,
+            pan_travel_deg: pan,
+            zoom_travel_deg: zoom,
+            moving_fraction: moving as f64 / steps.max(1) as f64,
+            moves,
+            mean_width_deg: width / n.max(1) as f64,
+        }
+    }
+}
+
+/// Why a plan could not be made.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanError {
+    /// The configuration is invalid.
+    Config(String),
+    /// There is nothing to plan.
+    NoSamples,
+    /// The solver failed on a window.
+    Solver(String),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(e) => write!(f, "invalid planner settings: {e}"),
+            Self::NoSamples => write!(f, "no detections to plan from"),
+            Self::Solver(e) => write!(f, "camera path solver failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// Plan the camera for `samples` (in time order, or they are sorted).
+pub fn plan_camera(
+    samples: &[PlanSample],
+    scene: &PlanScene,
+    cfg: &PlannerConfig,
+) -> Result<CameraPlan, PlanError> {
+    cfg.validate().map_err(PlanError::Config)?;
+    let valid = scene.aspect.is_finite()
+        && scene.aspect > 0.0
+        && scene.view_yaw_min_deg.is_finite()
+        && scene.view_yaw_max_deg.is_finite()
+        && scene.view_yaw_min_deg < scene.view_yaw_max_deg;
+    if !valid {
+        return Err(PlanError::Config(format!("invalid scene {scene:?}")));
+    }
+    let mut samples: Vec<&PlanSample> = samples.iter().filter(|s| s.secs.is_finite()).collect();
+    if samples.is_empty() {
+        return Err(PlanError::NoSamples);
+    }
+    samples.sort_by(|a, b| a.secs.total_cmp(&b.secs));
+    let mut sections = Vec::new();
+    let mut from = 0;
+    for i in 1..=samples.len() {
+        if i == samples.len() || samples[i].secs - samples[i - 1].secs > cfg.section_gap_secs {
+            sections.push(plan_section(&samples[from..i], scene, cfg)?);
+            from = i;
+        }
+    }
+    Ok(CameraPlan {
+        sections,
+        aspect: scene.aspect,
+    })
+}
+
+/// Per-step inputs of one section.
+struct Grid {
+    /// Ball yaw per step (observed or bridged), `NaN` when unknown.
+    ball: Vec<f64>,
+    /// Ball rule weight per step (0 = none).
+    ball_w: Vec<f64>,
+    /// For bridged steps: the step of the next sighting (it must be in
+    /// view of the window for the bridge to count), else `usize::MAX`.
+    gap_end: Vec<usize>,
+    /// Player band per step.
+    band: Vec<Option<(f64, f64)>>,
+    /// Goal to keep in view per step.
+    goal: Vec<Option<f64>>,
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let x = p * (sorted.len() - 1) as f64;
+    let i = x.floor() as usize;
+    let j = (i + 1).min(sorted.len() - 1);
+    sorted[i] + (sorted[j] - sorted[i]) * (x - i as f64)
+}
+
+fn build_grid(samples: &[&PlanSample], scene: &PlanScene, cfg: &PlannerConfig) -> (f64, Grid) {
+    let dt = cfg.step_secs;
+    let t0 = samples[0].secs;
+    let n = (((samples[samples.len() - 1].secs - t0) / dt).floor() as usize) + 1;
+    let step_of = |t: f64| (((t - t0) / dt).floor() as usize).min(n - 1);
+
+    let mut sum = vec![0.0; n];
+    let mut cnt = vec![0usize; n];
+    let mut players: Vec<Option<(f64, &Vec<f64>)>> = vec![None; n];
+    for s in samples {
+        let k = step_of(s.secs);
+        if let Some(y) = s.ball_yaw_deg.filter(|y| y.is_finite()) {
+            sum[k] += y;
+            cnt[k] += 1;
+        }
+        if let Some(p) = &s.players_yaw_deg {
+            players[k] = Some((s.secs, p));
+        }
+    }
+    let mut ball: Vec<f64> = (0..n)
+        .map(|k| {
+            if cnt[k] > 0 {
+                sum[k] / cnt[k] as f64
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let mut ball_w: Vec<f64> = ball
+        .iter()
+        .map(|b| if b.is_nan() { 0.0 } else { cfg.ball_weight })
+        .collect();
+    let mut gap_end = vec![usize::MAX; n];
+    let seen: Vec<usize> = (0..n).filter(|&k| cnt[k] > 0).collect();
+    for w in seen.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a > 1 && (b - a) as f64 * dt <= cfg.max_ball_gap_secs {
+            for k in a + 1..b {
+                let f = (k - a) as f64 / (b - a) as f64;
+                ball[k] = ball[a] * (1.0 - f) + ball[b] * f;
+                ball_w[k] = cfg.ball_gap_weight;
+                gap_end[k] = b;
+            }
+        }
+    }
+
+    let mut band = vec![None; n];
+    let mut last: Option<(f64, &Vec<f64>)> = None;
+    for k in 0..n {
+        if players[k].is_some() {
+            last = players[k];
+        }
+        let now = t0 + (k + 1) as f64 * dt;
+        if let Some((t, p)) = last.filter(|(t, _)| now - t <= cfg.player_hold_secs + dt) {
+            let _ = t;
+            let mut ys: Vec<f64> = p.iter().copied().filter(|y| y.is_finite()).collect();
+            if ys.len() >= cfg.min_players.max(1) {
+                ys.sort_by(f64::total_cmp);
+                band[k] = Some((
+                    percentile(&ys, cfg.player_band.0),
+                    percentile(&ys, cfg.player_band.1),
+                ));
+            }
+        }
+    }
+
+    // Goal ahead: ball (interpolated over sightings) moving fast toward a
+    // goal it is near.
+    let mut goal = vec![None; n];
+    if !scene.goals_deg.is_empty() && seen.len() >= 2 {
+        let interp = |k: usize| -> f64 {
+            match seen.binary_search(&k) {
+                Ok(i) => ball[seen[i]],
+                Err(0) => ball[seen[0]],
+                Err(i) if i >= seen.len() => ball[seen[seen.len() - 1]],
+                Err(i) => {
+                    let (a, b) = (seen[i - 1], seen[i]);
+                    let f = (k - a) as f64 / (b - a) as f64;
+                    ball[a] * (1.0 - f) + ball[b] * f
+                }
+            }
+        };
+        let half = ((0.5 / dt).round() as usize).max(1);
+        let hold = (cfg.goal_hold_secs / dt).round() as usize;
+        for (k, &w) in ball_w.iter().enumerate() {
+            if w == 0.0 {
+                continue;
+            }
+            let (a, b) = (k.saturating_sub(half), (k + half).min(n - 1));
+            if b == a {
+                continue;
+            }
+            let v = (interp(b) - interp(a)) / ((b - a) as f64 * dt);
+            let here = interp(k);
+            for &g in &scene.goals_deg {
+                let toward = (g - here) * v > 0.0;
+                if toward
+                    && v.abs() >= cfg.goal_speed_deg_s
+                    && (g - here).abs() <= cfg.goal_near_deg
+                {
+                    for slot in goal.iter_mut().skip(k).take(hold.max(1)) {
+                        *slot = Some(g);
+                    }
+                }
+            }
+        }
+    }
+    (
+        t0,
+        Grid {
+            ball,
+            ball_w,
+            gap_end,
+            band,
+            goal,
+        },
+    )
+}
+
+fn plan_section(
+    samples: &[&PlanSample],
+    scene: &PlanScene,
+    cfg: &PlannerConfig,
+) -> Result<PlanSection, PlanError> {
+    let dt = cfg.step_secs;
+    let (t0, grid) = build_grid(samples, scene, cfg);
+    let n = grid.ball.len();
+    let span = scene.view_yaw_max_deg - scene.view_yaw_min_deg;
+    let h_max =
+        half_width_from_fov(cfg.fov_wide_deg.min(scene.fov_cap_deg), scene.aspect).min(span * 0.5);
+    let h_min = half_width_from_fov(cfg.fov_tight_deg, scene.aspect).min(h_max);
+    let bounds = Bounds {
+        h_min,
+        h_max,
+        lo: scene.view_yaw_min_deg,
+        hi: scene.view_yaw_max_deg,
+    };
+    let goals = clamp_goals(&grid.goal, &bounds);
+
+    let window = ((cfg.window_secs / dt).round() as usize).max(8);
+    let commit = ((cfg.commit_secs / dt).round() as usize).clamp(1, window);
+    let mut yaw = vec![0.0; n];
+    let mut half = vec![0.0; n];
+    let mut done = 0;
+    while done < n {
+        let k0 = done.saturating_sub(3);
+        let k1 = (done + window).min(n);
+        let pinned: Vec<(usize, f64, f64)> =
+            (k0..done).map(|k| (k - k0, yaw[k], half[k])).collect();
+        let (wy, wh) = solve_window(&grid, &goals, k0, k1, &pinned, &bounds, cfg)?;
+        let upto = if k1 < n { (done + commit).min(n) } else { n };
+        yaw[done..upto].copy_from_slice(&wy[done - k0..upto - k0]);
+        half[done..upto].copy_from_slice(&wh[done - k0..upto - k0]);
+        done = upto;
+    }
+    Ok(PlanSection {
+        start_secs: t0,
+        step_secs: dt,
+        yaw_deg: yaw,
+        half_width_deg: half,
+    })
+}
+
+struct Bounds {
+    h_min: f64,
+    h_max: f64,
+    lo: f64,
+    hi: f64,
+}
+
+/// A goal beyond the panorama is shown as far as the view can reach.
+fn clamp_goals(goal: &[Option<f64>], b: &Bounds) -> Vec<Option<f64>> {
+    goal.iter()
+        .map(|g| g.map(|g| g.clamp(b.lo + 0.5, b.hi - 0.5)))
+        .collect()
+}
+
+/// Sparse linear program `min q'x` with `rows x <= rhs` (and pinned
+/// equalities), assembled row by row.
+struct Lp {
+    nv: usize,
+    q: Vec<f64>,
+    eq: Vec<(Vec<(usize, f64)>, f64)>,
+    le: Vec<(Vec<(usize, f64)>, f64)>,
+}
+
+impl Lp {
+    fn var(&mut self, n: usize, cost: f64) -> usize {
+        let o = self.nv;
+        self.nv += n;
+        self.q.extend(std::iter::repeat_n(cost, n));
+        o
+    }
+
+    fn le(&mut self, terms: Vec<(usize, f64)>, rhs: f64) {
+        self.le.push((terms, rhs));
+    }
+
+    fn solve(&self, q: &[f64]) -> Result<Vec<f64>, PlanError> {
+        let (mut ri, mut ci, mut v, mut b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (r, (terms, rhs)) in self.eq.iter().chain(&self.le).enumerate() {
+            for &(c, x) in terms {
+                ri.push(r);
+                ci.push(c);
+                v.push(x);
+            }
+            b.push(*rhs);
+        }
+        let m = b.len();
+        let a = CscMatrix::new_from_triplets(m, self.nv, ri, ci, v);
+        let p = CscMatrix::zeros((self.nv, self.nv));
+        let mut cones = Vec::new();
+        if !self.eq.is_empty() {
+            cones.push(SupportedConeT::ZeroConeT(self.eq.len()));
+        }
+        cones.push(SupportedConeT::NonnegativeConeT(self.le.len()));
+        let settings = DefaultSettingsBuilder::default()
+            .verbose(false)
+            .build()
+            .map_err(|e| PlanError::Solver(format!("{e:?}")))?;
+        let mut solver = DefaultSolver::new(&p, q, &a, &b, &cones, settings)
+            .map_err(|e| PlanError::Solver(format!("{e:?}")))?;
+        solver.solve();
+        match solver.solution.status {
+            SolverStatus::Solved | SolverStatus::AlmostSolved => Ok(solver.solution.x.clone()),
+            s => Err(PlanError::Solver(format!("{s:?}"))),
+        }
+    }
+}
+
+/// Plan steps `k0..k1`, seeing only what is known before `k1`; `pinned`
+/// holds (local step, yaw, half-width) fixed for continuity.
+fn solve_window(
+    g: &Grid,
+    goals: &[Option<f64>],
+    k0: usize,
+    k1: usize,
+    pinned: &[(usize, f64, f64)],
+    b: &Bounds,
+    cfg: &PlannerConfig,
+) -> Result<(Vec<f64>, Vec<f64>), PlanError> {
+    let dt = cfg.step_secs;
+    let n = k1 - k0;
+    let mut lp = Lp {
+        nv: 0,
+        q: Vec::new(),
+        eq: Vec::new(),
+        le: Vec::new(),
+    };
+    let y = lp.var(n, 0.0);
+    let h = lp.var(n, cfg.tight_weight * dt);
+    // |difference| <= d for orders 1..3 of yaw and half-width.
+    const COEF: [&[f64]; 3] = [&[-1.0, 1.0], &[1.0, -2.0, 1.0], &[-1.0, 3.0, -3.0, 1.0]];
+    let mut diffs = [[0usize; 3]; 2];
+    for (which, (base, w)) in [(y, cfg.smooth_weights), (h, cfg.zoom_smooth_weights)]
+        .into_iter()
+        .enumerate()
+    {
+        for order in 0..3 {
+            let m = n.saturating_sub(order + 1);
+            let d = lp.var(m, w[order]);
+            diffs[which][order] = d;
+            for k in 0..m {
+                let terms: Vec<(usize, f64)> = COEF[order]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &c)| (base + k + j, c))
+                    .collect();
+                let neg: Vec<(usize, f64)> = terms.iter().map(|&(c, x)| (c, -x)).collect();
+                lp.le([terms, vec![(d + k, -1.0)]].concat(), 0.0);
+                lp.le([neg, vec![(d + k, -1.0)]].concat(), 0.0);
+            }
+        }
+    }
+    let vmax = cfg.max_pan_speed_deg_s * dt;
+    for k in 0..n.saturating_sub(1) {
+        lp.le(vec![(y + k + 1, 1.0), (y + k, -1.0)], vmax);
+        lp.le(vec![(y + k + 1, -1.0), (y + k, 1.0)], vmax);
+    }
+    for k in 0..n {
+        lp.le(vec![(y + k, -1.0), (h + k, 1.0)], -b.lo); // y - h >= lo
+        lp.le(vec![(y + k, 1.0), (h + k, 1.0)], b.hi); // y + h <= hi
+        lp.le(vec![(h + k, 1.0)], b.h_max);
+        lp.le(vec![(h + k, -1.0)], -b.h_min);
+    }
+    // Soft "keep [lo, hi] in view": y - h <= lo + s1, y + h >= hi - s2.
+    let cover = |lp: &mut Lp, k: usize, lo: Option<f64>, hi: Option<f64>, w: f64| {
+        if let Some(lo) = lo {
+            let s = lp.var(1, w * dt);
+            lp.le(vec![(y + k, 1.0), (h + k, -1.0), (s, -1.0)], lo);
+            lp.le(vec![(s, -1.0)], 0.0);
+        }
+        if let Some(hi) = hi {
+            let s = lp.var(1, w * dt);
+            lp.le(vec![(y + k, -1.0), (h + k, -1.0), (s, -1.0)], -hi);
+            lp.le(vec![(s, -1.0)], 0.0);
+        }
+    };
+    for k in 0..n {
+        let gk = k0 + k;
+        let visible = g.gap_end[gk] == usize::MAX || g.gap_end[gk] < k1;
+        if g.ball_w[gk] > 0.0 && visible {
+            let m = cfg.ball_margin_deg;
+            cover(
+                &mut lp,
+                k,
+                Some(g.ball[gk] - m),
+                Some(g.ball[gk] + m),
+                g.ball_w[gk],
+            );
+        }
+        if let Some((lo, hi)) = g.band[gk] {
+            let m = cfg.player_margin_deg;
+            cover(&mut lp, k, Some(lo - m), Some(hi + m), cfg.player_weight);
+        }
+        if let Some(goal) = goals[gk] {
+            if goal
+                >= g.ball
+                    .get(gk)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(goal)
+            {
+                cover(&mut lp, k, None, Some(goal), cfg.goal_weight);
+            } else {
+                cover(&mut lp, k, Some(goal), None, cfg.goal_weight);
+            }
+        }
+    }
+    for &(j, py, ph) in pinned {
+        lp.eq.push((vec![(y + j, 1.0)], py));
+        lp.eq.push((vec![(h + j, 1.0)], ph));
+    }
+
+    let mut q = lp.q.clone();
+    let mut x = lp.solve(&q)?;
+    // Reweighted L1 on speed: weight / (|speed| + eps) makes the speed
+    // cost about `still_weight * dt` per step spent moving at all.
+    let eps = cfg.still_speed_deg_s * dt;
+    for _ in 0..cfg.still_rounds {
+        if cfg.still_weight == 0.0 && cfg.zoom_still_weight == 0.0 {
+            break;
+        }
+        q.clone_from(&lp.q);
+        for (which, base, w) in [(0, y, cfg.still_weight), (1, h, cfg.zoom_still_weight)] {
+            let d = diffs[which][0];
+            for k in 0..n.saturating_sub(1) {
+                let speed = (x[base + k + 1] - x[base + k]).abs();
+                q[d + k] += w * dt / (speed + eps);
+            }
+        }
+        x = lp.solve(&q)?;
+    }
+    Ok((x[y..y + n].to_vec(), x[h..h + n].to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene() -> PlanScene {
+        PlanScene {
+            view_yaw_min_deg: -60.0,
+            view_yaw_max_deg: 80.0,
+            fov_cap_deg: 40.0,
+            aspect: 16.0 / 9.0,
+            goals_deg: vec![],
+        }
+    }
+
+    fn cfg() -> PlannerConfig {
+        PlannerConfig {
+            window_secs: 30.0,
+            commit_secs: 15.0,
+            ..Default::default()
+        }
+    }
+
+    /// Ball at `ball(t)` every 0.1 s for `secs`, with a player band ±10°.
+    fn samples(secs: f64, ball: impl Fn(f64) -> f64) -> Vec<PlanSample> {
+        (0..(secs * 10.0) as usize)
+            .map(|i| {
+                let t = i as f64 * 0.1;
+                let b = ball(t);
+                PlanSample {
+                    secs: 100.0 + t,
+                    ball_yaw_deg: Some(b),
+                    players_yaw_deg: Some((0..10).map(|p| b - 10.0 + 2.0 * p as f64).collect()),
+                }
+            })
+            .collect()
+    }
+
+    fn ball_in_view(plan: &CameraPlan, s: &[PlanSample]) -> f64 {
+        let inside = s
+            .iter()
+            .filter(|s| {
+                let (yaw, fov) = plan.at(s.secs).unwrap();
+                let half = half_width_from_fov(fov, plan.aspect);
+                (s.ball_yaw_deg.unwrap() - yaw).abs() <= half + 1e-6
+            })
+            .count();
+        inside as f64 / s.len() as f64
+    }
+
+    #[test]
+    fn holds_still_while_play_wanders_inside_the_view() {
+        // Play sways ±8° around 10°: a fixed view covers it all.
+        let s = samples(40.0, |t| 10.0 + 8.0 * (t * 0.4).sin());
+        let plan = plan_camera(&s, &scene(), &cfg()).unwrap();
+        let st = plan.stats();
+        assert!(ball_in_view(&plan, &s) > 0.99);
+        assert!(st.pan_travel_deg < 3.0, "camera should hold, panned {st:?}");
+    }
+
+    #[test]
+    fn moves_once_and_briefly_when_play_switches_sides() {
+        // Play at -30° for 20 s, then at +40° for 20 s.
+        let s = samples(40.0, |t| if t < 20.0 { -30.0 } else { 40.0 });
+        let plan = plan_camera(&s, &scene(), &cfg()).unwrap();
+        let st = plan.stats();
+        assert!(ball_in_view(&plan, &s) > 0.97, "{st:?}");
+        assert_eq!(st.moves, 1, "{st:?}");
+        assert!(st.moving_fraction < 0.2, "{st:?}");
+        // It plans ahead: the new play is in view as it starts.
+        let (yaw, fov) = plan.at(100.0 + 20.1).unwrap();
+        let half = half_width_from_fov(fov, plan.aspect);
+        assert!(
+            yaw + half >= 40.0,
+            "play at 40 not in view at the switch: {yaw} +- {half}"
+        );
+    }
+
+    #[test]
+    fn waits_at_the_edge_for_a_ball_beyond_the_panorama() {
+        let s = samples(20.0, |_| 95.0);
+        let plan = plan_camera(&s, &scene(), &cfg()).unwrap();
+        let (yaw, fov) = plan.at(110.0).unwrap();
+        let half = half_width_from_fov(fov, plan.aspect);
+        assert!(
+            (yaw + half - 80.0).abs() < 0.5,
+            "view edge {} not at 80",
+            yaw + half
+        );
+    }
+
+    #[test]
+    fn plans_sections_separately_across_a_gap() {
+        let mut s = samples(10.0, |_| -30.0);
+        s.extend(samples(10.0, |_| 40.0).into_iter().map(|mut p| {
+            p.secs += 60.0;
+            p
+        }));
+        let plan = plan_camera(&s, &scene(), &cfg()).unwrap();
+        assert_eq!(plan.sections.len(), 2);
+        // The second section starts already framed on its play (a cut).
+        let (yaw, _) = plan.at(160.0).unwrap();
+        assert!((yaw - 40.0).abs() < 25.0, "second section starts at {yaw}");
+        assert!(ball_in_view(&plan, &s) > 0.97);
+    }
+
+    #[test]
+    fn windowed_plan_is_continuous() {
+        let s = samples(70.0, |t| 30.0 * (t * 0.05).sin());
+        let plan = plan_camera(&s, &scene(), &cfg()).unwrap();
+        let sec = &plan.sections[0];
+        let max_step = sec
+            .yaw_deg
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            max_step <= 20.0 * 0.1 + 1e-6,
+            "jump of {max_step} between steps"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_settings() {
+        let bad = PlannerConfig {
+            fov_tight_deg: 50.0,
+            fov_wide_deg: 30.0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            plan_camera(&samples(1.0, |_| 0.0), &scene(), &bad),
+            Err(PlanError::Config(_))
+        ));
+        assert_eq!(
+            plan_camera(&[], &scene(), &PlannerConfig::default()),
+            Err(PlanError::NoSamples)
+        );
+    }
+
+    #[test]
+    fn fov_conversion_round_trips() {
+        let a = 16.0 / 9.0;
+        for fov in [20.0, 39.5, 58.0] {
+            let h = half_width_from_fov(fov, a);
+            assert!((fov_from_half_width(h, a) - fov).abs() < 1e-9);
+        }
+        assert!((half_width_from_fov(39.5, a) - 32.6).abs() < 0.2);
+    }
+}

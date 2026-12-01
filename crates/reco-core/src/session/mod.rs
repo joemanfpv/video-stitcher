@@ -107,6 +107,9 @@ pub struct StitchSession {
     /// When true, `process_frame_any` skips detection (the produce phase
     /// already ran it and stored the WorldState in the buffer).
     pub(crate) skip_detection: bool,
+    /// Source time (seconds) of the frame last pulled from the source,
+    /// when the source reports frame positions. Handed to the panner.
+    pub(crate) source_secs: Option<f64>,
     /// Number of lookahead frames (0 = disabled).
     pub(crate) lookahead_frames: usize,
     pub(crate) frame_count: u64,
@@ -260,6 +263,7 @@ impl StitchSession {
             lookahead_world_states: Vec::new(),
             last_world_state: crate::detect::tracker::WorldState::default(),
             skip_detection: false,
+            source_secs: None,
             lookahead_frames: 0,
             frame_count: 0,
             extra_encoders: Vec::new(),

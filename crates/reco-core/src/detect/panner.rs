@@ -36,6 +36,12 @@ pub struct PanContext<'a> {
     pub frame_index: u64,
     /// Elapsed milliseconds since the start of processing.
     pub timestamp_ms: f64,
+    /// Source time of this frame in seconds (its position in the input
+    /// video), when the source reports frame positions; `None` otherwise.
+    /// Unlike `frame_index` it does not restart at an export's start time
+    /// and skips with the source over cut parts, so a panner can key
+    /// precomputed data (a planned camera path) by it.
+    pub source_secs: Option<f64>,
     /// The viewport position the session reported on the *previous*
     /// frame (after clamping and smoothing), or the session default
     /// if this is the first call. Panners use this to compute
@@ -115,6 +121,9 @@ pub(crate) struct DispatchContext<'a> {
     pub frame_index: u64,
     /// Elapsed milliseconds since session start.
     pub timestamp_ms: f64,
+    /// Source time of the frame (seconds), handed to the panner via
+    /// [`PanContext`].
+    pub source_secs: Option<f64>,
     /// Short label used only for the >1-ball warning so log output
     /// still says which caller ran the dispatch.
     pub caller: &'static str,
@@ -208,6 +217,7 @@ pub(crate) fn dispatch(
     let pan_ctx = PanContext {
         frame_index: ctx.frame_index,
         timestamp_ms: ctx.timestamp_ms,
+        source_secs: ctx.source_secs,
         previous_position: *previous_panner_pose,
         calibration: ctx.calibration,
         coverage: ctx.coverage,
@@ -322,6 +332,7 @@ mod tests {
         let ctx = PanContext {
             frame_index: 0,
             timestamp_ms: 0.0,
+            source_secs: None,
             previous_position: ViewportPosition::default(),
             calibration: &cal,
             coverage: None,
@@ -340,6 +351,7 @@ mod tests {
         let ctx = PanContext {
             frame_index: 0,
             timestamp_ms: 0.0,
+            source_secs: None,
             previous_position: ViewportPosition::default(),
             calibration: &cal,
             coverage: None,

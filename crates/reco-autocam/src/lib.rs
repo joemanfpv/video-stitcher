@@ -52,7 +52,9 @@
 mod class_roles;
 pub mod crop_tracker;
 pub mod detections_cache;
+pub mod hindsight;
 pub mod panners;
+pub mod planner;
 mod roi_filter;
 mod static_spots;
 pub mod trackers;
@@ -85,6 +87,7 @@ pub use wgpu_detector::WgpuPreprocessingDetector;
 // because it wraps `Box<dyn UnifiedDetector>`.
 pub use tracking_mode::TrackingMode;
 
+use reco_core::detect::detector::CameraId;
 use std::io;
 use std::path::Path;
 
@@ -181,6 +184,15 @@ pub struct AutocamConfig {
     /// saved file instead of running the models (see
     /// [`detections_cache`]). `None`: run the models, save nothing.
     pub detections: Option<detections_cache::DetectionCache>,
+    /// With replayed detections, choose the ball's path over the whole
+    /// saved run in hindsight (see [`hindsight`]) instead of the live
+    /// tracker's frame-by-frame choice. Ignored without a replay.
+    pub ball_hindsight: bool,
+    /// Plan the whole camera path in advance from the replayed
+    /// detections (see [`planner`]) instead of the live field panner.
+    /// Needs replayed detections and field tracking; the ball is chosen
+    /// in hindsight (as with [`ball_hindsight`](Self::ball_hindsight)).
+    pub planned_camera: Option<planner::PlannerConfig>,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -238,11 +250,20 @@ impl AutocamConfig {
             player_confidence: DEFAULT_PLAYER_CONFIDENCE,
             static_spot_secs: DEFAULT_STATIC_SPOT_SECS,
             detections: None,
+            ball_hindsight: false,
+            planned_camera: None,
         }
     }
 
     /// Record to or replay from a detection cache (see
     /// [`detections`](Self::detections)).
+    /// Plan the camera path in advance with these settings (see
+    /// [`planned_camera`](Self::planned_camera)).
+    pub fn with_planned_camera(mut self, planner: planner::PlannerConfig) -> Self {
+        self.planned_camera = Some(planner);
+        self
+    }
+
     pub fn with_detections(mut self, cache: detections_cache::DetectionCache) -> Self {
         self.detections = Some(cache);
         self
@@ -622,6 +643,157 @@ fn with_crop_tracking(
 /// The field masks to filter with: `field_roi_changes` when given,
 /// else `field_roi` from the start. A mask only filters if at least one
 /// polygon has 3 or more points (a camera with fewer is not filtered).
+/// Replay `file` with the ball chosen in hindsight over the whole run
+/// (see [`hindsight`]): detections are mapped to panorama angles with the
+/// target's calibration, the best ball path is found, and only the ball
+/// on it is reported.
+fn hindsight_replay(
+    target: &impl reco_core::detect::DetectionTarget,
+    file: detections_cache::CacheFile,
+) -> (
+    detections_cache::Replay,
+    detections_cache::BallSteps,
+    Vec<Option<usize>>,
+) {
+    let map = panorama_map(target);
+    let t0 = std::time::Instant::now();
+    let steps = file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS);
+    let path = hindsight::choose_ball_path(&steps.steps, &hindsight::BallPathConfig::default());
+    let on_path = path.iter().filter(|p| p.is_some()).count();
+    let cands: usize = steps.steps.iter().map(|s| s.cands.len()).sum();
+    log::info!(
+        "Autocam: hindsight ball path - ball chosen on {on_path} of {} detection steps \
+         ({cands} candidates), {:.0} ms",
+        steps.steps.len(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    let replay = detections_cache::Replay::new(file).with_ball_path(
+        &steps,
+        &path,
+        vec![BALL_CLASS, BALL_OUTSIDE_CLASS],
+        BALL_CLASS,
+    );
+    (replay, steps, path)
+}
+
+/// Map a camera point (normalized) to panorama (yaw, pitch) radians with
+/// the target's calibration.
+fn panorama_map(
+    target: &impl reco_core::detect::DetectionTarget,
+) -> impl Fn(CameraId, f32, f32) -> Option<(f32, f32)> {
+    let calibration = target.pipeline().calibration().clone();
+    let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
+    let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
+        &calibration.layout,
+        aspect,
+    );
+    move |camera, x, y| {
+        reco_core::projection::camera_to_panorama(camera, x, y, &calibration, &scene)
+            .map(|p| (p.yaw, p.pitch))
+    }
+}
+
+/// What the planned camera needs: the chosen ball and the players per
+/// saved detection step, the goals and the held level pitch.
+struct PlanInputs {
+    samples: Vec<planner::PlanSample>,
+    goals_deg: Vec<f64>,
+    level_pitch_rad: f32,
+}
+
+/// Lay the hindsight ball path and the players out as planner samples;
+/// goals come from the field mask's ends, the level pitch from the config
+/// or the players' median height against the horizon.
+fn plan_inputs(
+    target: &impl reco_core::detect::DetectionTarget,
+    config: &AutocamConfig,
+    planner: &planner::PlannerConfig,
+    steps: &detections_cache::BallSteps,
+    path: &[Option<usize>],
+) -> PlanInputs {
+    let level = reco_core::lens::rig_correction::RigLevel::from_calibration(
+        target.pipeline().calibration(),
+    );
+    let mut pitches = Vec::new();
+    let samples = steps
+        .steps
+        .iter()
+        .zip(path)
+        .map(|(st, k)| {
+            pitches.extend(st.players.iter().map(|p| level.to_level(p.0, p.1).1));
+            planner::PlanSample {
+                secs: st.t,
+                ball_yaw_deg: k.map(|k| f64::from(st.cands[k].yaw).to_degrees()),
+                players_yaw_deg: (!st.players.is_empty()).then(|| {
+                    st.players
+                        .iter()
+                        .map(|p| f64::from(p.0).to_degrees())
+                        .collect()
+                }),
+            }
+        })
+        .collect();
+    let level_pitch_rad = match planner.pitch_deg {
+        Some(p) => {
+            log::info!("Planned camera: tilt held at {p:.1} deg against the horizon");
+            (p as f32).to_radians()
+        }
+        None if !pitches.is_empty() => {
+            pitches.sort_by(f32::total_cmp);
+            let bias = crate::panners::FieldPannerConfig::default().pitch_bias;
+            let p = pitches[pitches.len() / 2] + bias;
+            log::info!(
+                "Planned camera: tilt held at {:.1} deg against the horizon \
+                 (median player height + {:.1} deg)",
+                p.to_degrees(),
+                bias.to_degrees()
+            );
+            p
+        }
+        None => {
+            log::warn!("Planned camera: no players to set the pitch from; using 0 deg");
+            0.0
+        }
+    };
+    let goals_deg = field_end_yaws(target, config);
+    match goals_deg.as_slice() {
+        [a, b] => log::info!("Planned camera: field ends (goals) at {a:.0} and {b:.0} deg"),
+        _ => log::info!("Planned camera: no field mask, so no goal-ahead framing"),
+    }
+    PlanInputs {
+        samples,
+        goals_deg,
+        level_pitch_rad,
+    }
+}
+
+/// The yaws (degrees) of the field's two ends: the outermost corners of
+/// the first field mask, mapped into the panorama. Empty without a mask.
+fn field_end_yaws(
+    target: &impl reco_core::detect::DetectionTarget,
+    config: &AutocamConfig,
+) -> Vec<f64> {
+    let Some(change) = field_mask_schedule(config).into_iter().next() else {
+        return Vec::new();
+    };
+    let map = panorama_map(target);
+    let yaws: Vec<f64> = [
+        (CameraId::Left, &change.roi.left),
+        (CameraId::Right, &change.roi.right),
+    ]
+    .into_iter()
+    .flat_map(|(cam, pts)| pts.iter().map(move |p| (cam, p)))
+    .filter_map(|(cam, p)| map(cam, p[0] as f32, p[1] as f32))
+    .map(|(yaw, _)| f64::from(yaw).to_degrees())
+    .collect();
+    if yaws.len() < 2 {
+        return Vec::new();
+    }
+    let lo = yaws.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = yaws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    vec![lo, hi]
+}
+
 fn field_mask_schedule(config: &AutocamConfig) -> Vec<reco_core::calibration::FieldRoiChange> {
     let usable =
         |roi: &reco_core::calibration::FieldRoi| roi.left.len() >= 3 || roi.right.len() >= 3;
@@ -722,7 +894,14 @@ pub fn setup_autocam(
     let detection_interval = config.detection_interval.max(1);
     let player_conf = config.player_confidence;
 
+    if let Some(planner) = &config.planned_camera {
+        planner.validate()?;
+        if tracking_mode != TrackingMode::Field {
+            return Err("the planned camera needs field tracking".into());
+        }
+    }
     // Replay saved detections instead of loading and running the models.
+    let mut plan: Option<PlanInputs> = None;
     let replay = match config
         .detections
         .as_ref()
@@ -745,10 +924,24 @@ pub fn setup_autocam(
                 cache.path.display(),
                 file.frame_count()
             );
-            Some(detections_cache::Replay::new(file))
+            let replay = if let Some(planner) = &config.planned_camera {
+                let (replay, steps, path) = hindsight_replay(target, file);
+                plan = Some(plan_inputs(target, config, planner, &steps, &path));
+                replay
+            } else if config.ball_hindsight {
+                hindsight_replay(target, file).0
+            } else {
+                detections_cache::Replay::new(file)
+            };
+            Some(replay)
         }
         _ => None,
     };
+    if config.planned_camera.is_some() && plan.is_none() {
+        return Err("the planned camera needs saved detections to replay \
+                    (save them with one export, then use them in the next)"
+            .into());
+    }
 
     let has_model = !config.model_path.as_os_str().is_empty() && replay.is_none();
     let detector = match player_model {
@@ -826,6 +1019,7 @@ pub fn setup_autocam(
         }
     };
 
+    let hindsight_active = replay.is_some() && (config.ball_hindsight || plan.is_some());
     let mut has_players = detector
         .as_ref()
         .is_some_and(ClassRoleDetector::has_players);
@@ -929,8 +1123,15 @@ pub fn setup_autocam(
         let ball_id = BALL_CLASS;
         match tracking_mode {
             TrackingMode::Field => {
+                // The hindsight path already decided where the ball goes,
+                // including restarts far away: no jump limit on top.
+                let max_jump = if hindsight_active {
+                    std::f32::consts::PI
+                } else {
+                    0.8
+                };
                 let ball_tracker = crate::trackers::BallTracker::new(ball_id)
-                    .with_max_jump_rad(0.8)
+                    .with_max_jump_rad(max_jump)
                     .with_continuation_class(BALL_OUTSIDE_CLASS)
                     .with_coast(BALL_HOLD_SECS, BALL_HOLD_GATE_GROWTH, fps)
                     .with_outside_start(OUTSIDE_START_SECS, OUTSIDE_START_CONF, fps);
@@ -966,8 +1167,22 @@ pub fn setup_autocam(
                     fp_config.confidence_weighted,
                     fp_config.lock_pitch,
                 );
-                let field_panner = crate::panners::FieldPanner::with_config(fps, fp_config);
-                target.set_panner(Box::new(field_panner));
+                if let (Some(inputs), Some(planner)) = (plan, &config.planned_camera) {
+                    log::info!(
+                        "Tracking mode: planned camera ({} detection steps; planned on the \
+                         first frame)",
+                        inputs.samples.len()
+                    );
+                    target.set_panner(Box::new(crate::panners::PlannedPanner::new(
+                        inputs.samples,
+                        inputs.goals_deg,
+                        inputs.level_pitch_rad,
+                        planner.clone(),
+                    )));
+                } else {
+                    let field_panner = crate::panners::FieldPanner::with_config(fps, fp_config);
+                    target.set_panner(Box::new(field_panner));
+                }
             }
             TrackingMode::Ball => {
                 let ball_tracker = crate::trackers::BallTracker::new(ball_id)

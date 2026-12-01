@@ -59,6 +59,8 @@ impl super::StitchCore {
                 aspect: self.pipeline.viewport().aspect_ratio(),
                 frame_index: self.frame_count,
                 timestamp_ms,
+                // StitchCore has no source; StitchSession passes it.
+                source_secs: None,
                 caller: "StitchCore",
             },
         )

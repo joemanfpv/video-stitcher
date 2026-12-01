@@ -138,6 +138,7 @@ mod tests {
         PanContext {
             frame_index,
             timestamp_ms: frame_index as f64 * (1000.0 / 30.0),
+            source_secs: None,
             previous_position: ViewportPosition::default(),
             calibration: cal,
             coverage: None,

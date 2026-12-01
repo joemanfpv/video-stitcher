@@ -6,6 +6,7 @@
 //!
 //! - [`field`] - [`FieldPanner`], trimmed-robust player cluster with ball blend and dynamic FOV.
 //! - [`file_panner`] - [`FilePanner`], replays precomputed trajectory from CSV.
+//! - [`planned`] - [`PlannedPanner`], follows a camera path planned from saved detections.
 //! - [`sweep`] - [`SweepPanner`], deterministic debug pan.
 //!
 //! Lookahead is not a panner type: it is a loop concern (the buffered
@@ -14,8 +15,10 @@
 
 pub mod field;
 pub mod file_panner;
+pub mod planned;
 pub mod sweep;
 
 pub use field::{ClusterMode, FieldPanner, FieldPannerConfig, FramingMode, PRESET_NAMES};
 pub use file_panner::FilePanner;
+pub use planned::PlannedPanner;
 pub use sweep::SweepPanner;

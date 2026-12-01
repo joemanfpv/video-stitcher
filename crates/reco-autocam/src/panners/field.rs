@@ -232,8 +232,12 @@ pub struct FieldPannerConfig {
     ///
     /// [`locked_pitch_rad`]: Self::locked_pitch_rad
     pub lock_pitch: bool,
-    /// Tilt held when [`lock_pitch`](Self::lock_pitch) is set, in radians
-    /// (panorama frame; `0.0` = level). Ignored otherwise.
+    /// Tilt held when [`lock_pitch`](Self::lock_pitch) is set, in radians:
+    /// the panorama-frame pitch straight ahead (yaw 0). The lock holds
+    /// that height level against the horizon as the camera pans (see
+    /// [`RigLevel`](reco_core::lens::rig_correction::RigLevel)), so on a
+    /// tilted and rolled rig the panorama-frame pitch changes with yaw.
+    /// Ignored otherwise.
     pub locked_pitch_rad: f32,
     /// [`ClusterMode::MostInFrame`]: the window's width, degrees. Fixed
     /// rather than the current zoom: a window that shrank with the zoom
@@ -529,6 +533,9 @@ struct Cluster {
 /// players, with optional ball blending and dynamic FOV.
 pub struct FieldPanner {
     config: FieldPannerConfig,
+    /// Rig levelling for the pitch lock, built from the first frame's
+    /// calibration.
+    rig_level: Option<reco_core::lens::rig_correction::RigLevel>,
     yaw: f32,
     pitch: f32,
     current_fov: f32,
@@ -614,6 +621,7 @@ impl FieldPanner {
         let max_velocity = config.max_velocity_rad_per_sec / fps;
         Self {
             config,
+            rig_level: None,
             yaw: 0.0,
             pitch: 0.0,
             current_fov,
@@ -1383,7 +1391,11 @@ impl Panner for FieldPanner {
         if self.config.lock_pitch
             && let Some((ty, _)) = target
         {
-            target = Some((ty, self.config.locked_pitch_rad));
+            let level = *self.rig_level.get_or_insert_with(|| {
+                reco_core::lens::rig_correction::RigLevel::from_calibration(ctx.calibration)
+            });
+            let held = level.to_level(0.0, self.config.locked_pitch_rad).1;
+            target = Some((ty, level.world_pitch_for_level(ty, held)));
         }
 
         // Aim only where the camera can point. The session clamps the
@@ -2033,6 +2045,7 @@ mod tests {
         PanContext {
             frame_index,
             timestamp_ms: frame_index as f64 * (1000.0 / 30.0),
+            source_secs: None,
             previous_position: ViewportPosition::default(),
             calibration: cal,
             coverage: None,
@@ -2616,6 +2629,53 @@ mod tests {
             out.yaw > 0.2,
             "yaw should still track the cluster, got {}",
             out.yaw
+        );
+    }
+
+    #[test]
+    fn lock_pitch_holds_the_tilt_level_on_a_rolled_rig() {
+        // On a tilted and rolled rig the held tilt is level against the
+        // horizon: its panorama-frame pitch differs between play on the
+        // left and on the right, and is the same level pitch on both.
+        let mut cal = cal();
+        cal.rig_tilt = 0.195;
+        cal.rig_roll = -0.26;
+        let level = reco_core::lens::rig_correction::RigLevel::from_calibration(&cal);
+        let settle = |yaw: f32| {
+            let cfg = FieldPannerConfig {
+                lock_pitch: true,
+                locked_pitch_rad: 0.1,
+                dead_zone_rad: 0.0,
+                ball_weight: 0.0,
+                ..Default::default()
+            };
+            let mut p = FieldPanner::with_config(30.0, cfg);
+            let w = WorldState {
+                ball: None,
+                players: vec![
+                    player(yaw - 0.04, 0.2, 1),
+                    player(yaw, 0.2, 2),
+                    player(yaw + 0.04, 0.2, 3),
+                ],
+            };
+            let mut out = p.decide(&w, &ctx(0, &cal));
+            for i in 1..600 {
+                out = p.decide(&w, &ctx(i, &cal));
+            }
+            out
+        };
+        let (left, right) = (settle(0.5), settle(-0.5));
+        let held = level.to_level(0.0, 0.1).1;
+        for out in [left, right] {
+            let lp = level.to_level(out.yaw, out.pitch).1;
+            assert!(
+                (lp - held).abs() < 2e-3,
+                "level pitch {lp} vs held {held}: {out:?}"
+            );
+        }
+        assert!(
+            (left.pitch - right.pitch).abs() > 0.05,
+            "panorama pitch should differ left/right: {left:?} {right:?}"
         );
     }
 

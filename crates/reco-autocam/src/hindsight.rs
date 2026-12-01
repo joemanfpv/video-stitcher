@@ -1,0 +1,377 @@
+//! Hindsight ball path: choose the ball's path through a whole run of
+//! saved detections at once, instead of the frame-by-frame greedy
+//! choice the live ball tracker makes.
+//!
+//! Every ball detection (both cameras, mapped to panorama angles) at
+//! every detection step is a candidate. The chosen path is the
+//! highest-scoring sequence of candidates in time order, found by
+//! dynamic programming over the steps:
+//!
+//! - **Node score**: confidence above [`BallPathConfig::conf_offset`]
+//!   counts for the path, a weak detection barely; a detection that has
+//!   stayed in one place a long time counts against it
+//!   ([`still`](BallPathConfig::still_free_secs)), more so with no player
+//!   near (a spare ball by the line, an old ball after play resumed with
+//!   another).
+//! - **Moves**: between two candidates up to
+//!   [`max_gap_secs`](BallPathConfig::max_gap_secs) apart the ball may
+//!   move at most [`max_speed_rad_s`](BallPathConfig::max_speed_rad_s)
+//!   (plus [`jump_slack_rad`](BallPathConfig::jump_slack_rad)); anything
+//!   else needs a *restart* (the ball left view and came back somewhere
+//!   else, a throw-in, a new ball), which costs
+//!   [`restart_cost`](BallPathConfig::restart_cost).
+//! - **Gaps** between path steps cost
+//!   [`gap_cost_per_sec`](BallPathConfig::gap_cost_per_sec), so the path
+//!   prefers to stay with a ball it keeps seeing.
+//!
+//! The result is one chosen candidate (or none) per step.
+
+/// One ball detection at a step, in panorama angles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathCand {
+    /// Panorama yaw, radians.
+    pub yaw: f32,
+    /// Panorama pitch, radians.
+    pub pitch: f32,
+    /// Detection confidence.
+    pub conf: f32,
+    /// Outside the field mask (the continuation class).
+    pub outside: bool,
+}
+
+/// One detection step: its time, ball candidates and player positions.
+#[derive(Debug, Clone, Default)]
+pub struct PathStep {
+    /// Source time, seconds.
+    pub t: f64,
+    /// Ball candidates.
+    pub cands: Vec<PathCand>,
+    /// Player positions (yaw, pitch), radians, for the stationary rule.
+    pub players: Vec<(f32, f32)>,
+}
+
+/// Tuning for [`choose_ball_path`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BallPathConfig {
+    /// Confidence a detection needs before it adds to a path.
+    pub conf_offset: f32,
+    /// Fastest the ball may move between path steps, radians/second.
+    pub max_speed_rad_s: f32,
+    /// Allowance on top of the speed limit (detection jitter), radians.
+    pub jump_slack_rad: f32,
+    /// Longest gap a move may bridge; longer needs a restart, seconds.
+    pub max_gap_secs: f64,
+    /// Cost per second between path steps with no detection on the path.
+    pub gap_cost_per_sec: f32,
+    /// Cost of a restart: picking the ball up somewhere unrelated.
+    pub restart_cost: f32,
+    /// A detection seen in one place (within `still_radius_rad`) for up
+    /// to this long is not penalised, seconds (set pieces, a held ball).
+    pub still_free_secs: f64,
+    /// Radius within which repeated detections count as one place.
+    pub still_radius_rad: f32,
+    /// Penalty per second of stillness beyond `still_free_secs`.
+    pub still_cost_per_sec: f32,
+    /// A player within this distance halves the stillness penalty.
+    pub still_player_rad: f32,
+    /// Extra penalty factor for a still detection outside the field.
+    pub still_outside_factor: f32,
+}
+
+impl Default for BallPathConfig {
+    fn default() -> Self {
+        Self {
+            conf_offset: 0.10,
+            max_speed_rad_s: 60.0_f32.to_radians(),
+            jump_slack_rad: 3.0_f32.to_radians(),
+            max_gap_secs: 2.0,
+            gap_cost_per_sec: 0.5,
+            restart_cost: 1.5,
+            still_free_secs: 3.0,
+            still_radius_rad: 1.0_f32.to_radians(),
+            still_cost_per_sec: 0.15,
+            still_player_rad: 3.0_f32.to_radians(),
+            still_outside_factor: 2.0,
+        }
+    }
+}
+
+fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// How long the place of candidate `c` at step `i` stays occupied: the
+/// span of the run of steps around `i` that have a candidate within the
+/// still radius, allowing gaps of up to a second.
+fn still_secs(steps: &[PathStep], i: usize, c: &PathCand, r: f32) -> f64 {
+    let at = |j: usize| {
+        steps[j]
+            .cands
+            .iter()
+            .any(|d| dist((d.yaw, d.pitch), (c.yaw, c.pitch)) <= r)
+    };
+    let (mut first, mut last) = (steps[i].t, steps[i].t);
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        if steps[j].t < first - 1.0 {
+            break;
+        }
+        if at(j) {
+            first = steps[j].t;
+        }
+    }
+    let mut j = i;
+    while j + 1 < steps.len() {
+        j += 1;
+        if steps[j].t > last + 1.0 {
+            break;
+        }
+        if at(j) {
+            last = steps[j].t;
+        }
+    }
+    last - first
+}
+
+/// The ball path: for each step, the index of the chosen candidate or
+/// `None`. See the [module docs](self).
+pub fn choose_ball_path(steps: &[PathStep], cfg: &BallPathConfig) -> Vec<Option<usize>> {
+    // Flatten candidates into nodes in time order.
+    struct Node {
+        step: usize,
+        cand: usize,
+        t: f64,
+        pos: (f32, f32),
+        score: f32,
+    }
+    let mut nodes: Vec<Node> = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        for (k, c) in s.cands.iter().enumerate() {
+            let still = still_secs(steps, i, c, cfg.still_radius_rad);
+            let mut penalty =
+                (still - cfg.still_free_secs).max(0.0) as f32 * cfg.still_cost_per_sec;
+            if penalty > 0.0 {
+                let near = s
+                    .players
+                    .iter()
+                    .any(|&p| dist(p, (c.yaw, c.pitch)) <= cfg.still_player_rad);
+                if near {
+                    penalty *= 0.5;
+                }
+                if c.outside {
+                    penalty *= cfg.still_outside_factor;
+                }
+            }
+            nodes.push(Node {
+                step: i,
+                cand: k,
+                t: s.t,
+                pos: (c.yaw, c.pitch),
+                score: c.conf - cfg.conf_offset - penalty,
+            });
+        }
+    }
+    let mut out = vec![None; steps.len()];
+    if nodes.is_empty() {
+        return out;
+    }
+
+    // best[v]: best path score ending at v (gap costs measured from the
+    // start). Restarts use a running maximum of best[u] + gap * t_u over
+    // earlier steps, so they cost O(1) each.
+    let g = cfg.gap_cost_per_sec as f64;
+    let t0 = nodes[0].t;
+    let mut best = vec![f64::NEG_INFINITY; nodes.len()];
+    let mut prev: Vec<Option<usize>> = vec![None; nodes.len()];
+    let mut restart_best = f64::NEG_INFINITY; // max over finished steps of best[u] + g*t_u
+    let mut restart_arg: Option<usize> = None;
+    let mut window_start = 0;
+    let mut step_start = 0;
+    while step_start < nodes.len() {
+        // Nodes of this step: [step_start, step_end).
+        let mut step_end = step_start;
+        while step_end < nodes.len() && nodes[step_end].step == nodes[step_start].step {
+            step_end += 1;
+        }
+        // Earlier steps within the move window.
+        while nodes[window_start].t < nodes[step_start].t - cfg.max_gap_secs {
+            window_start += 1;
+        }
+        for v in step_start..step_end {
+            let (tv, pv) = (nodes[v].t, nodes[v].pos);
+            // Start fresh here: the time before is all gap.
+            let mut b = -(tv - t0) * g;
+            let mut arg = None;
+            // Restart after any earlier step.
+            if restart_arg.is_some() {
+                let r = restart_best - g * tv - cfg.restart_cost as f64;
+                if r > b {
+                    b = r;
+                    arg = restart_arg;
+                }
+            }
+            // A plausible move from a recent node.
+            for u in window_start..step_start {
+                let dt = tv - nodes[u].t;
+                let reach = cfg.max_speed_rad_s * dt as f32 + cfg.jump_slack_rad;
+                if dist(nodes[u].pos, pv) > reach {
+                    continue;
+                }
+                // One step apart costs nothing; longer gaps cost per second.
+                let step_dt = steps
+                    .get(nodes[u].step + 1)
+                    .map_or(dt, |s| s.t - nodes[u].t);
+                let cand = best[u] - (dt - step_dt).max(0.0) * g;
+                if cand > b {
+                    b = cand;
+                    arg = Some(u);
+                }
+            }
+            best[v] = b + nodes[v].score as f64;
+            prev[v] = arg;
+        }
+        // These nodes can now be restarted from by later steps.
+        for (u, n) in nodes.iter().enumerate().take(step_end).skip(step_start) {
+            let r = best[u] + g * n.t;
+            if r > restart_best {
+                restart_best = r;
+                restart_arg = Some(u);
+            }
+        }
+        step_start = step_end;
+    }
+
+    // End anywhere: the time after the last path node is gap.
+    let t_end = nodes.last().map_or(t0, |n| n.t);
+    let mut end = None;
+    let mut end_score = 0.0_f64.max(-(t_end - t0) * g); // the empty path
+    for (v, n) in nodes.iter().enumerate() {
+        let s = best[v] - (t_end - n.t) * g;
+        if s > end_score {
+            end_score = s;
+            end = Some(v);
+        }
+    }
+    let mut v = end;
+    while let Some(i) = v {
+        out[nodes[i].step] = Some(nodes[i].cand);
+        v = prev[i];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f64 = 2.0 / 30.0;
+
+    fn deg(d: f32) -> f32 {
+        d.to_radians()
+    }
+
+    fn cand(yaw_deg: f32, conf: f32) -> PathCand {
+        PathCand {
+            yaw: deg(yaw_deg),
+            pitch: 0.0,
+            conf,
+            outside: false,
+        }
+    }
+
+    /// `n` steps; `f(i)` gives each step's candidates.
+    fn steps(n: usize, f: impl Fn(usize) -> Vec<PathCand>) -> Vec<PathStep> {
+        (0..n)
+            .map(|i| PathStep {
+                t: i as f64 * DT,
+                cands: f(i),
+                players: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn chosen_yaw(s: &[PathStep], path: &[Option<usize>], i: usize) -> Option<f32> {
+        path[i].map(|k| s[i].cands[k].yaw.to_degrees())
+    }
+
+    #[test]
+    fn follows_a_moving_ball_through_weak_false_hits() {
+        // A ball moving 10 deg/s, with a weak hit far away now and then.
+        let s = steps(150, |i| {
+            let mut c = vec![cand(i as f32 * DT as f32 * 10.0, 0.6)];
+            if i % 10 == 5 {
+                c.push(cand(35.0, 0.16));
+            }
+            c
+        });
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        // Never on a false hit; a few steps may be skipped where the ball
+        // crosses the spot the false hits keep coming back to.
+        let mut covered = 0;
+        for i in 0..150 {
+            if let Some(y) = chosen_yaw(&s, &path, i) {
+                assert!(
+                    (y - i as f32 * DT as f32 * 10.0).abs() < 0.1,
+                    "step {i}: {y}"
+                );
+                covered += 1;
+            }
+        }
+        assert!(covered >= 140, "covered {covered} of 150");
+    }
+
+    #[test]
+    fn bridges_a_gap_where_the_ball_is_not_seen() {
+        let s = steps(120, |i| {
+            if (40..70).contains(&i) {
+                vec![] // two seconds unseen (keeper, crowd)
+            } else {
+                vec![cand(i as f32 * 0.2, 0.5)]
+            }
+        });
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        assert!(path[..40].iter().all(Option::is_some));
+        assert!(path[70..].iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn switches_to_the_new_ball_when_the_old_one_lies_still() {
+        // An old ball lies still at -30 deg the whole time (kicked out of
+        // play), detected well; from step 60 a new ball moves in play.
+        let s = steps(300, |i| {
+            let mut c = vec![PathCand {
+                outside: true,
+                ..cand(-30.0, 0.7)
+            }];
+            if i >= 60 {
+                c.push(cand(5.0 + (i - 60) as f32 * 0.3, 0.5));
+            }
+            c
+        });
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        // Once the new ball has been moving a while, the path is on it.
+        for i in 120..300 {
+            let y = chosen_yaw(&s, &path, i).expect("path on the moving ball");
+            assert!(y > 0.0, "step {i} still on the old ball: {y}");
+        }
+    }
+
+    #[test]
+    fn restarts_where_the_ball_comes_back_into_play() {
+        // The ball goes out on the left, is unseen for 6 s, and the
+        // throw-in comes back from 20 deg further along the line.
+        let s = steps(400, |i| {
+            if i < 100 {
+                vec![cand(i as f32 * 0.4, 0.6)]
+            } else if i < 190 {
+                vec![]
+            } else {
+                vec![cand(60.0 - (i - 190) as f32 * 0.3, 0.6)]
+            }
+        });
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        assert!(path[..100].iter().all(Option::is_some));
+        assert!(path[190..].iter().all(Option::is_some));
+    }
+}

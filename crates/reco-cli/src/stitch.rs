@@ -361,6 +361,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
                 None => base,
             }
         };
+        let planner_cfg = detection.planner_config(panner_cfg.as_ref())?;
         job = job.on_session(move |session, source| {
             let info = source.info();
             let mode = match mode_str.as_str() {
@@ -379,6 +380,9 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             );
             if let Some(ref cfg) = panner_cfg {
                 autocam_config.field_panner_config = Some(cfg.clone());
+            }
+            if let Some(ref cfg) = planner_cfg {
+                autocam_config = autocam_config.with_planned_camera(cfg.clone());
             }
             let autocam_config = autocam_config.with_field_roi_changes(field_masks.clone());
             let autocam_config = if let Some(roi) = field_roi.clone() {
