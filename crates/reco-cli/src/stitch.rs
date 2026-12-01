@@ -300,10 +300,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         let config = reco_core::stabilize::StabilizerConfig::from_field_roi(roi.as_ref());
         let setup = SwaySetup {
             config,
-            videos: vec![
-                std::path::PathBuf::from(args.left),
-                std::path::PathBuf::from(args.right),
-            ],
+            videos: vec![first_segment(args.left), first_segment(args.right)],
             calibration: sway_calibration,
             file: args.sway_file.map(std::path::PathBuf::from),
         };
@@ -398,10 +395,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
         let model_path = model_path.to_owned();
         let interval = args.detection_interval;
         let detection = args.detection.clone();
-        let videos = vec![
-            std::path::PathBuf::from(args.left),
-            std::path::PathBuf::from(args.right),
-        ];
+        let videos = vec![first_segment(args.left), first_segment(args.right)];
         let mode_str = args.tracking_mode.to_owned();
         let allow_fallback = args.allow_no_tracking;
         let tracking_failed = Arc::clone(&tracking_failed);
@@ -565,4 +559,24 @@ fn parse_quality(s: &str) -> reco_io::output::Quality {
         log::warn!("Unknown quality '{s}', defaulting to balanced");
         reco_io::output::Quality::Balanced
     })
+}
+
+/// The first file of an input (`a.mp4;b.mp4` chains segments): saved
+/// detections and sway are named by it, like the GUI does.
+fn first_segment(input: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(input.split(';').find(|p| !p.is_empty()).unwrap_or(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chained_inputs_are_named_by_their_first_segment() {
+        assert_eq!(
+            first_segment("d/a.mp4;d/b.mp4"),
+            std::path::PathBuf::from("d/a.mp4")
+        );
+        assert_eq!(first_segment("a.mp4"), std::path::PathBuf::from("a.mp4"));
+    }
 }

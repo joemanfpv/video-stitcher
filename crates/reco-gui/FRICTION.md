@@ -101,3 +101,15 @@ reasons. Resolved in reco-core with `FrameSource::frame_position()`
 uses) and `UnifiedDetector::set_frame_time()`, which the session calls
 before detecting on each frame. Sources that don't report a position
 (live cameras) leave detectors on their earliest setting.
+
+### N23. StitchJob has no analysis-only mode
+
+**Impact**: Low. The two-pass planned camera's first pass only needs the
+AI's detections and the tripod sway (both saved next to the left video),
+but a `StitchJob` always stitches and encodes. The GUI writes a
+throwaway 640x360 video to the temp folder and deletes it afterwards
+(see `export.rs`, `Pass::Analyze`); stitching and encoding at that size
+cost little next to the AI, but the pass still decodes, renders and
+encodes for nothing. A `StitchJob::analyze_only()` (decode, detect,
+measure sway; no render or encode) would remove the throwaway output and
+make pass 1 a little faster.

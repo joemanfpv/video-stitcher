@@ -245,7 +245,10 @@ pub fn choose_ball_path(steps: &[PathStep], cfg: &BallPathConfig) -> Vec<Option<
     // End anywhere: the time after the last path node is gap.
     let t_end = nodes.last().map_or(t0, |n| n.t);
     let mut end = None;
-    let mut end_score = 0.0_f64.max(-(t_end - t0) * g); // the empty path
+    // The empty path: all gap. Every path pays for the gaps from `t0`, so
+    // this must too - a run spanning a long time (saved detections from
+    // ranges far apart) would otherwise always prefer choosing no ball.
+    let mut end_score = -(t_end - t0) * g;
     for (v, n) in nodes.iter().enumerate() {
         let s = best[v] - (t_end - n.t) * g;
         if s > end_score {
@@ -319,6 +322,23 @@ mod tests {
             }
         }
         assert!(covered >= 140, "covered {covered} of 150");
+    }
+
+    #[test]
+    fn follows_the_ball_in_ranges_far_apart() {
+        // Saved detections from two exports 40 minutes apart.
+        let mut s = steps(100, |i| vec![cand(i as f32 * 0.1, 0.6)]);
+        s.extend(
+            steps(100, |i| vec![cand(20.0 - i as f32 * 0.1, 0.6)])
+                .into_iter()
+                .map(|mut st| {
+                    st.t += 2400.0;
+                    st
+                }),
+        );
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        let covered = path.iter().filter(|p| p.is_some()).count();
+        assert!(covered >= 195, "covered {covered} of 200");
     }
 
     #[test]

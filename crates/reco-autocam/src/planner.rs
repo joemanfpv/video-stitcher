@@ -101,8 +101,16 @@ pub struct PlannerConfig {
     /// How long the goal is kept in view after an attack is seen, seconds.
     pub goal_hold_secs: f64,
     /// Cost per degree per second of view half-width: higher = tighter
-    /// shots, more moving.
+    /// shots, more moving. Used when no
+    /// [`preferred_fov_deg`](Self::preferred_fov_deg) is set.
     pub tight_weight: f64,
+    /// The preferred view, vertical FOV in degrees (as framed by the user):
+    /// the plan stays at or tighter than this and only goes wider when it
+    /// would otherwise have to move (up to the widest zoom). `None`: the
+    /// plain [`tight_weight`](Self::tight_weight) preference.
+    pub preferred_fov_deg: Option<f64>,
+    /// Cost per degree per second wider than the preferred view.
+    pub preferred_weight: f64,
     /// Pan cost of speed, acceleration and jerk (per step differences).
     /// Higher acceleration/jerk costs = gentler moves.
     pub smooth_weights: [f64; 3],
@@ -158,6 +166,8 @@ impl Default for PlannerConfig {
             goal_near_deg: 35.0,
             goal_hold_secs: 2.0,
             tight_weight: 1.0,
+            preferred_fov_deg: None,
+            preferred_weight: 3.0,
             smooth_weights: [10.0, 20.0, 100.0],
             zoom_smooth_weights: [10.0, 20.0, 100.0],
             still_weight: 40.0,
@@ -228,6 +238,7 @@ impl PlannerConfig {
             ("goal_near_deg", self.goal_near_deg),
             ("goal_hold_secs", self.goal_hold_secs),
             ("tight_weight", self.tight_weight),
+            ("preferred_weight", self.preferred_weight),
             ("still_weight", self.still_weight),
             ("zoom_still_weight", self.zoom_still_weight),
             ("section_gap_secs", self.section_gap_secs),
@@ -235,6 +246,13 @@ impl PlannerConfig {
             nonneg(name, v)?;
         }
         pos("still_speed_deg_s", self.still_speed_deg_s)?;
+        if let Some(p) = self.preferred_fov_deg
+            && !(p.is_finite() && p > 0.0 && p < 170.0)
+        {
+            return Err(format!(
+                "planner preferred_fov_deg must be between 0 and 170, got {p}"
+            ));
+        }
         if let Some(p) = self.pitch_deg
             && !(p.is_finite() && p.abs() < 90.0)
         {
@@ -670,6 +688,9 @@ fn bounds_for(scene: &PlanScene, cfg: &PlannerConfig) -> Bounds {
         h_max,
         lo: scene.view_yaw_min_deg,
         hi: scene.view_yaw_max_deg,
+        h_pref: cfg
+            .preferred_fov_deg
+            .map(|f| half_width_from_fov(f, scene.aspect).clamp(h_min, h_max)),
     }
 }
 
@@ -803,11 +824,22 @@ impl RollingPlanner {
     }
 }
 
+/// With a preferred view: cost per degree per second of half-width below
+/// it, a slight lean to the tighter shot.
+///
+/// On the 11.8.26 test clip a preferred view of 36 deg (vertical) at the
+/// default [`PlannerConfig::preferred_weight`] plans like the plain
+/// [`PlannerConfig::tight_weight`] default (about 60 deg mean width, 9-10
+/// moves in 5 min).
+const PREFERRED_LEAN: f64 = 0.05;
+
 struct Bounds {
     h_min: f64,
     h_max: f64,
     lo: f64,
     hi: f64,
+    /// Preferred half-width (see [`PlannerConfig::preferred_fov_deg`]).
+    h_pref: Option<f64>,
 }
 
 /// A goal beyond the panorama is shown as far as the view can reach.
@@ -890,7 +922,20 @@ fn solve_window(
         le: Vec::new(),
     };
     let y = lp.var(n, 0.0);
-    let h = lp.var(n, cfg.tight_weight * dt);
+    // Zoom preference: a plain cost per degree of width, or (with a
+    // preferred view) the cost of each degree beyond it plus a slight
+    // lean to tighter so the zoom doesn't float below it.
+    let h = match b.h_pref {
+        None => lp.var(n, cfg.tight_weight * dt),
+        Some(_) => lp.var(n, PREFERRED_LEAN * dt),
+    };
+    if let Some(pref) = b.h_pref {
+        let over = lp.var(n, cfg.preferred_weight * dt);
+        for k in 0..n {
+            lp.le(vec![(h + k, 1.0), (over + k, -1.0)], pref); // h - over <= pref
+            lp.le(vec![(over + k, -1.0)], 0.0);
+        }
+    }
     // |difference| <= d for orders 1..3 of yaw and half-width.
     const COEF: [&[f64]; 3] = [&[-1.0, 1.0], &[1.0, -2.0, 1.0], &[-1.0, 3.0, -3.0, 1.0]];
     let mut diffs = [[0usize; 3]; 2];
@@ -1235,6 +1280,27 @@ mod tests {
             yaw - half <= -30.0,
             "restart ball left out: {yaw} +- {half}"
         );
+    }
+
+    #[test]
+    fn stays_at_the_preferred_view_unless_it_must_widen() {
+        // Play wanders over 30 deg around 10 deg: a preferred view of
+        // 24 deg vertical (about 41 deg wide) can't hold it without moving.
+        let s = samples(60.0, |t| 10.0 + 15.0 * (t * 0.3).sin());
+        let wide = PlannerConfig {
+            preferred_fov_deg: Some(34.0),
+            ..cfg()
+        };
+        let tight = PlannerConfig {
+            preferred_fov_deg: Some(24.0),
+            ..cfg()
+        };
+        let pw = plan_camera(&s, &scene(), &wide).unwrap().stats();
+        let pt = plan_camera(&s, &scene(), &tight).unwrap().stats();
+        assert!(pt.mean_width_deg < pw.mean_width_deg, "{pt:?} vs {pw:?}");
+        // Never far wider than preferred while it can hold the play.
+        let at_pref = half_width_from_fov(34.0, 16.0 / 9.0) * 2.0;
+        assert!(pw.mean_width_deg <= at_pref + 1.0, "{pw:?} vs {at_pref}");
     }
 
     #[test]

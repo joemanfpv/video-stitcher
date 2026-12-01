@@ -60,6 +60,7 @@ serde_json = "1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
 
 # DirectML EP (Windows-only, see reco-detect/src/ort_session.rs) needs the
 # `directml` cargo feature on `ort` compiled in, or it silently no-ops back

@@ -116,6 +116,10 @@ pub struct GuiSettings {
     /// Dark mode preference. Default true.
     #[serde(default = "default_dark_mode")]
     pub dark_mode: bool,
+
+    /// Planned camera mode, style and stabilization choices.
+    #[serde(default)]
+    pub planned: crate::export::PlannedUi,
 }
 
 fn default_dark_mode() -> bool {
@@ -186,6 +190,7 @@ impl Default for GuiSettings {
             telemetry_enabled: false,
             telemetry_client_id: None,
             dark_mode: true,
+            planned: crate::export::PlannedUi::default(),
         }
     }
 }

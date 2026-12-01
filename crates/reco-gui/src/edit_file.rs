@@ -26,9 +26,17 @@
 //!   "field_masks": [
 //!     { "start_secs": 0.0, "left": [[0.1, 0.9], ...], "right": [...] },
 //!     { "start_secs": 3000.0, "left": [...], "right": [...] }
-//!   ]
+//!   ],
+//!   "camera_framing": {
+//!     "tightest_fov_deg": 22.0, "preferred_fov_deg": 34.0,
+//!     "widest_fov_deg": 52.0, "pitch_deg": -3.5
+//!   }
 //! }
 //! ```
+//!
+//! `camera_framing` holds the planned camera's framing for this match
+//! (zoom limits, preferred view, tilt), set from the preview; each value
+//! is optional and falls back to a default when missing.
 //!
 //! `left_paths` / `right_paths` / `calibration_path` are relative to the
 //! file's folder (`/`-separated, absolute when on another drive) and are
@@ -57,6 +65,33 @@ pub struct CutEntry {
     pub start: f64,
     /// End of the cut, seconds.
     pub end: f64,
+}
+
+/// The planned camera's framing for a match, set from the preview's view
+/// ("use this view as the tightest / preferred / widest"). FOVs are
+/// vertical degrees; the tilt is the level pitch (against the horizon)
+/// of the view it was captured from. Missing values use defaults.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CameraFraming {
+    /// Most zoomed-in view allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tightest_fov_deg: Option<f64>,
+    /// The view the planner aims for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_fov_deg: Option<f64>,
+    /// Most zoomed-out view allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widest_fov_deg: Option<f64>,
+    /// Camera tilt, degrees against the horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_deg: Option<f64>,
+}
+
+impl CameraFraming {
+    /// True when nothing is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Contents of an `_edit.json` file.
@@ -94,6 +129,9 @@ pub struct EditFile {
     /// [`crate::field_masks`]). Empty: the calibration's mask applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub field_masks: Vec<reco_core::calibration::FieldRoiChange>,
+    /// The planned camera's framing for this match (see [`CameraFraming`]).
+    #[serde(default, skip_serializing_if = "CameraFraming::is_empty")]
+    pub camera_framing: CameraFraming,
 }
 
 impl EditFile {
@@ -103,6 +141,7 @@ impl EditFile {
     pub fn is_untrimmed(&self) -> bool {
         self.cuts.is_empty()
             && self.field_masks.is_empty()
+            && self.camera_framing.is_empty()
             && self.start_secs <= 0.0
             && self.end_secs >= self.duration_secs
     }
@@ -380,6 +419,7 @@ mod tests {
             calibration: Some("l_calibration.json".into()),
             calibration_path: None,
             field_masks: Vec::new(),
+            camera_framing: CameraFraming::default(),
             duration_secs: 100.0,
             start_secs: 5.0,
             end_secs: 95.0,

@@ -335,6 +335,9 @@ struct AppState {
     /// Field masks for the loaded match, sorted by start time; saved in
     /// the edit file. Empty: the calibration's `field_roi` applies.
     field_masks: Vec<reco_core::calibration::FieldRoiChange>,
+    /// The planned camera's framing for the loaded match (saved in the
+    /// edit file), set with the preview's "use this view as" buttons.
+    camera_framing: edit_file::CameraFraming,
     /// Clip time of the frame the ROI editor was opened on; the pasted
     /// mask applies from there.
     roi_edit_secs: Option<f64>,
@@ -563,6 +566,7 @@ impl AppState {
             roi_reload_pending: None,
             pending_reload: None,
             field_masks: Vec::new(),
+            camera_framing: edit_file::CameraFraming::default(),
             roi_edit_secs: None,
             shown_mask: None,
             toasts: ToastManager::default(),
@@ -3518,6 +3522,7 @@ fn main() -> anyhow::Result<()> {
                     .into(),
             );
             app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
+            apply_planned_ui(&app, &s.user_settings.planned);
             app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
             let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
             let ball_mode_conf = s.user_settings.ai_ball_mode_confidence.clamp(0.05, 0.95);
@@ -3578,6 +3583,63 @@ fn main() -> anyhow::Result<()> {
             let mut s = state_ref.borrow_mut();
             s.user_settings.ai_model_path = Some(path);
             s.user_settings.save();
+        }
+    });
+
+    // Planned camera framing from the preview's current view.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_use_view_as(move |kind| {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let fov = f64::from(s.pose.current_fov_deg());
+        // The tilt as rendered: the renderer's frame is the level one (see
+        // reco_core::lens::rig_correction::RigLevel).
+        let rig_tilt = s
+            .bridge
+            .as_ref()
+            .map_or(0.0, |b| b.renderer().pipeline().viewport().rig_tilt);
+        let pitch = f64::from(s.pose.render_pose(rig_tilt).pitch.to_degrees());
+        let what = match kind.as_str() {
+            "tightest" => {
+                s.camera_framing.tightest_fov_deg = Some(fov);
+                "tightest"
+            }
+            "widest" => {
+                s.camera_framing.widest_fov_deg = Some(fov);
+                "widest"
+            }
+            _ => {
+                s.camera_framing.preferred_fov_deg = Some(fov);
+                "preferred"
+            }
+        };
+        s.camera_framing.pitch_deg = Some(pitch);
+        log::info!("Framing: {what} view {fov:.1} deg, tilt {pitch:+.1} deg");
+        s.edit.dirty_since.set(Some(Instant::now()));
+        sync_framing(&s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_clear_framing(move || {
+        let mut s = state_ref.borrow_mut();
+        s.camera_framing = edit_file::CameraFraming::default();
+        s.edit.dirty_since.set(Some(Instant::now()));
+        if let Some(app) = app_weak.upgrade() {
+            sync_framing(&s, &app);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    app.on_apply_plan_style(move |style| {
+        if let Some(app) = app_weak.upgrade()
+            && let Some((steady, crisp)) = crate::export::PlannedUi::style_values(style.as_str())
+        {
+            app.set_export_plan_steady(steady);
+            app.set_export_plan_crisp(crisp);
         }
     });
 
@@ -3745,6 +3807,7 @@ fn main() -> anyhow::Result<()> {
             log::error!("Cannot start export without left/right/calibration");
             return;
         };
+        log_export_calibration(&cal, s.calibration_path.as_deref());
         let left = s
             .left_input
             .clone()
@@ -3794,7 +3857,7 @@ fn main() -> anyhow::Result<()> {
                     .join(", ")
             );
         }
-        let autocam = autocam_ui_config(&app, &s.field_masks);
+        let autocam = autocam_ui_config(&app, &s.field_masks, s.camera_framing);
         let replay_enabled = app.get_export_replay_enabled();
         let events_enabled = app.get_export_events_enabled();
         let events_path = if events_enabled {
@@ -3822,6 +3885,7 @@ fn main() -> anyhow::Result<()> {
             s.user_settings.ai_ball_mode_confidence = app.get_export_ball_confidence_ball();
         }
         s.user_settings.ai_player_confidence = autocam.player_confidence;
+        s.user_settings.planned = autocam.planned.clone();
         s.user_settings.save();
 
         // Reset cancel flag, start a fresh channel for completion.
@@ -4388,9 +4452,129 @@ fn export_range(app: &RecoApp) -> (f32, f32) {
 }
 
 /// Snapshot the export panel's AI settings (UI thread only).
+/// Log the calibration an export uses, and warn when it differs from the
+/// calibration file (edited in the GUI and not saved): the export uses the
+/// edited one.
+fn log_export_calibration(cal: &MatchCalibration, path: Option<&Path>) {
+    log::info!(
+        "Export calibration: {} - rig tilt {:.2} deg, roll {:.2} deg, left fx {:.1}, right fx {:.1},          sync offset {}",
+        path.map_or_else(|| "(none)".to_string(), |p| p.display().to_string()),
+        cal.rig_tilt.to_degrees(),
+        cal.rig_roll.to_degrees(),
+        cal.left.fx,
+        cal.right.fx,
+        cal.sync_offset
+    );
+    let Some(path) = path else {
+        return;
+    };
+    match MatchCalibration::from_file(path) {
+        Ok(on_disk) => {
+            let (a, b) = (
+                serde_json::to_value(&on_disk).unwrap_or_default(),
+                serde_json::to_value(cal).unwrap_or_default(),
+            );
+            if a != b {
+                let mut changed: Vec<String> = Vec::new();
+                if let (Some(a), Some(b)) = (a.as_object(), b.as_object()) {
+                    for (k, v) in b {
+                        if a.get(k) != Some(v) {
+                            changed.push(k.clone());
+                        }
+                    }
+                }
+                log::warn!(
+                    "Export calibration differs from {} (edited in the GUI, not saved): {}",
+                    path.display(),
+                    changed.join(", ")
+                );
+            }
+        }
+        Err(e) => log::warn!(
+            "Export calibration file {} can't be read: {e}",
+            path.display()
+        ),
+    }
+}
+
+/// The planned-camera choices in the export panel.
+fn planned_ui(app: &RecoApp) -> crate::export::PlannedUi {
+    crate::export::PlannedUi {
+        camera_mode: app.get_export_camera_mode().to_string(),
+        style: app.get_export_plan_style().to_string(),
+        steady: app.get_export_plan_steady(),
+        crisp: app.get_export_plan_crisp(),
+        light_lookahead_secs: app.get_export_light_lookahead_secs(),
+        stabilize: app.get_export_stabilize(),
+        goal_ahead: app.get_export_goal_ahead(),
+        ball_margin_deg: app.get_export_ball_margin_deg(),
+    }
+}
+
+/// Show remembered planned-camera choices in the export panel.
+fn apply_planned_ui(app: &RecoApp, p: &crate::export::PlannedUi) {
+    let mode = match p.camera_mode.as_str() {
+        "light" | "standard" => p.camera_mode.as_str(),
+        _ => "two_pass",
+    };
+    app.set_export_camera_mode(mode.into());
+    app.set_export_plan_style(p.style.as_str().into());
+    app.set_export_plan_steady(p.steady.clamp(0.0, 1.0));
+    app.set_export_plan_crisp(p.crisp.clamp(0.0, 1.0));
+    app.set_export_light_lookahead_secs(p.light_lookahead_secs.clamp(1.0, 20.0));
+    app.set_export_stabilize(p.stabilize);
+    app.set_export_goal_ahead(p.goal_ahead);
+    app.set_export_ball_margin_deg(p.ball_margin_deg.clamp(0.0, 15.0));
+}
+
+/// Show the match's planned-camera framing next to the preview and in the
+/// export panel.
+fn sync_framing(s: &AppState, app: &RecoApp) {
+    use crate::export::{DEFAULT_PREFERRED_FOV, DEFAULT_TIGHTEST_FOV, DEFAULT_WIDEST_FOV};
+    let f = &s.camera_framing;
+    let fov = |v: Option<f64>, d: f64| match v {
+        Some(v) => format!("{v:.0}\u{00B0}"),
+        None => format!("{d:.0}\u{00B0} (default)"),
+    };
+    let tilt = match f.pitch_deg {
+        Some(p) => format!("{p:+.1}\u{00B0}"),
+        None => "from the players".to_string(),
+    };
+    app.set_framing_summary(
+        format!(
+            "Tightest {}, preferred {}, widest {}; tilt {}",
+            fov(f.tightest_fov_deg, DEFAULT_TIGHTEST_FOV),
+            fov(f.preferred_fov_deg, DEFAULT_PREFERRED_FOV),
+            fov(f.widest_fov_deg, DEFAULT_WIDEST_FOV),
+            tilt
+        )
+        .into(),
+    );
+    app.set_framing_set(!f.is_empty());
+}
+
+/// Lookahead fit for the light planned camera, `(comfortable, risky)`
+/// seconds: its buffer holds ~1.5 decoded stereo frames (NV12) per frame of
+/// lookahead in system RAM on CPU-decoded exports (always on Windows, and
+/// with stabilization), on top of ~3 GB for the rest of the export.
+fn light_lookahead_ram_fit(width: u32, height: u32, fps: f64) -> (f32, f32) {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory() as f64;
+    let per_sec = f64::from(width) * f64::from(height) * 1.5 * 2.0 * fps.max(1.0) * 1.5;
+    if total <= 0.0 || per_sec <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let base = 3.0e9;
+    let green = ((0.6 * total - base) / per_sec).max(0.0);
+    let red = ((0.85 * total - base) / per_sec).max(green);
+    (green as f32, red as f32)
+}
+
 fn autocam_ui_config(
     app: &RecoApp,
     field_masks: &[reco_core::calibration::FieldRoiChange],
+    camera_framing: edit_file::CameraFraming,
 ) -> crate::export::AutocamUiConfig {
     crate::export::AutocamUiConfig {
         enabled: app.get_export_autocam_enabled(),
@@ -4419,6 +4603,8 @@ fn autocam_ui_config(
         fov_default: app.get_export_fov_default(),
         save_detections: app.get_export_save_detections(),
         rerun_ai: app.get_export_rerun_ai(),
+        planned: planned_ui(app),
+        camera_framing,
     }
 }
 
@@ -4427,7 +4613,7 @@ fn autocam_ui_config(
 fn refresh_detections_status(app: &RecoApp, s: &AppState) {
     #[cfg(feature = "autocam")]
     {
-        let ac = autocam_ui_config(app, &s.field_masks);
+        let ac = autocam_ui_config(app, &s.field_masks, s.camera_framing);
         let ready = ac.enabled && ac.tracking_mode != "sweep" && !ac.model_path.is_empty();
         let (Some(left), Some(right)) = (
             s.left_input.clone().or_else(|| {
@@ -4444,7 +4630,7 @@ fn refresh_detections_status(app: &RecoApp, s: &AppState) {
             app.set_export_detections_status("".into());
             return;
         };
-        if !ready || !ac.save_detections {
+        if !ready || !ac.uses_saved_detections() {
             app.set_export_detections_status("".into());
             return;
         }
@@ -4464,7 +4650,35 @@ fn refresh_detections_status(app: &RecoApp, s: &AppState) {
         );
         let fps = s.playback.fps() as f32;
         let choice = crate::detections::choose(&config, &left, &right, fps, &ranges, ac.rerun_ai);
-        app.set_export_detections_status(choice.text.into());
+        let text = if ac.planned.camera_mode == "two_pass" && ac.plan_mode().is_some() {
+            let sway_missing = ac.planned.stabilize
+                && s.calibration.as_ref().is_none_or(|cal| {
+                    crate::export::sway_file_covering(
+                        &left,
+                        &right,
+                        cal,
+                        &ac.field_masks,
+                        &ranges,
+                        f64::from(fps),
+                    )
+                    .is_none()
+                });
+            match (choice.replay, sway_missing) {
+                (true, false) => format!("{} Two passes: only the render pass runs.", choice.text),
+                (true, true) => format!(
+                    "{} Two passes: pass 1 only measures the tripod sway (no AI), pass 2 plans \
+                     the camera and renders.",
+                    choice.text
+                ),
+                (false, _) => format!(
+                    "{} Two passes: pass 1 runs the AI, pass 2 plans the camera and renders.",
+                    choice.text
+                ),
+            }
+        } else {
+            choice.text
+        };
+        app.set_export_detections_status(text.into());
     }
     #[cfg(not(feature = "autocam"))]
     let _ = (app, s);
@@ -4558,6 +4772,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
             })
             .collect(),
         field_masks: s.field_masks.clone(),
+        camera_framing: s.camera_framing,
     })
 }
 
@@ -4660,6 +4875,8 @@ fn restore_edit_file(s: &mut AppState, app: &RecoApp, source: Option<PathBuf>) {
                 s.field_masks
                     .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
                 sync_field_masks(s, app);
+                s.camera_framing = file.camera_framing;
+                sync_framing(s, app);
                 let restored = s.cuts.borrow().len();
                 let masks = s.field_masks.len();
                 log::info!(
@@ -5313,6 +5530,15 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
 
             if let Some(app) = app_weak.upgrade() {
                 app.set_files_loaded(true);
+                // Light planned camera: lookahead fit against system RAM.
+                if in_w > 0 && in_h > 0 {
+                    let (green, red) = light_lookahead_ram_fit(in_w, in_h, fps);
+                    app.set_light_lookahead_green_max(green);
+                    app.set_light_lookahead_red_min(red);
+                    log::info!(
+                        "Light lookahead RAM fit: comfortable <= {green:.0}s, risky >= {red:.0}s"
+                    );
+                }
                 // Lookahead VRAM risk thresholds for the export slider. The
                 // pool stores source-resolution frames (re-rendered into the
                 // export), so the ceiling scales with source resolution, not
@@ -5379,9 +5605,11 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     // Cuts are times in the old input; drop them too.
                     s.cuts.borrow_mut().clear();
                     sync_cuts(&app, &s.cuts.borrow());
-                    // Masks belong to the old footage too.
+                    // Masks and framing belong to the old footage too.
                     s.field_masks.clear();
                     sync_field_masks(&mut s, &app);
+                    s.camera_framing = edit_file::CameraFraming::default();
+                    sync_framing(&s, &app);
                     log::info!(
                         "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
                     );

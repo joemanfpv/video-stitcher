@@ -1000,6 +1000,25 @@ export component RecoApp inherits Window {
     // dead-zone assumes it is active to absorb its latency.
     in-out property <string> export-panner-preset: "broadcast";
     in-out property <float> export-lookahead-secs: 1.5;
+    // Planned camera (see export.rs PlannedUi): "two_pass", "light" or
+    // "standard"; style preset and its two sliders (0..1).
+    in-out property <string> export-camera-mode: "two_pass";
+    in-out property <string> export-plan-style: "balanced";
+    in-out property <float> export-plan-steady: 0.5;
+    in-out property <float> export-plan-crisp: 0.5;
+    in-out property <float> export-light-lookahead-secs: 10.0;
+    in-out property <bool> export-stabilize: true;
+    in-out property <bool> export-goal-ahead: true;
+    in-out property <float> export-ball-margin-deg: 6.0;
+    // Light-mode lookahead fit against system RAM (seconds).
+    in-out property <float> light-lookahead-green-max: 0;
+    in-out property <float> light-lookahead-red-min: 0;
+    // The match's planned-camera framing, as text, and whether any is set.
+    in-out property <string> framing-summary: "";
+    in-out property <bool> framing-set: false;
+    callback use-view-as(string);
+    callback clear-framing();
+    callback apply-plan-style(string);
     // Lookahead VRAM risk thresholds (seconds) for the export slider, set from
     // the engine's fit estimate once footage + GPU are known. green-max =
     // comfortable ceiling, red-min = hard ceiling that still fits VRAM.
@@ -1922,6 +1941,43 @@ export component RecoApp inherits Window {
                     if !root.lens-preview-active: Button {
                         text: "Reset View";
                         clicked => { root.reset-view(); }
+                    }
+
+                    // Planned camera framing for this match, from the view.
+                    if !root.lens-preview-active: VerticalLayout {
+                        spacing: 4px;
+                        LabelTip {
+                            text: "Export framing";
+                            tip: "For the planned camera: frame a shot here and use it as this match's tightest, preferred or widest view. The tilt of the view is kept too, held level as the camera pans. Saved with the match.";
+                        }
+                        Text {
+                            text: root.framing-summary;
+                            color: #ccc;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Button {
+                                text: "Tightest";
+                                enabled: root.files-loaded;
+                                clicked => { root.use-view-as("tightest"); }
+                            }
+                            Button {
+                                text: "Preferred";
+                                enabled: root.files-loaded;
+                                clicked => { root.use-view-as("preferred"); }
+                            }
+                            Button {
+                                text: "Widest";
+                                enabled: root.files-loaded;
+                                clicked => { root.use-view-as("widest"); }
+                            }
+                        }
+                        if root.framing-set: Button {
+                            text: "Clear framing";
+                            clicked => { root.clear-framing(); }
+                        }
                     }
 
                     if !root.lens-preview-active: Rectangle { height: 1px; background: root.border-subtle; }
@@ -3083,6 +3139,16 @@ export component RecoApp inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         CheckBox {
+                            text: "Stabilize tripod sway";
+                            checked <=> root.export-stabilize;
+                        }
+                        InfoTip { text: "Removes the wind wobble of the tripod, measured from the trees, fences and buildings above the far touchline (the field mask). The measured sway is saved next to the left video, so later exports reuse it. Frames are decoded on the CPU while it measures."; y: (parent.height - self.height) / 2; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        CheckBox {
                             text: "Record replay (for re-stitching later)";
                             checked <=> root.export-replay-enabled;
                         }
@@ -3100,7 +3166,18 @@ export component RecoApp inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
 
-                    if root.export-autocam-enabled: VerticalLayout {
+                    if root.export-autocam-enabled
+                        && root.export-tracking-mode == "field"
+                        && root.export-camera-mode == "two_pass"
+                        && root.export-detections-status != "": Text {
+                        text: root.export-detections-status;
+                        color: #ccc;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    if root.export-autocam-enabled
+                        && !(root.export-tracking-mode == "field" && root.export-camera-mode == "two_pass"): VerticalLayout {
                         spacing: 4px;
                         HorizontalLayout {
                             spacing: 6px;
@@ -3356,6 +3433,140 @@ export component RecoApp inherits Window {
                             }
                         }
 
+                        // Camera: planned (two passes / one pass) or the live
+                        // standard camera. Field tracking only.
+                        if root.export-tracking-mode == "field": VerticalLayout {
+                            spacing: 4px;
+                            LabelTip {
+                                text: "Camera";
+                                tip: "Planned, two passes (best): first the AI finds the ball and players (saved for later exports), then the whole camera path is planned - long holds, short moves - and rendered. Planned, one pass: plans during the export over the lookahead (about 10 s is nearly as good, uses more memory). Standard: the live camera that reacts frame by frame.";
+                            }
+                            ComboBox {
+                                model: ["Planned - two passes (best)", "Planned - one pass (light)", "Standard (live)"];
+                                current-index: root.export-camera-mode == "light" ? 1
+                                             : root.export-camera-mode == "standard" ? 2
+                                             : 0;
+                                selected(v) => {
+                                    root.export-camera-mode = ["two_pass", "light", "standard"][self.current-index];
+                                    root.refresh-detections-status();
+                                }
+                            }
+                        }
+
+                        // Planned camera: style, framing, lookahead (light).
+                        if root.export-tracking-mode == "field" && root.export-camera-mode != "standard": VerticalLayout {
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                LabelTip { text: "Style"; tip: "Calm: long holds and gentle moves. Balanced: the tested default. Close: follows the play more, with crisper moves. Moving a slider below makes it Custom."; }
+                                ComboBox {
+                                    model: ["calm", "balanced", "close", "custom"];
+                                    current-index: root.export-plan-style == "calm" ? 0
+                                                 : root.export-plan-style == "close" ? 2
+                                                 : root.export-plan-style == "custom" ? 3
+                                                 : 1;
+                                    selected(v) => {
+                                        root.export-plan-style = v;
+                                        root.apply-plan-style(v);
+                                    }
+                                }
+                            }
+
+                            HorizontalBox {
+                                spacing: 10px;
+                                padding: 0;
+                                NumericSlider {
+                                    label: "Steadiness";
+                                    tip: "Higher: longer holds and short, decisive moves (shots get a little wider). Lower: follows the play more closely and moves more often.";
+                                    minimum: 0.0;
+                                    maximum: 1.0;
+                                    decimals: 2;
+                                    steppers: false;
+                                    value <=> root.export-plan-steady;
+                                    changed(v) => { root.export-plan-style = "custom"; }
+                                }
+                                NumericSlider {
+                                    label: "Crispness";
+                                    tip: "Higher: moves start and stop quickly. Lower: gentle, eased moves.";
+                                    minimum: 0.0;
+                                    maximum: 1.0;
+                                    decimals: 2;
+                                    steppers: false;
+                                    value <=> root.export-plan-crisp;
+                                    changed(v) => { root.export-plan-style = "custom"; }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                LabelTip {
+                                    text: "Framing";
+                                    tip: "Zoom limits, preferred view and tilt for this match. Set them beside the preview (Camera > Export framing): frame a shot and press Tightest, Preferred or Widest.";
+                                }
+                                Text {
+                                    text: root.framing-summary;
+                                    color: #ccc;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            if root.export-camera-mode == "light": VramRiskSlider {
+                                label: "Lookahead";
+                                tip: "How far ahead the camera plans during the export. About 10 s plans nearly as well as two passes. Longer uses more memory (system RAM); the label shows whether it fits.";
+                                minimum: 3.0;
+                                maximum: 20.0;
+                                value <=> root.export-light-lookahead-secs;
+                                suffix: "s";
+                                green-max: root.light-lookahead-green-max;
+                                red-min: root.light-lookahead-red-min;
+                                risk-active: root.light-lookahead-red-min > 0;
+                            }
+
+                            plan-advanced := SectionHeader {
+                                title: "Advanced camera";
+                                expanded: false;
+                            }
+                            if plan-advanced.expanded: VerticalLayout {
+                                spacing: 8px;
+                                HorizontalBox {
+                                    spacing: 10px;
+                                    padding: 0;
+                                    NumericSlider {
+                                        label: "Max pan speed";
+                                        tip: "The fastest the camera may turn, in degrees per second.";
+                                        minimum: 3.0;
+                                        maximum: 45.0;
+                                        value <=> root.export-max-pan-speed-deg;
+                                        suffix: "\u{00B0}/s";
+                                        decimals: 0;
+                                    }
+                                    NumericSlider {
+                                        label: "Ball margin";
+                                        tip: "How far inside the frame edge the ball should stay, in degrees.";
+                                        minimum: 0.0;
+                                        maximum: 15.0;
+                                        value <=> root.export-ball-margin-deg;
+                                        suffix: "\u{00B0}";
+                                        decimals: 0;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    CheckBox {
+                                        text: "Show the goal on fast attacks";
+                                        checked <=> root.export-goal-ahead;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+
+                        // Standard camera settings (or ball / sweep tracking).
+                        if root.export-tracking-mode != "field" || root.export-camera-mode == "standard": VerticalLayout {
+                        spacing: 8px;
+
                         // Style preset: sets the controls below; tweak after.
                         VerticalLayout {
                             spacing: 4px;
@@ -3526,6 +3737,7 @@ export component RecoApp inherits Window {
                                 }
                             }
                         }
+                        }  // standard camera settings
                     }
 
                 }

@@ -1,7 +1,17 @@
 //! Export worker thread.
 //!
-//! Runs a [`StitchJob`](reco_io::StitchJob) on a background thread,
+//! Runs [`StitchJob`](reco_io::StitchJob)s on a background thread,
 //! pumping progress back to the Slint UI via `invoke_from_event_loop`.
+//!
+//! Three camera modes (see [`PlannedUi::camera_mode`]):
+//!
+//! - **two_pass** (planned camera, best): pass 1 runs the AI and saves its
+//!   detections (and the tripod sway) next to the left video; pass 2 plans
+//!   the whole camera path from them and renders. Pass 1 is skipped when
+//!   the saved detections (and sway) already cover the export.
+//! - **light** (planned camera, one pass): plans during the export over
+//!   the lookahead buffer.
+//! - **standard**: the live field panner.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use reco_core::calibration::MatchCalibration;
+use serde::{Deserialize, Serialize};
 
 use crate::RecoApp;
+use crate::edit_file::CameraFraming;
 
 /// Result published by the export thread.
 #[derive(Debug)]
@@ -21,6 +33,113 @@ pub enum ExportOutcome {
     Cancelled,
     /// Export failed with the structured error.
     Failed(reco_io::stitch_job::StitchError),
+}
+
+/// Planned-camera and stabilization settings from the export panel,
+/// remembered with the GUI settings. (One serializable struct, so export
+/// profiles can store it with the rest later.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlannedUi {
+    /// `"two_pass"` (planned, best), `"light"` (planned, one pass) or
+    /// `"standard"` (live panner).
+    pub camera_mode: String,
+    /// `"calm"`, `"balanced"`, `"close"` or `"custom"` (sliders moved).
+    pub style: String,
+    /// Steady (1) vs following (0): how strongly the camera prefers to
+    /// hold still.
+    pub steady: f32,
+    /// Crisp (1) vs gentle (0) moves.
+    pub crisp: f32,
+    /// Lookahead for the light mode, seconds.
+    pub light_lookahead_secs: f32,
+    /// Cancel tripod sway (needs CPU decoding).
+    pub stabilize: bool,
+    /// Bring the goal into view on fast attacks.
+    pub goal_ahead: bool,
+    /// How far inside the frame edge the ball should stay, degrees.
+    pub ball_margin_deg: f32,
+}
+
+impl Default for PlannedUi {
+    fn default() -> Self {
+        Self {
+            camera_mode: "two_pass".into(),
+            style: "balanced".into(),
+            steady: 0.5,
+            crisp: 0.5,
+            light_lookahead_secs: 10.0,
+            stabilize: true,
+            goal_ahead: true,
+            ball_margin_deg: 6.0,
+        }
+    }
+}
+
+/// Default framing when a match has none: vertical FOVs, degrees.
+pub const DEFAULT_TIGHTEST_FOV: f64 = 22.0;
+/// See [`DEFAULT_TIGHTEST_FOV`].
+pub const DEFAULT_PREFERRED_FOV: f64 = 36.0;
+/// See [`DEFAULT_TIGHTEST_FOV`].
+pub const DEFAULT_WIDEST_FOV: f64 = 58.0;
+
+impl PlannedUi {
+    /// The (steady, crisp) values of a style preset.
+    pub fn style_values(style: &str) -> Option<(f32, f32)> {
+        match style {
+            "calm" => Some((0.75, 0.4)),
+            "balanced" => Some((0.5, 0.5)),
+            "close" => Some((0.35, 0.6)),
+            _ => None,
+        }
+    }
+
+    /// Whether the planned camera is chosen.
+    pub fn planned(&self) -> bool {
+        self.camera_mode == "two_pass" || self.camera_mode == "light"
+    }
+
+    /// Planner settings for these choices and a match's framing.
+    #[cfg(feature = "autocam")]
+    pub fn planner_config(
+        &self,
+        framing: &CameraFraming,
+        max_pan_speed_deg: f32,
+    ) -> reco_autocam::planner::PlannerConfig {
+        let tight = framing.tightest_fov_deg.unwrap_or(DEFAULT_TIGHTEST_FOV);
+        let wide = framing
+            .widest_fov_deg
+            .unwrap_or(DEFAULT_WIDEST_FOV)
+            .max(tight);
+        let preferred = framing
+            .preferred_fov_deg
+            .unwrap_or(DEFAULT_PREFERRED_FOV)
+            .clamp(tight, wide);
+        // Steady 0.5 = the tested defaults (moving cost 40 pan, 10 zoom);
+        // each end is 4x stronger / weaker. Crisp 0.5 = the default
+        // easing; gentle eases ~3x longer, crisp ~3x shorter.
+        let steady = f64::from(self.steady.clamp(0.0, 1.0));
+        let crisp = f64::from(self.crisp.clamp(0.0, 1.0));
+        let still = 40.0 * 4f64.powf(2.0 * steady - 1.0);
+        let ease = 3f64.powf(1.0 - 2.0 * crisp);
+        let mut cfg = reco_autocam::planner::PlannerConfig {
+            fov_tight_deg: tight,
+            fov_wide_deg: wide,
+            preferred_fov_deg: Some(preferred),
+            pitch_deg: framing.pitch_deg,
+            max_pan_speed_deg_s: f64::from(max_pan_speed_deg.max(1.0)),
+            ball_margin_deg: f64::from(self.ball_margin_deg.max(0.0)),
+            still_weight: still,
+            zoom_still_weight: still / 4.0,
+            ..Default::default()
+        };
+        cfg.smooth_weights = [10.0, 20.0 * ease, 100.0 * ease * ease.sqrt()];
+        cfg.zoom_smooth_weights = cfg.smooth_weights;
+        if !self.goal_ahead {
+            cfg.goal_weight = 0.0;
+        }
+        cfg
+    }
 }
 
 /// Autocam + panner settings captured from the GUI export panel.
@@ -59,7 +178,7 @@ pub struct AutocamUiConfig {
     pub player_confidence: f32,
     /// Field masks for this match (empty: the calibration's mask).
     pub field_masks: Vec<reco_core::calibration::FieldRoiChange>,
-    /// Lookahead buffer depth in seconds (0 = off).
+    /// Lookahead buffer depth in seconds (0 = off), standard camera.
     pub lookahead_secs: f64,
     /// Preset name used as the config base; visible knobs overlay it.
     pub preset: String,
@@ -89,6 +208,36 @@ pub struct AutocamUiConfig {
     pub save_detections: bool,
     /// Run the AI even when saved detections fit.
     pub rerun_ai: bool,
+    /// Planned camera mode, style and stabilization.
+    pub planned: PlannedUi,
+    /// The match's framing for the planned camera.
+    pub camera_framing: CameraFraming,
+}
+
+impl AutocamUiConfig {
+    /// The planned camera mode in effect: only with field tracking and a
+    /// model; `None` for the standard camera.
+    #[cfg(feature = "autocam")]
+    pub fn plan_mode(&self) -> Option<reco_autocam::planner::PlanMode> {
+        if !self.enabled || self.tracking_mode != "field" || self.model_path.is_empty() {
+            return None;
+        }
+        match self.planned.camera_mode.as_str() {
+            "two_pass" => Some(reco_autocam::planner::PlanMode::Full),
+            "light" => Some(reco_autocam::planner::PlanMode::Light),
+            _ => None,
+        }
+    }
+
+    /// Whether detections are saved/reused: always for the two-pass
+    /// camera, otherwise as chosen.
+    pub fn uses_saved_detections(&self) -> bool {
+        self.save_detections || (self.planned.camera_mode == "two_pass" && self.planned())
+    }
+
+    fn planned(&self) -> bool {
+        self.enabled && self.tracking_mode == "field" && self.planned.planned()
+    }
 }
 
 /// The reco-autocam config for these export settings (panner tuning
@@ -147,12 +296,32 @@ pub fn autocam_config(
         config = config.with_ball_crop_model(&ac.ball_crop_model_path);
     }
     config.field_panner_config = Some(panner_cfg);
+    if let Some(plan_mode) = ac.plan_mode() {
+        config = config.with_planned_camera(
+            ac.planned.planner_config(
+                &ac.camera_framing,
+                ac.max_pan_speed_rad_per_sec.to_degrees(),
+            ),
+            plan_mode,
+        );
+    }
     if let Some(roi) = field_roi {
         config = config.with_field_roi(roi.clone());
     }
     // The match's own masks (changing during the video) take
     // precedence over the calibration's single mask.
     config.with_field_roi_changes(ac.field_masks.clone())
+}
+
+/// The sway file for a left input: `<first left file stem>_sway.jsonl`
+/// beside the detections and the edit file.
+pub fn sway_path_for(left: &reco_io::stitch_job::InputPath) -> PathBuf {
+    let first = left.first_path();
+    let stem = first
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "reco".into());
+    first.with_file_name(format!("{stem}_sway.jsonl"))
 }
 
 /// Telemetry sink that forwards snapshots to the Slint UI thread.
@@ -190,7 +359,47 @@ impl reco_core::telemetry::TelemetrySink for ExportTelemetrySink {
     }
 }
 
-/// Run a StitchJob on the worker thread.
+/// What one export pass does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pass {
+    /// The only pass (standard or light camera).
+    Single,
+    /// Two-pass pass 1: gather what pass 2 needs - run the AI and save its
+    /// detections (`ai`), and/or measure and save the tripod sway; the
+    /// video it writes is thrown away.
+    Analyze {
+        /// Run the AI (the saved detections don't cover the export).
+        ai: bool,
+    },
+    /// Two-pass pass 2: plan from the saved detections and render.
+    Render,
+}
+
+/// Everything a pass needs (shared by both passes of a two-pass export).
+struct ExportParams<'a> {
+    left: reco_io::stitch_job::InputPath,
+    right: reco_io::stitch_job::InputPath,
+    cal: MatchCalibration,
+    output: PathBuf,
+    stream_url: Option<String>,
+    replay_enabled: bool,
+    events_path: Option<PathBuf>,
+    width: u32,
+    height: u32,
+    codec_str: String,
+    quality_str: String,
+    blend: f32,
+    start_secs: f32,
+    end_secs: f32,
+    keep_segments: Option<Vec<(f32, f32)>>,
+    autocam: AutocamUiConfig,
+    app_weak: slint::Weak<RecoApp>,
+    interrupted: &'a AtomicBool,
+    last_progress_at: Arc<Mutex<Option<Instant>>>,
+}
+
+/// Run an export on the worker thread (one or two passes, see the module
+/// docs).
 #[allow(clippy::too_many_arguments)]
 pub fn run_export(
     left: reco_io::stitch_job::InputPath,
@@ -213,20 +422,179 @@ pub fn run_export(
     interrupted: &AtomicBool,
     last_progress_at: Arc<Mutex<Option<Instant>>>,
 ) -> ExportOutcome {
+    let params = ExportParams {
+        left,
+        right,
+        cal,
+        output,
+        stream_url,
+        replay_enabled,
+        events_path,
+        width,
+        height,
+        codec_str,
+        quality_str,
+        blend,
+        start_secs,
+        end_secs,
+        keep_segments,
+        autocam,
+        app_weak,
+        interrupted,
+        last_progress_at,
+    };
+
+    #[cfg(feature = "autocam")]
+    if params.autocam.plan_mode() == Some(reco_autocam::planner::PlanMode::Full) {
+        let (need_ai, need_sway) = analysis_needed(&params);
+        if need_ai || need_sway {
+            match run_pass(&params, Pass::Analyze { ai: need_ai }) {
+                ExportOutcome::Ok(..) => {}
+                other => return other,
+            }
+        } else {
+            log::info!("Export: saved detections (and sway) cover this export; pass 1 skipped");
+        }
+        return run_pass(&params, Pass::Render);
+    }
+    run_pass(&params, Pass::Single)
+}
+
+/// The export's ranges in source seconds (the window minus the cuts).
+fn ranges(p: &ExportParams<'_>) -> Vec<(f32, f32)> {
+    p.keep_segments
+        .clone()
+        .unwrap_or_else(|| vec![(p.start_secs, p.end_secs)])
+}
+
+/// Source frame rate of the left input (30 when unknown).
+fn source_fps(left: &reco_io::stitch_job::InputPath) -> f64 {
+    reco_io::adapters::FfmpegFileSource::frame_rate(left.first_path())
+        .map(|(n, d)| if d != 0 { n as f64 / d as f64 } else { 30.0 })
+        .unwrap_or(30.0)
+}
+
+/// What the stabilizer measures with: search slots from the match's
+/// first field mask (else the calibration's), and the settings a sway
+/// file must match.
+pub fn stabilizer_setup(
+    left: &reco_io::stitch_job::InputPath,
+    right: &reco_io::stitch_job::InputPath,
+    cal: &MatchCalibration,
+    field_masks: &[reco_core::calibration::FieldRoiChange],
+    fps: f64,
+) -> (
+    reco_core::stabilize::StabilizerConfig,
+    reco_core::stabilize::SwaySettings,
+) {
+    let roi = field_masks
+        .first()
+        .map(|c| c.roi.clone())
+        .or_else(|| cal.field_roi.clone());
+    let config = reco_core::stabilize::StabilizerConfig::from_field_roi(roi.as_ref());
+    let videos = vec![
+        left.first_path().to_path_buf(),
+        right.first_path().to_path_buf(),
+    ];
+    let settings = reco_core::stabilize::SwaySettings::new(&videos, cal, &config, fps);
+    (config, settings)
+}
+
+/// Frames of slack at each end of a range: an export starting at a time
+/// can land a frame either side of it, like the detections (see
+/// [`crate::detections`]).
+const SWAY_EDGE_FRAMES: u64 = 2;
+
+/// The saved sway beside `left`, when it matches these settings and
+/// covers every range (source seconds) of an export.
+pub fn sway_file_covering(
+    left: &reco_io::stitch_job::InputPath,
+    right: &reco_io::stitch_job::InputPath,
+    cal: &MatchCalibration,
+    field_masks: &[reco_core::calibration::FieldRoiChange],
+    ranges: &[(f32, f32)],
+    fps: f64,
+) -> Option<reco_core::stabilize::SwayFile> {
+    let (_, settings) = stabilizer_setup(left, right, cal, field_masks, fps);
+    let path = sway_path_for(left);
+    let file = match reco_core::stabilize::SwayFile::read(&path, &settings) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::info!("Saved sway {} not used: {e}", path.display());
+            }
+            return None;
+        }
+    };
+    let frame = |s: f32| (f64::from(s.max(0.0)) * fps).round() as u64;
+    ranges
+        .iter()
+        .filter(|(a, b)| b > a)
+        .all(|&(a, b)| {
+            let (from, to) = (
+                frame(a) + SWAY_EDGE_FRAMES,
+                frame(b).saturating_sub(1 + SWAY_EDGE_FRAMES),
+            );
+            file.covers(from, to.max(from))
+        })
+        .then_some(file)
+}
+
+/// [`sway_file_covering`] for an export.
+fn saved_sway_covering(p: &ExportParams<'_>, fps: f64) -> Option<reco_core::stabilize::SwayFile> {
+    sway_file_covering(
+        &p.left,
+        &p.right,
+        &p.cal,
+        &p.autocam.field_masks,
+        &ranges(p),
+        fps,
+    )
+}
+
+/// What a two-pass export's pass 1 must do: `(run the AI, measure the
+/// sway)` - the saved detections, or (with stabilization) the saved
+/// sway, don't cover the export.
+#[cfg(feature = "autocam")]
+fn analysis_needed(p: &ExportParams<'_>) -> (bool, bool) {
+    let fps = source_fps(&p.left);
+    let config = autocam_config(&p.autocam, false, p.cal.field_roi.as_ref());
+    let choice = crate::detections::choose(
+        &config,
+        &p.left,
+        &p.right,
+        fps as f32,
+        &ranges(p),
+        p.autocam.rerun_ai,
+    );
+    log::info!("Export (two passes): {}", choice.text);
+    let need_sway = p.autocam.planned.stabilize && saved_sway_covering(p, fps).is_none();
+    if need_sway {
+        log::info!("Export (two passes): no saved tripod sway for this export yet");
+    }
+    (!choice.replay, need_sway)
+}
+
+/// Run one pass of an export.
+fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
     use reco_io::output::{Codec, Quality};
 
-    let codec: Codec = codec_str.parse().unwrap_or_default();
-    let quality: Quality = quality_str.parse().unwrap_or_default();
-    // Inputs and ranges for the detection cache decision (the originals
-    // move into the job below).
+    let codec: Codec = p.codec_str.parse().unwrap_or_default();
+    let quality: Quality = p.quality_str.parse().unwrap_or_default();
+    let autocam = &p.autocam;
+    let app_weak = &p.app_weak;
+    let (left, right) = (&p.left, &p.right);
+    let (start_secs, end_secs) = (p.start_secs, p.end_secs);
+    // Two-pass stages say which pass they are.
+    let stage = match pass {
+        Pass::Single => "",
+        Pass::Analyze { ai: true } => "Pass 1 of 2 (finding ball and players): ",
+        Pass::Analyze { ai: false } => "Pass 1 of 2 (measuring tripod sway): ",
+        Pass::Render => "Pass 2 of 2 (rendering): ",
+    };
+    // Inputs and ranges for the detection cache decision.
     #[cfg(feature = "autocam")]
-    let cache_inputs = (
-        left.clone(),
-        right.clone(),
-        keep_segments
-            .clone()
-            .unwrap_or_else(|| vec![(start_secs, end_secs)]),
-    );
+    let cache_inputs = (left.clone(), right.clone(), ranges(p));
 
     #[cfg(feature = "autocam")]
     if autocam.enabled && autocam.tracking_mode != "sweep" && !autocam.model_path.is_empty() {
@@ -251,7 +619,7 @@ pub fn run_export(
     }
 
     #[cfg(feature = "autocam")]
-    let field_roi = cal.field_roi.clone();
+    let field_roi = p.cal.field_roi.clone();
 
     let post_status = |text: String| {
         let weak = app_weak.clone();
@@ -262,13 +630,11 @@ pub fn run_export(
         });
     };
 
-    post_status("Probing source...".into());
+    post_status(format!("{stage}Probing source..."));
 
     use reco_core::source::FrameSource;
-    let fps = reco_io::adapters::FfmpegFileSource::frame_rate(left.first_path())
-        .map(|(n, d)| if d != 0 { n as f64 / d as f64 } else { 30.0 })
-        .unwrap_or(30.0);
-    if let Ok(source) = reco_io::adapters::FfmpegFileSource::open_from_inputs(&left, &right, 0)
+    let fps = source_fps(left);
+    if let Ok(source) = reco_io::adapters::FfmpegFileSource::open_from_inputs(left, right, 0)
         && let Some(full_total) = source.total_frames()
     {
         let start_frames = if start_secs > 0.0 {
@@ -281,7 +647,7 @@ pub fn run_export(
         } else {
             full_total
         };
-        let range_total = match keep_segments {
+        let range_total = match p.keep_segments {
             // Same per-bound rounding as StitchJob's frame ranges.
             Some(ref segments) => segments
                 .iter()
@@ -296,20 +662,34 @@ pub fn run_export(
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
                 app.set_export_frames_total(range_total as i32);
+                app.set_export_frames_done(0);
+                app.set_export_progress(0.0);
             }
         });
     }
 
-    post_status("Opening encoder and decoders...".into());
+    post_status(format!("{stage}Opening encoder and decoders..."));
+
+    // Pass 1's video is only a by-product: a small throwaway file (see
+    // FRICTION.md: StitchJob has no analysis-only mode).
+    let throwaway = std::env::temp_dir().join(format!("reco_pass1_{}.mp4", std::process::id()));
+    let (output, width, height) = match pass {
+        Pass::Analyze { .. } => (throwaway.clone(), 640, 360),
+        _ => (p.output.clone(), p.width, p.height),
+    };
 
     let progress_weak = app_weak.clone();
     let progress_start = Instant::now();
-    let progress_last_at = Arc::clone(&last_progress_at);
-    let effective_output = stream_url
-        .as_ref()
-        .filter(|u| !u.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| output.clone());
+    let progress_last_at = Arc::clone(&p.last_progress_at);
+    let effective_output = match pass {
+        Pass::Analyze { .. } => output.clone(),
+        _ => p
+            .stream_url
+            .as_ref()
+            .filter(|u| !u.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| output.clone()),
+    };
     let format = reco_io::output::Format::for_output(&effective_output.to_string_lossy());
     if format.is_streaming() {
         log::info!("Streaming to {}", effective_output.display());
@@ -318,16 +698,16 @@ pub fn run_export(
     let mut job = reco_io::StitchJob::with_calibration(
         left.clone(),
         right.clone(),
-        cal,
+        p.cal.clone(),
         effective_output.clone(),
     )
     .codec(codec)
     .quality(quality)
     .format(format)
     .resolution(width, height)
-    .blend_width(blend)
-    .on_progress(move |p: &reco_core::session::types::FrameProgress| {
-        let frames = p.frames_completed;
+    .blend_width(p.blend)
+    .on_progress(move |pr: &reco_core::session::types::FrameProgress| {
+        let frames = pr.frames_completed;
         let elapsed = progress_start.elapsed().as_secs_f64();
         let fps = if elapsed > 0.0 {
             frames as f64 / elapsed
@@ -352,17 +732,19 @@ pub fn run_export(
                 } else {
                     String::new()
                 };
-                app.set_export_status_text(format!("Frame {frames} ({fps:.0} fps){eta}").into());
+                app.set_export_status_text(
+                    format!("{stage}Frame {frames} ({fps:.0} fps){eta}").into(),
+                );
             }
         });
     });
 
-    if let Some(segments) = keep_segments {
+    if let Some(segments) = p.keep_segments.clone() {
         // Start/end window minus the timeline cuts.
         if let Some(&(first, _)) = segments.first()
             && first > 0.0
         {
-            post_status(format!("Seeking to {first:.0}s..."));
+            post_status(format!("{stage}Seeking to {first:.0}s..."));
         }
         job = job.segments(
             segments
@@ -374,7 +756,7 @@ pub fn run_export(
         if start_secs > 0.0 {
             let skip_frames = (start_secs as f64 * fps) as u64;
             post_status(format!(
-                "Seeking to {start_secs:.0}s (skipping ~{skip_frames} frames)..."
+                "{stage}Seeking to {start_secs:.0}s (skipping ~{skip_frames} frames)..."
             ));
             job = job.start_time(start_secs as f64);
         }
@@ -383,13 +765,15 @@ pub fn run_export(
         }
     }
 
-    if replay_enabled {
+    if p.replay_enabled && !matches!(pass, Pass::Analyze { .. }) {
         let replay_path = effective_output.with_extension("replay.mkv");
         log::info!("Replay recording: {}", replay_path.display());
         job = job.with_replay_recording(&replay_path);
     }
 
-    if let Some(ref ep) = events_path {
+    if let Some(ref ep) = p.events_path
+        && !matches!(pass, Pass::Analyze { .. })
+    {
         log::info!("Pipeline events: {}", ep.display());
         job = job.events(ep);
     }
@@ -399,7 +783,7 @@ pub fn run_export(
         let weak = finalizing_weak;
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
-                app.set_export_status_text("Finalizing output file...".into());
+                app.set_export_status_text(format!("{stage}Finalizing output file...").into());
             }
         });
     });
@@ -410,34 +794,100 @@ pub fn run_export(
         session.telemetry_mut().set_sink(Box::new(sink), 30);
     });
 
-    // Lookahead buffers N future frames so the panner can centered-smooth
-    // its pose stream. It is the dominant quality lever for AI panning, so
-    // the GUI defaults it on; the baked dead_zone_rad assumes it is active.
+    // Tripod sway: replay the saved sway when it covers this export (it
+    // does in two-pass pass 2), else measure it on CPU-decoded frames and
+    // save it beside the left video.
     #[cfg(feature = "autocam")]
-    if autocam.enabled && autocam.lookahead_secs > 0.0 {
-        job = job.lookahead(autocam.lookahead_secs);
+    let sway_corrections = if autocam.planned.stabilize {
+        let (config, settings) = stabilizer_setup(left, right, &p.cal, &autocam.field_masks, fps);
+        let path = sway_path_for(left);
+        match saved_sway_covering(p, fps) {
+            Some(file) => {
+                log::info!("Export: replaying saved sway from {}", path.display());
+                let corrections = file.corrections(&config);
+                let shared = Arc::new(corrections.clone());
+                job = job.on_session(move |session, source| {
+                    session.set_saved_sway(corrections.clone(), source.info().fps);
+                });
+                Some(shared)
+            }
+            None => {
+                log::info!(
+                    "Export: measuring tripod sway, saving it to {}",
+                    path.display()
+                );
+                job = job.force_cpu_decode();
+                job = job.on_session(move |session, source| {
+                    session.set_stabilizer(
+                        config.clone(),
+                        source.info().fps,
+                        Some(reco_core::stabilize::SwaySave {
+                            path: path.clone(),
+                            settings: settings.clone(),
+                        }),
+                    );
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Lookahead: the light planned camera plans over it; the standard
+    // camera centred-smooths its poses with it. Pass 1 and pass 2 of a
+    // two-pass export need none.
+    #[cfg(feature = "autocam")]
+    {
+        let lookahead = match (pass, autocam.plan_mode()) {
+            (Pass::Single, Some(reco_autocam::planner::PlanMode::Light)) => {
+                f64::from(autocam.planned.light_lookahead_secs)
+            }
+            (Pass::Single, None) => autocam.lookahead_secs,
+            _ => 0.0,
+        };
+        if autocam.enabled && lookahead > 0.0 {
+            job = job.lookahead(lookahead);
+        }
     }
 
+    // A pass 1 that only measures the sway runs no AI.
     #[cfg(feature = "autocam")]
-    if autocam.enabled && !autocam.model_path.is_empty() {
-        let ac = autocam.clone();
+    if autocam.enabled
+        && !autocam.model_path.is_empty()
+        && !matches!(pass, Pass::Analyze { ai: false })
+    {
+        let mut ac = autocam.clone();
+        if matches!(pass, Pass::Analyze { .. }) {
+            // Pass 1 only gathers detections: no planning.
+            ac.planned.camera_mode = "standard".into();
+        }
+        let save = ac.uses_saved_detections();
+        let force_record = matches!(pass, Pass::Analyze { .. });
+        // Pass 2 plans from what pass 1 just saved: never re-run the AI.
+        let rerun = ac.rerun_ai && pass != Pass::Render;
         let status_weak = app_weak.clone();
         job = job.on_session(move |session, source| {
             let info = source.info();
             let is_10bit =
                 source.gpu_pixel_format() == reco_core::render::renderer::GpuPixelFormat::P010;
             let mut autocam_config = autocam_config(&ac, is_10bit, field_roi.as_ref());
+            autocam_config.sway_corrections = sway_corrections.clone();
             let mut cache_note = "";
-            if ac.save_detections {
+            if save {
                 let (left, right, ranges) = &cache_inputs;
-                let choice = crate::detections::choose(
+                let mut choice = crate::detections::choose(
                     &autocam_config,
                     left,
                     right,
                     info.fps as f32,
                     ranges,
-                    ac.rerun_ai,
+                    rerun || force_record,
                 );
+                if force_record {
+                    choice.cache.mode = reco_autocam::detections_cache::CacheMode::Record;
+                    choice.replay = false;
+                }
                 log::info!("Export: {}", choice.text);
                 cache_note = if choice.replay {
                     " (saved detections, AI skipped)"
@@ -453,7 +903,7 @@ pub fn run_export(
                 source.is_gpu_resident(),
             );
             let banner: String = match result {
-                Ok(true) => format!("AI tracking: active{cache_note}"),
+                Ok(true) => format!("{stage}AI tracking: active{cache_note}"),
                 Ok(false) => {
                     "AI tracking unavailable - build with --features tensorrt, or use CPU decode"
                         .into()
@@ -481,16 +931,62 @@ pub fn run_export(
         log::warn!("AI tracking enabled but no model selected; exporting WITHOUT tracking");
     }
     #[cfg(not(feature = "autocam"))]
-    let _ = &autocam;
+    let _ = (&autocam, &stabilizer_setup, &saved_sway_covering);
 
-    match job.run(interrupted) {
-        Ok(r) => ExportOutcome::Ok(r.frames_processed, output),
+    let result = job.run(p.interrupted);
+    if matches!(pass, Pass::Analyze { .. }) {
+        let _ = std::fs::remove_file(&throwaway);
+    }
+    match result {
+        Ok(r) => ExportOutcome::Ok(r.frames_processed, p.output.clone()),
         Err(e) => {
-            if interrupted.load(Ordering::Relaxed) {
+            if p.interrupted.load(Ordering::Relaxed) {
                 ExportOutcome::Cancelled
             } else {
                 ExportOutcome::Failed(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn style_presets_and_defaults() {
+        let d = PlannedUi::default();
+        assert_eq!(d.camera_mode, "two_pass");
+        assert!(d.stabilize && d.planned());
+        assert_eq!(PlannedUi::style_values("balanced"), Some((0.5, 0.5)));
+        assert_eq!(PlannedUi::style_values("custom"), None);
+    }
+
+    #[cfg(feature = "autocam")]
+    #[test]
+    fn balanced_planner_matches_the_tested_defaults() {
+        let cfg = PlannedUi::default().planner_config(&CameraFraming::default(), 20.0);
+        let def = reco_autocam::planner::PlannerConfig::default();
+        assert!((cfg.still_weight - def.still_weight).abs() < 1e-9);
+        assert!((cfg.zoom_still_weight - def.zoom_still_weight).abs() < 1e-9);
+        assert!((cfg.smooth_weights[1] - def.smooth_weights[1]).abs() < 1e-9);
+        assert!((cfg.smooth_weights[2] - def.smooth_weights[2]).abs() < 1e-9);
+        assert_eq!(cfg.preferred_fov_deg, Some(DEFAULT_PREFERRED_FOV));
+        assert!(cfg.validate().is_ok());
+        // A framing narrower than the default preferred view clamps it.
+        let framing = CameraFraming {
+            tightest_fov_deg: Some(20.0),
+            widest_fov_deg: Some(30.0),
+            ..Default::default()
+        };
+        let cfg = PlannedUi::default().planner_config(&framing, 20.0);
+        assert_eq!(cfg.preferred_fov_deg, Some(30.0));
+        // Steadier = a higher moving cost.
+        let steady = PlannedUi {
+            steady: 1.0,
+            ..Default::default()
+        }
+        .planner_config(&CameraFraming::default(), 20.0);
+        assert!(steady.still_weight > def.still_weight * 3.9);
     }
 }

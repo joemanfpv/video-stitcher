@@ -527,7 +527,10 @@ pub struct SwayEntry {
 pub struct SwaySettings {
     /// The videos (left, right): file name, size and modification time.
     pub videos: Vec<String>,
-    /// The calibration, as JSON (patch geometry depends on it).
+    /// The calibration, as JSON with numbers rounded to 6 significant
+    /// digits and without the field mask (patch geometry depends on it,
+    /// but not on rounding noise: a GUI round-trips rig angles through
+    /// `f32`). The search area is recorded in [`search`](Self::search).
     pub calibration: serde_json::Value,
     /// The search slots and exclusions, as text.
     pub search: String,
@@ -562,11 +565,40 @@ impl SwaySettings {
         };
         Self {
             videos: videos.iter().map(stamp).collect(),
-            calibration: serde_json::to_value(calibration).unwrap_or_default(),
+            calibration: calibration_fingerprint(calibration),
             search: format!("{:?} / {:?}", config.search, config.exclude),
             fps: (fps * 1000.0).round() / 1000.0,
         }
     }
+}
+
+/// A calibration as compared by [`SwaySettings`]: JSON, numbers rounded
+/// to 6 significant digits, field mask left out.
+fn calibration_fingerprint(calibration: &MatchCalibration) -> serde_json::Value {
+    fn round(v: serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Number(n) => match n.as_f64() {
+                Some(f) if n.is_f64() => format!("{f:.5e}")
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map_or(serde_json::Value::Number(n), serde_json::Value::Number),
+                _ => serde_json::Value::Number(n),
+            },
+            serde_json::Value::Array(a) => {
+                serde_json::Value::Array(a.into_iter().map(round).collect())
+            }
+            serde_json::Value::Object(o) => {
+                serde_json::Value::Object(o.into_iter().map(|(k, v)| (k, round(v))).collect())
+            }
+            other => other,
+        }
+    }
+    let mut v = serde_json::to_value(calibration).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("field_roi");
+    }
+    round(v)
 }
 
 const SWAY_FORMAT: &str = "reco-sway";
@@ -1112,8 +1144,15 @@ impl SwayStabilizer {
     }
 
     /// Take new references at the current shifts (lighting changes).
+    /// Patches not found this frame carry a predicted shift that can lie
+    /// outside the search margin; they keep their old reference.
     fn refresh<'a>(&mut self, luma: &impl Fn(CameraId) -> Luma<'a>) {
-        for p in self.patches.iter_mut().filter(|p| !p.disabled) {
+        let lim = MARGIN as f32 - 1.0;
+        for p in self
+            .patches
+            .iter_mut()
+            .filter(|p| !p.disabled && p.shift.0.abs() <= lim && p.shift.1.abs() <= lim)
+        {
             let img = luma(p.cam);
             let rw = PATCH_W + 2 * MARGIN;
             let region = img.region(
@@ -1294,6 +1333,8 @@ pub struct BackgroundStabilizer {
     dims: [(usize, usize); 2],
     worker: Option<std::thread::JoinHandle<()>>,
     no_luma_warned: bool,
+    /// The worker ended early (it panicked); later frames get no correction.
+    stopped: bool,
     /// Export-loop time spent copying rows and waiting for results.
     copy_time: std::time::Duration,
     wait_time: std::time::Duration,
@@ -1348,6 +1389,7 @@ impl BackgroundStabilizer {
             ],
             worker,
             no_luma_warned: false,
+            stopped: false,
             copy_time: std::time::Duration::ZERO,
             wait_time: std::time::Duration::ZERO,
         }
@@ -1386,9 +1428,25 @@ impl BackgroundStabilizer {
     }
 
     fn drain(&mut self) {
-        while let Ok((seq, c)) = self.results.try_recv() {
-            self.store(seq, c);
+        loop {
+            match self.results.try_recv() {
+                Ok((seq, c)) => self.store(seq, c),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.mark_stopped();
+                    break;
+                }
+            }
         }
+    }
+
+    fn mark_stopped(&mut self) {
+        if !self.stopped {
+            log::warn!(
+                "Stabilization stopped (the worker ended early); the rest is not stabilized"
+            );
+        }
+        self.stopped = true;
     }
 
     fn store(&mut self, seq: u64, c: [f32; 3]) {
@@ -1405,22 +1463,29 @@ impl BackgroundStabilizer {
     /// The newest correction available, without waiting.
     pub fn latest(&mut self) -> [f32; 3] {
         self.drain();
-        self.latest.1
+        if self.stopped {
+            [0.0; 3]
+        } else {
+            self.latest.1
+        }
     }
 
     /// Frame `seq`'s correction, waiting for the worker if needed (zero if
-    /// the worker has stopped).
+    /// the worker has stopped: a stale correction would tilt the view).
     pub fn wait(&mut self, seq: u64) -> [f32; 3] {
         self.drain();
         let t0 = std::time::Instant::now();
         while !self.done.contains_key(&seq) && seq < self.next {
             match self.results.recv() {
                 Ok((s, c)) => self.store(s, c),
-                Err(_) => break,
+                Err(_) => {
+                    self.mark_stopped();
+                    break;
+                }
             }
         }
         self.wait_time += t0.elapsed();
-        self.done.get(&seq).copied().unwrap_or(self.latest.1)
+        self.done.get(&seq).copied().unwrap_or([0.0; 3])
     }
 }
 
@@ -1625,6 +1690,78 @@ mod tests {
     }
 
     #[test]
+    fn refresh_keeps_patches_predicted_outside_the_margin() {
+        use crate::calibration::{CameraParams, PlaneLayout};
+        let cam = CameraParams {
+            width: 512,
+            height: 256,
+            fx: 300.0,
+            fy: 300.0,
+            cx: 256.0,
+            cy: 128.0,
+            d: [0.0; 4],
+        };
+        let cal = MatchCalibration {
+            left: cam.clone(),
+            right: cam,
+            layout: PlaneLayout {
+                camera_axis_offset: 0.24,
+                intersect: 0.54,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+            },
+            rig_tilt: 0.0,
+            rig_roll: 0.0,
+            sync_offset: 0,
+            field_roi: None,
+            lens_correction_amount: 1.0,
+            blend_width: 0.05,
+        };
+        let mut stab = SwayStabilizer::new(StabilizerConfig::default(), cal, 30.0);
+        // Full-res luma whose half-res is the test texture.
+        let half = texture(256, 128, 0.0, 0.0);
+        let y: Vec<u8> = (0..256)
+            .flat_map(|j| (0..512).map(move |i| (j, i)))
+            .map(|(j, i)| half[(j / 2) * 256 + i / 2] as u8)
+            .collect();
+        let luma = |_: CameraId| Luma {
+            y: &y,
+            w: 512,
+            h: 256,
+            row0: 0,
+            rows: 256,
+        };
+        let (x0, y0) = (40usize, 30usize);
+        let window: Vec<f32> = (0..PATCH_H)
+            .flat_map(|j| (0..PATCH_W).map(move |i| (i, j)))
+            .map(|(i, j)| half[(y0 + j) * 256 + x0 + i])
+            .collect();
+        for shift in [(0.5, -0.5), (-25.0, -20.0)] {
+            stab.patches.push(Patch {
+                cam: CameraId::Left,
+                x0,
+                y0,
+                template: Template::new(&window).unwrap(),
+                shift,
+                offset: (0.0, 0.0),
+                jac: [[0.0; 3]; 2],
+                outlier_rate: 0.0,
+                seen: 0,
+                disabled: false,
+            });
+        }
+        // Used to index out of the region for the second (lost) patch.
+        stab.refresh(&luma);
+        assert_eq!(stab.patches[0].shift, (0.0, 0.0));
+        assert_eq!(stab.patches[0].offset, (0.5, -0.5));
+        assert_eq!(stab.patches[1].shift, (-25.0, -20.0));
+        assert_eq!(stab.patches[1].offset, (0.0, 0.0));
+    }
+
+    #[test]
     fn search_bands_sit_above_the_field_mask() {
         let roi = FieldRoi {
             left: vec![[0.0, 0.5], [1.0, 0.3], [1.0, 0.9], [0.0, 0.9]],
@@ -1732,6 +1869,46 @@ mod tests {
         };
         assert!(SwayFile::read(&path, &other).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sway_settings_ignore_f32_round_trips_of_the_calibration() {
+        let cam = |fx: f64| crate::calibration::CameraParams {
+            width: 2688,
+            height: 1520,
+            fx,
+            fy: 1620.45,
+            cx: 1420.72,
+            cy: 709.03,
+            d: [-0.1, 0.01, 0.0, 0.0],
+        };
+        let mut cal = MatchCalibration {
+            left: cam(1619.3879),
+            right: cam(1594.7),
+            layout: crate::calibration::PlaneLayout {
+                camera_axis_offset: 0.24,
+                intersect: 0.54,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+            },
+            rig_tilt: 0.19515957389528743,
+            rig_roll: -0.2594194039567297,
+            sync_offset: 0,
+            field_roi: None,
+            lens_correction_amount: 1.0,
+            blend_width: 0.05,
+        };
+        let cfg = StabilizerConfig::default();
+        let a = SwaySettings::new(&[], &cal, &cfg, 30.0);
+        cal.rig_tilt = f64::from(cal.rig_tilt as f32);
+        cal.rig_roll = f64::from((cal.rig_roll.to_degrees() as f32).to_radians());
+        let b = SwaySettings::new(&[], &cal, &cfg, 30.0);
+        assert_eq!(a, b);
+        cal.rig_tilt += 0.01;
+        assert_ne!(a, SwaySettings::new(&[], &cal, &cfg, 30.0));
     }
 
     #[test]
