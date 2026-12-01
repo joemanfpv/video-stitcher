@@ -67,6 +67,8 @@ pub struct StitchArgs<'a> {
     pub events_path: Option<&'a str>,
     /// Precomputed trajectory CSV (overrides AI panner).
     pub trajectory_path: Option<&'a str>,
+    /// Cancel tripod sway (see `reco_core::stabilize`).
+    pub stabilize: bool,
     /// FieldPanner tuning JSON (field mode); only present keys override.
     pub panner_config_path: Option<&'a str>,
     /// Named panner preset (base config); JSON overlays on top.
@@ -261,6 +263,24 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             "--replay specified but `replay` feature is disabled. \
              Build with --features replay to enable."
         );
+    }
+
+    // Tripod sway: patches above the far edge of the (first) field mask.
+    if args.stabilize {
+        let roi = field_masks
+            .first()
+            .map(|c| c.roi.clone())
+            .or_else(|| field_roi.clone());
+        if roi.is_none() {
+            log::warn!(
+                "Stabilization: no field mask; searching a default band for background \
+                 (pass --field-masks for better patches)"
+            );
+        }
+        let config = reco_core::stabilize::StabilizerConfig::from_field_roi(roi.as_ref());
+        job = job.on_session(move |session, source| {
+            session.set_stabilizer(config.clone(), source.info().fps);
+        });
     }
 
     // Precomputed trajectory file overrides all AI tracking.

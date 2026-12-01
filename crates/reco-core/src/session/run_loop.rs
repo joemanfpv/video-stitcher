@@ -222,6 +222,10 @@ impl StitchSession {
         self.skip_detection = true;
         self.current_vram_slot = oldest.vram_slot;
 
+        if let (Some(stab), Some(seq)) = (self.stabilizer.as_mut(), oldest.sway_seq) {
+            let sway = stab.wait(seq);
+            self.core.pipeline_mut().set_frame_rotation(sway);
+        }
         let frame_t0 = std::time::Instant::now();
         self.process_frame_any(
             &oldest.frame,
@@ -368,6 +372,7 @@ impl StitchSession {
             let decode_time = frame_t0.elapsed();
             let elapsed = start.elapsed();
             session.note_frame_position(source);
+            session.observe_sway(&frame);
 
             // Stage GPU frames to persistent slots BEFORE detection,
             // so detection can use the staged textures.
@@ -384,6 +389,7 @@ impl StitchSession {
             buffer.push(BufferedFrame {
                 frame,
                 source_secs: session.source_secs,
+                sway_seq: session.sway_seq,
                 world_state,
                 detections,
                 elapsed_ms: elapsed.as_secs_f64() * 1000.0,
@@ -561,6 +567,19 @@ impl StitchSession {
     /// Note the source time of the frame just pulled from `source` (for
     /// the panner) and pass it to the detector, when the source reports
     /// its position.
+    /// Hand the frame just pulled to the sway stabilizer's worker and
+    /// take the newest correction available (at most a frame or two old:
+    /// fine for a ~1-2 Hz sway) for detection mapping and for rendering
+    /// right away. The lookahead loop renders with the frame's own
+    /// correction instead (see `render_buffered_frame`).
+    fn observe_sway(&mut self, frame: &crate::source::StereoFrame) {
+        if let Some(stab) = self.stabilizer.as_mut() {
+            self.sway_seq = stab.submit(frame, self.source_secs);
+            self.sway = stab.latest();
+            self.core.pipeline_mut().set_frame_rotation(self.sway);
+        }
+    }
+
     fn note_frame_position(&mut self, source: &dyn FrameSource) {
         let fps = source.info().fps;
         self.source_secs = source
@@ -600,6 +619,7 @@ impl StitchSession {
             };
             let decode_time = frame_t0.elapsed();
             self.note_frame_position(source);
+            self.observe_sway(&frame);
 
             if let Some(sink) = self.event_sink.as_deref_mut() {
                 sink.emit(crate::detect::pipeline_event::PipelineEvent::FrameStart {

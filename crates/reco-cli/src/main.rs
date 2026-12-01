@@ -277,6 +277,13 @@ enum Commands {
         #[arg(long)]
         trajectory: Option<String>,
 
+        /// Cancel tripod sway (wind wobble): measured from static
+        /// background above the far edge of the field mask (--field-masks
+        /// or the calibration's), applied to the view and to detections.
+        /// Needs CPU-decoded frames (e.g. with --no-zero-copy).
+        #[arg(long)]
+        stabilize: bool,
+
         /// FieldPanner tuning as a JSON file (field mode). Only the keys
         /// present override the base, e.g. {"framing":"frame_all",
         /// "dead_zone_rad":0.087}. Overlays on --panner-preset if both set.
@@ -987,6 +994,7 @@ fn main() -> anyhow::Result<()> {
             no_zero_copy,
             events,
             trajectory,
+            stabilize,
             panner_config,
             panner_preset,
             field_masks,
@@ -1021,6 +1029,7 @@ fn main() -> anyhow::Result<()> {
                 no_zero_copy,
                 events_path: events.as_deref(),
                 trajectory_path: trajectory.as_deref(),
+                stabilize,
                 panner_config_path: panner_config.as_deref(),
                 panner_preset: panner_preset.as_deref(),
                 field_masks_path: field_masks.as_deref(),

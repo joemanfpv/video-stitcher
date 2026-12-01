@@ -308,6 +308,15 @@ impl StitchSession {
     pub(crate) fn map_detections(&self, detections: Vec<Detection>) -> Vec<MappedDetection> {
         let calibration = self.core.pipeline().calibration();
         let scene = &self.core.pipeline().scene;
+        // Tripod sway moved the picture; report positions where they'd be
+        // without it, matching the stabilized view.
+        let sway = nalgebra::Vector3::new(self.sway[0], self.sway[1], self.sway[2]);
+        let unsway = (sway.norm() > 1e-9).then(|| {
+            (
+                projection::VirtualCamera::new(&scene.camera_position),
+                nalgebra::UnitQuaternion::from_scaled_axis(sway).inverse(),
+            )
+        });
 
         detections
             .iter()
@@ -318,7 +327,17 @@ impl StitchSession {
                     d.center_y,
                     calibration,
                     scene,
-                );
+                )
+                .map(|p| match &unsway {
+                    Some((vc, q)) => {
+                        let mut s = vc.direction_to_yaw_pitch(
+                            &(q * vc.yaw_pitch_to_direction(p.yaw, p.pitch)),
+                        );
+                        s.fov_degrees = p.fov_degrees;
+                        s
+                    }
+                    None => p,
+                });
                 MappedDetection {
                     camera: d.camera,
                     class_id: d.class_id,

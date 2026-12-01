@@ -843,7 +843,7 @@ impl Renderer {
             viewport.position.pitch,
             viewport.config.rig_tilt,
             viewport.config.rig_roll,
-        );
+        ) * sway_compensation(&scene.camera_position, viewport.frame_rotation);
 
         let left_mvp = projection * view * scene.model_matrix_left();
         let correction = viewport.config.lens_correction_amount;
@@ -1174,6 +1174,19 @@ fn upload_nv12(
 /// planes meet) by default. This matches v1 Three.js where the OrbitControls
 /// target is `[0, 0, 0]`. `yaw` rotates around Y (left/right from center),
 /// `pitch` rotates around X (up/down).
+/// Cancels this frame's content rotation `rotation` (scaled axis, radians,
+/// about the eye): the view looks at where the content moved, so the
+/// picture holds still. Identity for a zero rotation.
+fn sway_compensation(position: &[f32; 3], rotation: [f32; 3]) -> Matrix4<f32> {
+    let axis = nalgebra::Vector3::new(rotation[0], rotation[1], rotation[2]);
+    if axis.norm() < 1e-9 {
+        return Matrix4::identity();
+    }
+    let eye = crate::projection::VirtualCamera::new(position).eye;
+    let undo = UnitQuaternion::from_scaled_axis(axis).inverse();
+    Matrix4::new_translation(&eye) * undo.to_homogeneous() * Matrix4::new_translation(&-eye)
+}
+
 fn view_matrix(
     position: &[f32; 3],
     yaw: f32,

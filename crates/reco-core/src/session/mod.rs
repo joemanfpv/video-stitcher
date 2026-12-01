@@ -110,6 +110,14 @@ pub struct StitchSession {
     /// Source time (seconds) of the frame last pulled from the source,
     /// when the source reports frame positions. Handed to the panner.
     pub(crate) source_secs: Option<f64>,
+    /// Tripod sway measurement on a worker thread, when enabled
+    /// ([`Self::set_stabilizer`]).
+    pub(crate) stabilizer: Option<crate::stabilize::BackgroundStabilizer>,
+    /// The newest sway correction available (detection mapping and
+    /// rendering without lookahead).
+    pub(crate) sway: [f32; 3],
+    /// The stabilizer's number for the frame last pulled from the source.
+    pub(crate) sway_seq: Option<u64>,
     /// Number of lookahead frames (0 = disabled).
     pub(crate) lookahead_frames: usize,
     pub(crate) frame_count: u64,
@@ -264,6 +272,9 @@ impl StitchSession {
             last_world_state: crate::detect::tracker::WorldState::default(),
             skip_detection: false,
             source_secs: None,
+            stabilizer: None,
+            sway: [0.0; 3],
+            sway_seq: None,
             lookahead_frames: 0,
             frame_count: 0,
             extra_encoders: Vec::new(),
@@ -344,6 +355,18 @@ impl StitchSession {
     ///
     /// Needed for zero-copy setup (configure_gpu_source) and viewport
     /// changes (resize, set_fov).
+    /// Measure and cancel tripod sway (see [`crate::stabilize`]) from now
+    /// on, at `fps`, on a worker thread. Needs CPU-decoded frames; with
+    /// GPU-resident frames it logs a warning and does nothing.
+    pub fn set_stabilizer(&mut self, config: crate::stabilize::StabilizerConfig, fps: f64) {
+        let calibration = self.core.pipeline().calibration().clone();
+        self.stabilizer = Some(crate::stabilize::BackgroundStabilizer::new(
+            config,
+            calibration,
+            fps,
+        ));
+    }
+
     pub fn pipeline_mut(&mut self) -> &mut StitchPipeline {
         self.core.pipeline_mut()
     }

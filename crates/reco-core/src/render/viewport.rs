@@ -111,4 +111,8 @@ pub struct ResolvedViewport {
     pub config: ViewportConfig,
     /// The pan position for this frame.
     pub position: ViewportPosition,
+    /// This frame's content rotation to cancel (tripod sway), a scaled
+    /// axis in radians in the panorama frame; zero for none. See
+    /// [`crate::stabilize`].
+    pub frame_rotation: [f32; 3],
 }

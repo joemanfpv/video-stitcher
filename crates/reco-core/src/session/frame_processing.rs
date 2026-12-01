@@ -224,6 +224,16 @@ impl StitchSession {
         // ── 2. Pose ────────────────────────────────────────────────
         let pos = self.director_position();
 
+        // Render with this frame's own sway correction: the stabilizer's
+        // worker measured it while detection ran. (The lookahead loop set
+        // it already, in `render_buffered_frame`.)
+        if !self.skip_detection
+            && let (Some(stab), Some(seq)) = (self.stabilizer.as_mut(), self.sway_seq)
+        {
+            self.sway = stab.wait(seq);
+            self.core.pipeline_mut().set_frame_rotation(self.sway);
+        }
+
         // ── 3. Render + replay ─────────────────────────────────────
         #[allow(unused_mut)]
         let mut upload_time = std::time::Duration::ZERO;

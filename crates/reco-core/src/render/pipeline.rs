@@ -79,6 +79,8 @@ pub struct StitchPipeline {
     /// Input frame dimensions.
     input_width: u32,
     input_height: u32,
+    /// The current frame's content rotation to cancel (tripod sway).
+    frame_rotation: [f32; 3],
 }
 
 /// Pre-built bind groups for GPU-resident zero-copy sources.
@@ -152,7 +154,20 @@ impl StitchPipeline {
             renderer,
             input_width,
             input_height,
+            frame_rotation: [0.0; 3],
         })
+    }
+
+    /// Set the content rotation the next renders cancel: the rig's sway
+    /// for the frame being rendered, as a scaled axis in radians in the
+    /// panorama frame (see [`crate::stabilize`]). `[0.0; 3]` for none.
+    /// Non-finite values are ignored (treated as none).
+    pub fn set_frame_rotation(&mut self, rotation: [f32; 3]) {
+        self.frame_rotation = if rotation.iter().all(|v| v.is_finite()) {
+            rotation
+        } else {
+            [0.0; 3]
+        };
     }
 
     /// The name of the GPU this pipeline is running on.
@@ -508,6 +523,7 @@ impl StitchPipeline {
 
         let viewport = ResolvedViewport {
             config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
             position: ViewportPosition {
                 yaw,
                 pitch,
@@ -545,6 +561,7 @@ impl StitchPipeline {
 
         let viewport = ResolvedViewport {
             config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
             position: ViewportPosition {
                 yaw,
                 pitch,
@@ -586,6 +603,7 @@ impl StitchPipeline {
 
         let viewport = ResolvedViewport {
             config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
             position: ViewportPosition {
                 yaw,
                 pitch,
@@ -624,6 +642,7 @@ impl StitchPipeline {
 
         let viewport = ResolvedViewport {
             config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
             position: ViewportPosition {
                 yaw,
                 pitch,
@@ -662,6 +681,7 @@ impl StitchPipeline {
 
         let viewport = ResolvedViewport {
             config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
             position: ViewportPosition {
                 yaw,
                 pitch,
@@ -725,6 +745,7 @@ impl StitchPipeline {
     pub fn render_to_target_gpu(&self, yaw: f32, pitch: f32) -> wgpu::CommandBuffer {
         let viewport = ResolvedViewport {
             config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
             position: ViewportPosition {
                 yaw,
                 pitch,

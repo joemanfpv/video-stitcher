@@ -17,6 +17,9 @@ pub(crate) struct BufferedFrame {
     pub frame: StereoFrame,
     /// Source time of the frame (seconds), when the source reports it.
     pub source_secs: Option<f64>,
+    /// The sway stabilizer's number for the frame, to render it with its
+    /// own correction (see [`crate::stabilize::BackgroundStabilizer`]).
+    pub sway_seq: Option<u64>,
     pub world_state: WorldState,
     pub detections: Vec<MappedDetection>,
     pub elapsed_ms: f64,
@@ -87,6 +90,7 @@ mod tests {
     fn make_frame(ball_yaw: f32) -> BufferedFrame {
         BufferedFrame {
             source_secs: None,
+            sway_seq: None,
             frame: StereoFrame::Nv12(crate::source::Nv12FramePair {
                 left: crate::source::Nv12Data {
                     y: vec![128; 4],
