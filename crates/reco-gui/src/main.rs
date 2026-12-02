@@ -22,6 +22,7 @@ mod detections;
 mod edit_file;
 mod export;
 mod field_masks;
+mod game_log;
 mod playback;
 mod preview;
 mod profiles;
@@ -346,6 +347,10 @@ struct AppState {
     recording_sync: Vec<edit_file::RecordingSync>,
     /// Auto sync running in the background: its result and cancel flag.
     sync_job: Option<recording_sync::SyncJob>,
+    /// The game log imported from the phone app (saved in the edit file).
+    game_log: Option<game_log::GameLogEntry>,
+    /// Tone search for a game log being imported.
+    game_log_job: Option<game_log::ScanJob>,
     /// The user chose what to do with unsaved calibration changes; the
     /// next export start goes ahead without asking.
     cal_export_ok: bool,
@@ -586,6 +591,8 @@ impl AppState {
             camera_framing: edit_file::CameraFraming::default(),
             recording_sync: Vec::new(),
             sync_job: None,
+            game_log: None,
+            game_log_job: None,
             cal_export_ok: false,
             profile_base: None,
             export_panel_seeded: false,
@@ -3788,6 +3795,169 @@ fn main() -> anyhow::Result<()> {
         crate::toast::sync_to_ui(&s.toasts, &app);
     });
 
+    // Game log from the phone app: find its sync tones, then cut.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_import_game_log(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let (inputs, dir) = {
+            let s = state_ref.borrow();
+            if s.game_log_job.is_some() {
+                return;
+            }
+            (
+                s.left_input.clone().zip(s.right_input.clone()),
+                s.edit
+                    .source
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf),
+            )
+        };
+        let Some((left, right)) = inputs else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Import game log")
+            .add_filter("Game log", &["json"]);
+        if let Some(d) = dir {
+            dialog = dialog.set_directory(d);
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| game_log::GameLog::parse(&t));
+        let log = match parsed {
+            Ok(log) => log,
+            Err(e) => {
+                s.toasts.push(
+                    Severity::Warn,
+                    "Could not import the game log",
+                    format!("{}: {e}", path.display()),
+                );
+                crate::toast::sync_to_ui(&s.toasts, &app);
+                return;
+            }
+        };
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        log::info!("Importing game log {}: {}", path.display(), log.summary());
+        let weak = app.as_weak();
+        s.game_log_job = Some(game_log::start_scan(
+            &left,
+            &right,
+            log,
+            file,
+            move |text| {
+                let weak = weak.clone();
+                slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_game_log_progress(text.into());
+                    }
+                })
+                .ok();
+            },
+        ));
+        app.set_game_log_running(true);
+        app.set_game_log_progress("Starting...".into());
+    });
+
+    let state_ref = Rc::clone(&state);
+    app.on_cancel_game_log(move || {
+        if let Some(job) = state_ref.borrow().game_log_job.as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_remove_game_log(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        if s.game_log.take().is_none() {
+            return;
+        }
+        s.edit.dirty_since.set(Some(Instant::now()));
+        sync_game_log_ui(&s, &app);
+        app.set_game_log_note(slint::SharedString::new());
+        s.toasts.push(
+            Severity::Info,
+            "Game log removed",
+            "The cuts it made stay; remove them on the timeline if you don't want them.",
+        );
+        crate::toast::sync_to_ui(&s.toasts, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_game_log_line_up(move |index| {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let secs = playhead_secs(&s);
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        let Some(event) = usize::try_from(index)
+            .ok()
+            .and_then(|i| entry.log.events.get(i))
+        else {
+            return;
+        };
+        let what = entry.log.describe(event);
+        let ms = event.ms as f64;
+        match game_log::line_up(&mut entry.recordings, secs, ms) {
+            Some(i) => {
+                // Recordings placed by the camera's clock follow.
+                game_log::place(&entry.log, &mut entry.recordings);
+                log::info!(
+                    "Game log: recording {} lined up ({what} at {secs:.2}s)",
+                    i + 1
+                );
+                apply_game_log(&mut s, &app);
+            }
+            None => {
+                s.toasts.push(
+                    Severity::Warn,
+                    "Can't line up here",
+                    "Move the playhead into the videos first.",
+                );
+                crate::toast::sync_to_ui(&s.toasts, &app);
+            }
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_game_log_apply(move |after, before, min| {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let padding = game_log::Padding {
+            after_pause_secs: f64::from(after.max(0.0)),
+            before_resume_secs: f64::from(before.max(0.0)),
+            min_stoppage_secs: f64::from(min.max(0.0)),
+        };
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        entry.padding = padding;
+        s.user_settings.game_log_padding = Some(padding);
+        s.user_settings.save();
+        apply_game_log(&mut s, &app);
+    });
+
     // Auto sync: measure the camera sync per recording in the background.
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -4603,6 +4773,48 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
+            // Game log: tone search finished?
+            let finished = s
+                .game_log_job
+                .as_ref()
+                .and_then(|j| j.rx.try_recv().ok());
+            if let Some(result) = finished
+                && let Some(job) = s.game_log_job.take()
+                && let Some(app) = app_weak.upgrade()
+            {
+                app.set_game_log_running(false);
+                match result {
+                    Ok(mut recordings) => {
+                        game_log::place(&job.log, &mut recordings);
+                        let heard: usize = recordings.iter().map(|r| r.tones.len()).sum();
+                        log::info!(
+                            "Game log {}: {} recording(s), {heard} sync tone(s) heard",
+                            job.file,
+                            recordings.len()
+                        );
+                        // Cuts made from a log imported before are replaced.
+                        let old_cuts = s.game_log.take().map(|g| g.cuts).unwrap_or_default();
+                        let padding = s.user_settings.game_log_padding.unwrap_or_default();
+                        s.game_log = Some(game_log::GameLogEntry {
+                            file: job.file,
+                            log: job.log,
+                            recordings,
+                            padding,
+                            cuts: old_cuts,
+                        });
+                        apply_game_log(&mut s, &app);
+                    }
+                    Err(e) => {
+                        log::warn!("Game log import failed: {e}");
+                        if !job.cancel.load(Ordering::Relaxed) {
+                            s.toasts
+                                .push(Severity::Warn, "Could not import the game log", e);
+                            crate::toast::sync_to_ui(&s.toasts, &app);
+                        }
+                    }
+                }
+            }
+
             // Poll for calibration results from the background thread.
             if let Some(rx) = &s.cal_rx
                 && let Ok(result) = rx.try_recv()
@@ -5037,6 +5249,106 @@ fn refresh_profile_modified(s: &AppState, app: &RecoApp) {
     }
 }
 
+/// Show the imported game log in the Stitching section.
+fn sync_game_log_ui(s: &AppState, app: &RecoApp) {
+    let Some(g) = s.game_log.as_ref() else {
+        app.set_game_log_summary(slint::SharedString::new());
+        app.set_game_log_rows(Rc::new(slint::VecModel::<GameLogRow>::default()).into());
+        app.set_game_log_events(Rc::new(slint::VecModel::<slint::SharedString>::default()).into());
+        return;
+    };
+    app.set_game_log_summary(format!("{}: {}", g.file, g.log.summary()).into());
+    let rows: Vec<GameLogRow> = g
+        .recordings
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let (text, warn) = r.describe(i);
+            GameLogRow {
+                text: text.into(),
+                warn,
+            }
+        })
+        .collect();
+    app.set_game_log_rows(Rc::new(slint::VecModel::from(rows)).into());
+    let events: Vec<slint::SharedString> = g
+        .log
+        .events
+        .iter()
+        .map(|e| g.log.describe(e).into())
+        .collect();
+    app.set_game_log_events(Rc::new(slint::VecModel::from(events)).into());
+    app.set_game_log_after(g.padding.after_pause_secs as f32);
+    app.set_game_log_before(g.padding.before_resume_secs as f32);
+    app.set_game_log_min(g.padding.min_stoppage_secs as f32);
+}
+
+/// Set the export's start/end and the stoppage cuts from the imported
+/// game log, replacing the cuts it made before (other cuts stay).
+fn apply_game_log(s: &mut AppState, app: &RecoApp) {
+    let Some(entry) = s.game_log.as_mut() else {
+        return;
+    };
+    let made = game_log::edit(&entry.log, &entry.recordings, &entry.padding);
+    let clip = app.get_clip_duration_secs();
+    if let Some(start) = made.start_secs {
+        app.set_export_start_secs((start as f32).clamp(0.0, clip));
+    }
+    if let Some(end) = made.end_secs {
+        let start = app.get_export_start_secs();
+        app.set_export_end_secs((end as f32).clamp(start, clip));
+    }
+    let removed_secs: f64 = made.cuts.iter().map(|c| c.end - c.start).sum();
+    {
+        let mut cuts = s.cuts.borrow_mut();
+        let old: Vec<(f32, f32)> = cuts.as_slice().to_vec();
+        for (i, c) in old.iter().enumerate().rev() {
+            let made_before = entry
+                .cuts
+                .iter()
+                .any(|g| (g.start as f32 - c.0).abs() < 0.05 && (g.end as f32 - c.1).abs() < 0.05);
+            if made_before {
+                cuts.remove(i);
+            }
+        }
+        for c in &made.cuts {
+            cuts.add(c.start as f32, c.end as f32, clip, frame_secs(app));
+        }
+        sync_cuts(app, &cuts);
+    }
+    entry.cuts = made.cuts.clone();
+    let unsure = entry
+        .recordings
+        .iter()
+        .filter(|r| !matches!(r.placed, game_log::Placed::Tone | game_log::Placed::Manual))
+        .count();
+    let mut detail = format!(
+        "{} stoppage cut(s), {} removed",
+        made.cuts.len(),
+        game_log::fmt_secs(removed_secs)
+    );
+    if made.start_secs.is_some() || made.end_secs.is_some() {
+        detail.push_str("; start and end set from the game");
+    }
+    if unsure > 0 {
+        detail.push_str(&format!(
+            ". {unsure} recording(s) had no sync tone: check the cuts there"
+        ));
+    }
+    if made.unplaced_stoppages > 0 {
+        detail.push_str(&format!(
+            ". {} stoppage(s) fall outside the videos",
+            made.unplaced_stoppages
+        ));
+    }
+    log::info!("Game log applied: {detail}");
+    app.set_game_log_note(detail.clone().into());
+    s.edit.dirty_since.set(Some(Instant::now()));
+    sync_game_log_ui(s, app);
+    s.toasts.push(Severity::Info, "Game log applied", detail);
+    crate::toast::sync_to_ui(&s.toasts, app);
+}
+
 /// Show the match's camera sync per recording in the Stitching section.
 fn sync_recording_rows(s: &AppState, app: &RecoApp) {
     let rows: Vec<SyncRow> = s
@@ -5290,6 +5602,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
             ..Default::default()
         },
         recording_sync: s.recording_sync.clone(),
+        game_log: s.game_log.clone(),
     })
 }
 
@@ -5398,6 +5711,8 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
         sync_recording_rows(s, app);
         s.apply_recording_sync();
     }
+    s.game_log = file.game_log.clone();
+    sync_game_log_ui(s, app);
     let restored = s.cuts.borrow().len();
     let masks = s.field_masks.len();
     log::info!(
@@ -6187,6 +6502,13 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     app.set_sync_running(false);
                     s.recording_sync.clear();
                     sync_recording_rows(&s, &app);
+                    // And the game log placed on them.
+                    if let Some(job) = s.game_log_job.take() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                    app.set_game_log_running(false);
+                    s.game_log = None;
+                    sync_game_log_ui(&s, &app);
                     log::info!(
                         "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
                     );

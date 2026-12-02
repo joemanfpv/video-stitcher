@@ -129,6 +129,11 @@ pub struct GuiSettings {
     /// The export profile last chosen (see [`crate::profiles`]).
     #[serde(default)]
     pub export_profile: Option<String>,
+
+    /// Padding last used for cuts from a game log (see
+    /// [`crate::game_log::Padding`]).
+    #[serde(default)]
+    pub game_log_padding: Option<crate::game_log::Padding>,
 }
 
 fn default_dark_mode() -> bool {
@@ -202,6 +207,7 @@ impl Default for GuiSettings {
             planned: crate::export::PlannedUi::default(),
             last_export: None,
             export_profile: None,
+            game_log_padding: None,
         }
     }
 }

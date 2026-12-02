@@ -79,6 +79,7 @@ mod ransac;
 pub mod recording_sync;
 pub mod sampling;
 pub mod stream_sync;
+pub mod sync_tone;
 pub mod telemetry;
 pub mod traits;
 pub mod types;

@@ -73,7 +73,7 @@ pub struct RecordingSync {
 }
 
 /// Frame count and modification time (seconds) of a video file.
-fn file_facts(path: &Path) -> Result<(u64, f64, Option<f64>), String> {
+pub(crate) fn file_facts(path: &Path) -> Result<(u64, f64, Option<f64>), String> {
     let dec = VideoDecoder::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let frames = dec
         .frame_count()

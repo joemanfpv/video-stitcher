@@ -162,6 +162,10 @@ pub struct EditFile {
     /// for the whole match). The first entry starts at frame 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recording_sync: Vec<RecordingSync>,
+    /// The game log imported from the phone app, with where it sits on
+    /// the timeline (see [`crate::game_log`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_log: Option<crate::game_log::GameLogEntry>,
 }
 
 impl EditFile {
@@ -173,6 +177,7 @@ impl EditFile {
             && self.field_masks.is_empty()
             && self.camera_framing.is_empty()
             && self.recording_sync.is_empty()
+            && self.game_log.is_none()
             && self.start_secs <= 0.0
             && self.end_secs >= self.duration_secs
     }
@@ -542,6 +547,7 @@ mod tests {
             field_masks: Vec::new(),
             camera_framing: CameraFraming::default(),
             recording_sync: Vec::new(),
+            game_log: None,
             duration_secs: 100.0,
             start_secs: 5.0,
             end_secs: 95.0,

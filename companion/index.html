@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#101418">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Reco Log">
+  <title>Reco Game Log</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <!-- Setup: sport and teams, before a game. -->
+  <section id="setup" class="screen" hidden>
+    <header class="bar"><h1>Reco Game Log</h1></header>
+    <div class="scroll">
+      <p class="lead">Tap along while you film: pauses become cuts, goals become the score on the video.</p>
+      <fieldset class="sport">
+        <legend>Sport</legend>
+        <label><input type="radio" name="sport" value="soccer" checked><span>Soccer</span></label>
+        <label><input type="radio" name="sport" value="basketball"><span>Basketball</span></label>
+      </fieldset>
+      <div class="team-form" data-team="home">
+        <h2>Home team</h2>
+        <input class="t-name" placeholder="Team name" maxlength="40" autocomplete="off">
+        <div class="row">
+          <input class="t-short" placeholder="Short" maxlength="4" autocomplete="off">
+          <input class="t-color" type="color" value="#1e6fd9" aria-label="Home color">
+        </div>
+      </div>
+      <div class="team-form" data-team="away">
+        <h2>Away team</h2>
+        <input class="t-name" placeholder="Team name" maxlength="40" autocomplete="off">
+        <div class="row">
+          <input class="t-short" placeholder="Short" maxlength="4" autocomplete="off">
+          <input class="t-color" type="color" value="#d93a1e" aria-label="Away color">
+        </div>
+      </div>
+      <button id="new-game" class="primary wide">Ready</button>
+      <details class="help">
+        <summary>How it works</summary>
+        <ol>
+          <li>Start the cameras, then <b>within a minute</b> hold the phone next to them and tap <b>Sync tone</b> (a short melody; turn the volume up). Do it again each time you restart the cameras (half-time). If the phone was muted, tap <b>Undo</b> and play it again.</li>
+          <li>Tap <b>Start game</b> at kick-off or tip-off.</li>
+          <li>Tap <b>Pause</b> when play stops and <b>Resume</b> when it restarts. Stoppages of 5&nbsp;s or more are cut.</li>
+          <li>Tap the score buttons when a team scores; <b>&minus;1</b> fixes the last score instead of showing it go down.</li>
+          <li>At the end, tap <b>End game</b> and share the log to your computer. In Reco, use <b>Import game log</b>.</li>
+        </ol>
+        <p>Keep this page open: the screen stays on while a game runs.</p>
+      </details>
+      <div id="history"></div>
+    </div>
+  </section>
+
+  <!-- Game: the buttons used while filming. -->
+  <section id="game" class="screen" hidden>
+    <header class="bar">
+      <span id="clock" class="clock">0:00</span>
+      <span id="status" class="status"></span>
+      <button id="end-game" class="ghost">End game</button>
+    </header>
+    <div id="reminder" class="reminder" hidden>Reminder: replay sync tone if cameras are restarted</div>
+    <div class="board">
+      <div class="team" data-team="home">
+        <div class="t-label"></div>
+        <div class="score">0</div>
+        <div class="score-buttons"></div>
+      </div>
+      <div class="team" data-team="away">
+        <div class="t-label"></div>
+        <div class="score">0</div>
+        <div class="score-buttons"></div>
+      </div>
+    </div>
+    <div class="tools">
+      <button id="tone" class="tool">Sync tone</button>
+      <button id="whistle" class="tool">Whistle</button>
+      <button id="undo" class="tool">Undo</button>
+    </div>
+    <button id="big" class="big ready">NOT STARTED<small>tap at kick-off to start</small></button>
+  </section>
+
+  <!-- Ended: share the log. -->
+  <section id="ended" class="screen" hidden>
+    <header class="bar"><h1>Game over</h1></header>
+    <div class="scroll">
+      <div id="final" class="final"></div>
+      <p id="summary" class="lead"></p>
+      <button id="share" class="primary wide">Share log</button>
+      <button id="download" class="wide">Save file</button>
+      <button id="resume-game" class="ghost wide">Back to the game</button>
+      <button id="done" class="ghost wide">New game</button>
+      <details class="help" open>
+        <summary>Events</summary>
+        <ol id="events" class="events"></ol>
+      </details>
+    </div>
+  </section>
+
+  <div id="dialog" class="dialog" hidden>
+    <div class="dialog-box">
+      <p id="dialog-text"></p>
+      <div class="row">
+        <button id="dialog-no">Cancel</button>
+        <button id="dialog-yes" class="primary">OK</button>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast" hidden></div>
+</body>
+</html>
