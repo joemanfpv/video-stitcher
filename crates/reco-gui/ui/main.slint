@@ -1026,6 +1026,11 @@ export component RecoApp inherits Window {
     in-out property <bool> framing-set: false;
     // Framing from the preview: a bar over the preview while choosing.
     in-out property <bool> framing-mode: false;
+    // An edit file made for other videos (empty: none): banner over the
+    // preview offering to apply it anyway or start a new edit.
+    in-out property <string> edit-mismatch-text: "";
+    callback edit-use-anyway();
+    callback edit-start-new();
     // Framing was started from the export panel: reopen it on Done.
     in-out property <bool> framing-from-export: false;
     callback use-view-as(string);
@@ -1283,6 +1288,21 @@ export component RecoApp inherits Window {
     callback pick-export-ball-crop-model();
     callback clear-export-ball-crop-model();
     callback start-export();
+    // Export profiles (see profiles.rs).
+    in-out property <[string]> profile-names: [];
+    in-out property <string> profile-active: "";
+    in-out property <bool> profile-modified: false;
+    in-out property <bool> profile-naming: false;
+    in-out property <string> profile-new-name: "";
+    in-out property <string> profile-error: "";
+    callback profile-select(string);
+    callback profile-save-as(string);
+    callback profile-update();
+    callback profile-delete();
+    // Unsaved calibration changes found when starting an export (empty:
+    // none): the footer asks what to do with them first.
+    in-out property <string> export-cal-changes: "";
+    callback export-cal-choice(string);
     // Populate the visible panner controls from a named preset.
     callback apply-panner-preset(string);
     callback cancel-export();
@@ -1947,6 +1967,44 @@ export component RecoApp inherits Window {
                     scroll-event(e) => {
                         root.zoom(-e.delta-y / 40px);
                         return accept;
+                    }
+                }
+
+                // A saved edit made for other videos: never replaced
+                // without asking.
+                if root.edit-mismatch-text != "" && root.files-loaded: Rectangle {
+                    width: min(parent.width - 24px, 620px);
+                    height: mismatch-bar.preferred-height + 16px;
+                    x: (parent.width - self.width) / 2;
+                    y: 12px;
+                    background: #3a2c10ee;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #e6c36a80;
+                    TouchArea { }
+                    mismatch-bar := VerticalLayout {
+                        x: 8px;
+                        y: 8px;
+                        width: parent.width - 16px;
+                        spacing: 6px;
+                        Text {
+                            text: root.edit-mismatch-text + " Its cuts, masks, framing and sync were not applied, and it won't be changed until you choose:";
+                            color: #f3e3b8;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "Use it anyway"; clicked => { root.edit-use-anyway(); } }
+                            Button { text: "Start a new edit"; clicked => { root.edit-start-new(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Text {
+                            text: "Start a new edit keeps the old file as a dated backup next to it.";
+                            color: #c9b98f;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                        }
                     }
                 }
 
@@ -3030,6 +3088,72 @@ export component RecoApp inherits Window {
                     }
 
                     // Output path
+                    // Profile: a saved set of these settings (per sport).
+                    VerticalLayout {
+                        spacing: 4px;
+                        LabelTip {
+                            text: root.profile-modified ? "Profile (modified)" : "Profile";
+                            tip: "A profile saves these export settings under a name (for example one per sport): output, AI models and tracking, the camera style and the framing views. Choosing it fills them in again. Cuts, field masks, the camera tilt and the sync stay with each match.";
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            if root.profile-names.length > 0: ComboBox {
+                                horizontal-stretch: 1;
+                                model: root.profile-names;
+                                current-value: root.profile-active;
+                                selected(v) => { root.profile-select(v); }
+                            }
+                            if root.profile-names.length == 0: Text {
+                                text: "No profiles yet";
+                                color: #888;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if root.profile-active != "" && root.profile-modified: Button {
+                                text: "Update";
+                                clicked => { root.profile-update(); }
+                            }
+                            Button {
+                                text: "Save as...";
+                                clicked => {
+                                    root.profile-new-name = "";
+                                    root.profile-error = "";
+                                    root.profile-naming = true;
+                                }
+                            }
+                            if root.profile-active != "": Button {
+                                text: "Delete";
+                                clicked => { root.profile-delete(); }
+                            }
+                        }
+                        if root.profile-naming: HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "Profile name, e.g. Soccer";
+                                text <=> root.profile-new-name;
+                                accepted => { root.profile-save-as(root.profile-new-name); }
+                            }
+                            Button {
+                                text: "Save";
+                                primary: true;
+                                clicked => { root.profile-save-as(root.profile-new-name); }
+                            }
+                            Button {
+                                text: "Cancel";
+                                clicked => { root.profile-naming = false; root.profile-error = ""; }
+                            }
+                        }
+                        if root.profile-error != "": Text {
+                            text: root.profile-error;
+                            color: #e06060;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Rectangle { height: 1px; background: root.border-subtle; }
+
                     Text { text: "Output file"; color: #ccc; font-size: 12px; }
                     HorizontalBox {
                         spacing: 6px;
@@ -3852,6 +3976,29 @@ export component RecoApp inherits Window {
 
                 // Footer: always visible; only the settings above scroll.
                 Rectangle { height: 1px; background: root.border-subtle; }
+                if root.export-cal-changes != "": Rectangle {
+                    background: #3a2c10;
+                    VerticalLayout {
+                        padding: 12px;
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        spacing: 8px;
+                        Text {
+                            text: "The calibration has changes that aren't saved (" + root.export-cal-changes + "). The export uses what you see in the preview. Keep the changes, or go back to the saved calibration?";
+                            color: #f3e3b8;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: "Save and export"; primary: true; clicked => { root.export-cal-choice("save"); } }
+                            Button { text: "Save as new file and export"; clicked => { root.export-cal-choice("save_as"); } }
+                            Button { text: "Revert to saved and export"; clicked => { root.export-cal-choice("revert"); } }
+                            Button { text: "Cancel"; clicked => { root.export-cal-choice("cancel"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
                 HorizontalBox {
                     spacing: 10px;
                     padding: 14px;

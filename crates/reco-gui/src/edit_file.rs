@@ -179,6 +179,40 @@ impl EditFile {
 
     /// Check the file was made for these inputs. Returns a user-facing
     /// reason when it was not.
+    /// How this file fits the loaded inputs (file names, clip length).
+    /// Inputs that only add or drop files at the end keep every time in
+    /// the shared part, so the edit still applies there.
+    pub fn fit(&self, left: &[String], right: &[String], duration_secs: f64) -> Fit {
+        if self.check_matches(left, right, duration_secs).is_ok() {
+            return Fit::Exact;
+        }
+        let shares_start = |saved: &[String], now: &[String]| {
+            let n = saved.len().min(now.len());
+            n > 0 && saved[..n] == now[..n]
+        };
+        let (grew, shrank) = (
+            left.len() >= self.left.len() && right.len() >= self.right.len(),
+            left.len() <= self.left.len() && right.len() <= self.right.len(),
+        );
+        if shares_start(&self.left, left)
+            && shares_start(&self.right, right)
+            && (grew || shrank)
+            && (self.left.len() != left.len() || self.right.len() != right.len())
+        {
+            let what = if grew { "more" } else { "fewer" };
+            return Fit::SameStart(format!(
+                "it was saved for {} / {}; these videos have {what} files at the end, so the \
+                 times still line up",
+                self.left.join(", "),
+                self.right.join(", ")
+            ));
+        }
+        match self.check_matches(left, right, duration_secs) {
+            Err(reason) => Fit::Mismatch(reason),
+            Ok(()) => Fit::Exact,
+        }
+    }
+
     pub fn check_matches(
         &self,
         left: &[String],
@@ -200,6 +234,62 @@ impl EditFile {
         }
         Ok(())
     }
+}
+
+/// How a saved edit file fits the loaded inputs (see [`EditFile::fit`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fit {
+    /// Made for these files.
+    Exact,
+    /// Made for the same first files, with files added or dropped at the
+    /// end: times line up, so it applies (cut to the shorter clip). Says
+    /// what differs.
+    SameStart(String),
+    /// Made for other files: applying it could put cuts and masks in the
+    /// wrong places. Says why.
+    Mismatch(String),
+}
+
+/// Copy `path` to a dated backup beside it (`<stem>.<date>_<time>.json`,
+/// UTC) before it is replaced. Returns the backup's path.
+pub fn backup(path: &Path) -> Result<PathBuf, String> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "edit".into());
+    let mut to = path.with_file_name(format!("{stem}.{}.json", utc_stamp(secs)));
+    // Two backups in the same minute: number them.
+    let mut n = 2;
+    while to.exists() {
+        to = path.with_file_name(format!("{stem}.{}-{n}.json", utc_stamp(secs)));
+        n += 1;
+    }
+    std::fs::copy(path, &to).map_err(|e| format!("could not back up {}: {e}", path.display()))?;
+    Ok(to)
+}
+
+/// `YYYY-MM-DD_HHMM` (UTC) for Unix time `secs`.
+fn utc_stamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}_{:02}{:02}",
+        rem / 3_600,
+        (rem % 3_600) / 60
+    )
 }
 
 /// The edit file path for a left input: `<first left file stem>_edit.json`
@@ -623,5 +713,59 @@ mod tests {
         f.start_secs = 0.0;
         f.end_secs = 100.0;
         assert!(f.is_untrimmed());
+    }
+
+    #[test]
+    fn fit_applies_files_added_or_dropped_at_the_end() {
+        let mut saved = sample();
+        saved.left = vec!["a.mp4".into(), "b.mp4".into()];
+        saved.right = vec!["x.mp4".into(), "y.mp4".into()];
+        saved.duration_secs = 2000.0;
+        let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            saved.fit(&v(&["a.mp4", "b.mp4"]), &v(&["x.mp4", "y.mp4"]), 2000.0),
+            Fit::Exact
+        );
+        assert!(matches!(
+            saved.fit(
+                &v(&["a.mp4", "b.mp4", "c.mp4"]),
+                &v(&["x.mp4", "y.mp4", "z.mp4"]),
+                3000.0
+            ),
+            Fit::SameStart(_)
+        ));
+        assert!(matches!(
+            saved.fit(&v(&["a.mp4"]), &v(&["x.mp4"]), 1000.0),
+            Fit::SameStart(_)
+        ));
+        // Other first files, a reordered list, or one camera longer and
+        // the other shorter: not safe.
+        assert!(matches!(
+            saved.fit(&v(&["c.mp4", "d.mp4"]), &v(&["x.mp4", "y.mp4"]), 2000.0),
+            Fit::Mismatch(_)
+        ));
+        assert!(matches!(
+            saved.fit(&v(&["b.mp4", "a.mp4"]), &v(&["y.mp4", "x.mp4"]), 2000.0),
+            Fit::Mismatch(_)
+        ));
+        assert!(matches!(
+            saved.fit(&v(&["a.mp4", "b.mp4", "c.mp4"]), &v(&["x.mp4"]), 2000.0),
+            Fit::Mismatch(_)
+        ));
+    }
+
+    #[test]
+    fn backups_are_dated_and_never_overwrite_each_other() {
+        assert_eq!(utc_stamp(0), "1970-01-01_0000");
+        assert_eq!(utc_stamp(1_796_175_000), "2026-12-02_0130");
+        let dir = std::env::temp_dir().join(format!("reco_edit_backup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m_edit.json");
+        std::fs::write(&path, "{}").unwrap();
+        let a = backup(&path).unwrap();
+        let b = backup(&path).unwrap();
+        assert_ne!(a, b);
+        assert!(a.exists() && b.exists() && path.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

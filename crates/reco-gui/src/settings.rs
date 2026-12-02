@@ -120,6 +120,15 @@ pub struct GuiSettings {
     /// Planned camera mode, style and stabilization choices.
     #[serde(default)]
     pub planned: crate::export::PlannedUi,
+
+    /// The export panel as last used (restored when the panel first
+    /// opens in a session), including the planned camera's views.
+    #[serde(default)]
+    pub last_export: Option<crate::profiles::ExportProfile>,
+
+    /// The export profile last chosen (see [`crate::profiles`]).
+    #[serde(default)]
+    pub export_profile: Option<String>,
 }
 
 fn default_dark_mode() -> bool {
@@ -191,6 +200,8 @@ impl Default for GuiSettings {
             telemetry_client_id: None,
             dark_mode: true,
             planned: crate::export::PlannedUi::default(),
+            last_export: None,
+            export_profile: None,
         }
     }
 }

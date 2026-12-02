@@ -15,6 +15,7 @@
 //! so reco-core renders stitched frames directly into Slint-owned
 //! textures with no CPU readback.
 
+mod calibration_check;
 mod cuts;
 #[cfg(feature = "autocam")]
 mod detections;
@@ -23,6 +24,7 @@ mod export;
 mod field_masks;
 mod playback;
 mod preview;
+mod profiles;
 mod recording_sync;
 mod settings;
 mod telemetry_client;
@@ -344,6 +346,15 @@ struct AppState {
     recording_sync: Vec<edit_file::RecordingSync>,
     /// Auto sync running in the background: its result and cancel flag.
     sync_job: Option<recording_sync::SyncJob>,
+    /// The user chose what to do with unsaved calibration changes; the
+    /// next export start goes ahead without asking.
+    cal_export_ok: bool,
+    /// The chosen export profile as saved, to show "(modified)" when the
+    /// panel differs from it.
+    profile_base: Option<profiles::ExportProfile>,
+    /// The export panel was filled from the saved settings this session;
+    /// later opens keep it as the user left it.
+    export_panel_seeded: bool,
     /// Clip time of the frame the ROI editor was opened on; the pasted
     /// mask applies from there.
     roi_edit_secs: Option<f64>,
@@ -575,6 +586,9 @@ impl AppState {
             camera_framing: edit_file::CameraFraming::default(),
             recording_sync: Vec::new(),
             sync_job: None,
+            cal_export_ok: false,
+            profile_base: None,
+            export_panel_seeded: false,
             roi_edit_secs: None,
             shown_mask: None,
             toasts: ToastManager::default(),
@@ -650,9 +664,27 @@ impl AppState {
 
     /// Write the current (edited) calibration back to disk.
     fn save_calibration(&self) -> Result<(), String> {
-        let (Some(cal), Some(path)) = (&self.calibration, &self.calibration_path) else {
+        let Some(path) = self.calibration_path.clone() else {
             return Err("No calibration or path to save".into());
         };
+        self.save_calibration_to(&path)
+    }
+
+    /// Write the current (edited) calibration to `path`.
+    fn save_calibration_to(&self, path: &Path) -> Result<(), String> {
+        let out = self
+            .effective_calibration()
+            .ok_or("No calibration to save")?;
+        let json = serde_json::to_string_pretty(&out).map_err(|e| format!("serialize: {e}"))?;
+        std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+        log::info!("Saved calibration to {}", path.display());
+        Ok(())
+    }
+
+    /// The calibration as the preview shows it: what Save writes and what
+    /// an export uses.
+    fn effective_calibration(&self) -> Option<MatchCalibration> {
+        let cal = self.calibration.as_ref()?;
         // `self.calibration` already tracks layout, rig tilt/roll and sync.
         // The per-camera lens intrinsics, seam blend, and lens-correction
         // strength live on the live renderer/AppState (kept off the struct so
@@ -666,10 +698,21 @@ impl AppState {
             out.right = pipeline.calibration().right.clone();
             out.blend_width = pipeline.viewport().blend_width;
         }
-        let json = serde_json::to_string_pretty(&out).map_err(|e| format!("serialize: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
-        log::info!("Saved calibration to {}", path.display());
-        Ok(())
+        Some(out)
+    }
+
+    /// What differs between the calibration in use and its file, in
+    /// words (empty when they match, or there is no file to compare).
+    /// Numbers are compared to 6 significant digits: sliders round-trip
+    /// values through `f32`.
+    fn calibration_changes(&self) -> Vec<String> {
+        let (Some(now), Some(path)) = (self.effective_calibration(), &self.calibration_path) else {
+            return Vec::new();
+        };
+        let Ok(saved) = MatchCalibration::from_file(path) else {
+            return Vec::new();
+        };
+        calibration_check::differences(&saved, &now)
     }
 
     /// Restore PlaneLayout to the values loaded at init (or after auto-cal).
@@ -1542,6 +1585,14 @@ fn main() -> anyhow::Result<()> {
 
     let app = RecoApp::new()?;
     let state = Rc::new(RefCell::new(AppState::new()));
+    // The planned camera's views as last used (they belong to the export
+    // settings, like a profile; the tilt belongs to each match).
+    {
+        let mut s = state.borrow_mut();
+        if let Some(views) = s.user_settings.last_export.as_ref().map(|p| p.views) {
+            views.set_in(&mut s.camera_framing);
+        }
+    }
 
     // Initialize opt-in telemetry if the user enabled it.
     {
@@ -3526,47 +3577,65 @@ fn main() -> anyhow::Result<()> {
         });
     }
     app.on_open_export_dialog(move || {
-        let s = state_ref.borrow();
+        let mut s = state_ref.borrow_mut();
         if let Some(app) = app_weak.upgrade() {
-            // Seed from persisted user defaults first (codec, quality,
-            // model path) so the dialog reflects the user's last
-            // choices across sessions...
-            app.set_export_codec(s.user_settings.default_codec.clone().into());
-            app.set_export_quality(s.user_settings.default_quality.clone().into());
-            if let Some(model_path) = s.user_settings.ai_model_path.as_ref() {
-                app.set_export_model_path(model_path.to_string_lossy().to_string().into());
+            // Fill the panel from the saved settings once a session; later
+            // opens keep it as the user left it.
+            if !s.export_panel_seeded {
+                // Seed from persisted user defaults first (codec, quality,
+                // model path) so the dialog reflects the user's last
+                // choices across sessions...
+                app.set_export_codec(s.user_settings.default_codec.clone().into());
+                app.set_export_quality(s.user_settings.default_quality.clone().into());
+                if let Some(model_path) = s.user_settings.ai_model_path.as_ref() {
+                    app.set_export_model_path(model_path.to_string_lossy().to_string().into());
+                }
+                app.set_export_player_model_path(
+                    s.user_settings
+                        .ai_player_model_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                        .into(),
+                );
+                app.set_export_ball_crop_model_path(
+                    s.user_settings
+                        .ai_ball_crop_model_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                        .into(),
+                );
+                app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
+                apply_planned_ui(&app, &s.user_settings.planned);
+                app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
+                let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
+                let ball_mode_conf = s.user_settings.ai_ball_mode_confidence.clamp(0.05, 0.95);
+                app.set_export_ball_confidence_field(field_conf);
+                app.set_export_ball_confidence_ball(ball_mode_conf);
+                app.set_export_ball_confidence(if app.get_export_tracking_mode() == "ball" {
+                    ball_mode_conf
+                } else {
+                    field_conf
+                });
+                app.set_export_player_confidence(
+                    s.user_settings.ai_player_confidence.clamp(0.05, 0.95),
+                );
+                // The panel as last used, then the chosen profile to
+                // compare against.
+                if let Some(last) = s.user_settings.last_export.clone() {
+                    let views = last.apply(&app);
+                    views.set_in(&mut s.camera_framing);
+                }
+                s.profile_base = s
+                    .user_settings
+                    .export_profile
+                    .as_deref()
+                    .and_then(|n| profiles::load(n).ok());
+                sync_profiles(&s, &app);
+                sync_framing(&s, &app);
+                s.export_panel_seeded = true;
             }
-            app.set_export_player_model_path(
-                s.user_settings
-                    .ai_player_model_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default()
-                    .into(),
-            );
-            app.set_export_ball_crop_model_path(
-                s.user_settings
-                    .ai_ball_crop_model_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default()
-                    .into(),
-            );
-            app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
-            apply_planned_ui(&app, &s.user_settings.planned);
-            app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
-            let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
-            let ball_mode_conf = s.user_settings.ai_ball_mode_confidence.clamp(0.05, 0.95);
-            app.set_export_ball_confidence_field(field_conf);
-            app.set_export_ball_confidence_ball(ball_mode_conf);
-            app.set_export_ball_confidence(if app.get_export_tracking_mode() == "ball" {
-                ball_mode_conf
-            } else {
-                field_conf
-            });
-            app.set_export_player_confidence(
-                s.user_settings.ai_player_confidence.clamp(0.05, 0.95),
-            );
             let clip_secs = if s.playback.fps() > 0.0 {
                 s.playback.total_frames().unwrap_or(0) as f32 / s.playback.fps() as f32
             } else {
@@ -3662,6 +3731,61 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = app_weak.upgrade() {
             sync_framing(&s, &app);
         }
+    });
+
+    // An edit file made for other videos: apply it anyway, or keep it as
+    // a backup and start a new edit.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_edit_use_anyway(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let (Some(file), Some(path)) = (s.edit.pending.take(), s.edit.source.clone()) else {
+            return;
+        };
+        apply_edit(&mut s, &app, &file, &path);
+        s.edit.writable = true;
+        s.edit.backup_first = true;
+        // Save it for these videos now (the old file is backed up first).
+        s.edit.dirty_since.set(Some(Instant::now()));
+        app.set_edit_mismatch_text("".into());
+        log::info!("Edit file {} applied to other videos", path.display());
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_edit_start_new(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let Some(path) = s.edit.source.clone() else {
+            return;
+        };
+        match edit_file::backup(&path) {
+            Ok(to) => {
+                let name = to
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                log::info!("Kept {} as {}", path.display(), to.display());
+                s.edit.pending = None;
+                s.edit.writable = true;
+                app.set_edit_mismatch_text("".into());
+                s.toasts.push(
+                    Severity::Info,
+                    "New edit",
+                    format!("The old edit is kept as {name}."),
+                );
+            }
+            Err(e) => {
+                s.toasts
+                    .push(Severity::Warn, "Could not keep the old edit", e);
+            }
+        }
+        crate::toast::sync_to_ui(&s.toasts, &app);
     });
 
     // Auto sync: measure the camera sync per recording in the background.
@@ -3875,6 +3999,181 @@ fn main() -> anyhow::Result<()> {
     // engine's own values rather than the UI file's approximations.
     app.invoke_apply_panner_preset(app.get_export_panner_preset());
 
+    // Export profiles: choose, save as, update, delete.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_profile_select(move |name| {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        match profiles::load(&name) {
+            Ok(p) => {
+                let views = p.apply(&app);
+                views.set_in(&mut s.camera_framing);
+                s.profile_base = Some(p);
+                s.user_settings.export_profile = Some(name.to_string());
+                s.user_settings.save();
+                log::info!("Export profile '{name}' chosen");
+                sync_framing(&s, &app);
+                sync_profiles(&s, &app);
+                refresh_detections_status(&app, &s);
+            }
+            Err(e) => {
+                log::warn!("Export profile '{name}': {e}");
+                app.set_profile_error(e.into());
+            }
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_profile_save_as(move |name| {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let name = match profiles::clean_name(&name) {
+            Ok(n) => n,
+            Err(e) => {
+                app.set_profile_error(e.into());
+                return;
+            }
+        };
+        let p = profiles::ExportProfile::capture(&app, profiles::ViewFovs::of(&s.camera_framing));
+        match profiles::save(&name, &p) {
+            Ok(()) => {
+                log::info!("Export profile '{name}' saved");
+                s.profile_base = Some(p);
+                s.user_settings.export_profile = Some(name);
+                s.user_settings.save();
+                app.set_profile_error("".into());
+                app.set_profile_naming(false);
+                sync_profiles(&s, &app);
+            }
+            Err(e) => app.set_profile_error(e.into()),
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_profile_update(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let Some(name) = s.user_settings.export_profile.clone() else {
+            return;
+        };
+        let p = profiles::ExportProfile::capture(&app, profiles::ViewFovs::of(&s.camera_framing));
+        match profiles::save(&name, &p) {
+            Ok(()) => {
+                log::info!("Export profile '{name}' updated");
+                s.profile_base = Some(p);
+                app.set_profile_error("".into());
+                sync_profiles(&s, &app);
+            }
+            Err(e) => app.set_profile_error(e.into()),
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_profile_delete(move || {
+        let mut s = state_ref.borrow_mut();
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let Some(name) = s.user_settings.export_profile.clone() else {
+            return;
+        };
+        match profiles::delete(&name) {
+            Ok(()) => {
+                log::info!("Export profile '{name}' deleted");
+                s.profile_base = None;
+                s.user_settings.export_profile = None;
+                s.user_settings.save();
+                app.set_profile_error("".into());
+                sync_profiles(&s, &app);
+            }
+            Err(e) => app.set_profile_error(e.into()),
+        }
+    });
+
+    // Unsaved calibration changes at export: save, save as a new file,
+    // or revert to the saved file - then export. Or cancel.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_export_cal_choice(move |choice| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        app.set_export_cal_changes("".into());
+        let mut s = state_ref.borrow_mut();
+        let saved_to = match choice.as_str() {
+            "save" => s
+                .calibration_path
+                .clone()
+                .map(|p| (p, s.save_calibration())),
+            "save_as" => {
+                let current = s.calibration_path.clone();
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save calibration as")
+                    .add_filter("JSON", &["json"]);
+                if let Some(p) = current.as_ref() {
+                    if let Some(dir) = p.parent() {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    let stem = p.file_stem().map_or_else(
+                        || "calibration".to_string(),
+                        |s| s.to_string_lossy().into_owned(),
+                    );
+                    dialog = dialog.set_file_name(format!("{stem}_edited.json"));
+                }
+                let Some(path) = dialog.save_file() else {
+                    return; // dialog cancelled: no export
+                };
+                Some((path.clone(), s.save_calibration_to(&path)))
+            }
+            "revert" => {
+                // Reload the saved file (as picking it again would).
+                log::info!("Export: reverting the calibration to the saved file");
+                if s.bridge.is_some() {
+                    s.unload_pipeline();
+                    app.set_files_loaded(false);
+                }
+                s.cal_export_ok = true;
+                drop(s);
+                try_init_and_update(&state_ref, &app_weak);
+                app.set_cal_dirty(false);
+                app.set_lens_dirty(false);
+                app.invoke_start_export();
+                return;
+            }
+            _ => return, // cancel
+        };
+        match saved_to {
+            Some((path, Ok(()))) => {
+                if s.calibration_path.as_ref() != Some(&path) {
+                    app.set_calibration_path(display_name(&path).into());
+                    s.user_settings.push_calibration(path.clone());
+                    sync_recent_paths(&s.user_settings, &app);
+                    s.calibration_path = Some(path);
+                }
+                app.set_cal_dirty(false);
+                app.set_lens_dirty(false);
+                s.cal_export_ok = true;
+                drop(s);
+                app.invoke_start_export();
+            }
+            Some((_, Err(e))) => {
+                log::error!("Save calibration: {e}");
+                app.set_export_error_text(format!("Calibration not saved: {e}").into());
+            }
+            None => app.set_export_error_text("No calibration file to save to".into()),
+        }
+    });
+
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
     app.on_start_export(move || {
@@ -3892,6 +4191,16 @@ fn main() -> anyhow::Result<()> {
             log::warn!("Export already running, ignoring start request");
             return;
         }
+        // Unsaved calibration changes: ask first (export-cal-choice).
+        if !std::mem::take(&mut s.cal_export_ok) {
+            let changes = s.calibration_changes();
+            if !changes.is_empty() {
+                log::info!("Export: calibration has unsaved changes ({}); asking", changes.join(", "));
+                app.set_export_cal_changes(changes.join(", ").into());
+                return;
+            }
+        }
+        app.set_export_cal_changes("".into());
         let output_path = PathBuf::from(&output_str);
         if let Some(parent) = output_path.parent() {
             if !parent.exists() {
@@ -3914,7 +4223,7 @@ fn main() -> anyhow::Result<()> {
         let (Some(left_path), Some(right_path), Some(cal)) = (
             s.left_path.clone(),
             s.right_path.clone(),
-            s.calibration.clone(),
+            s.effective_calibration(),
         ) else {
             log::error!("Cannot start export without left/right/calibration");
             return;
@@ -3998,6 +4307,10 @@ fn main() -> anyhow::Result<()> {
         }
         s.user_settings.ai_player_confidence = autocam.player_confidence;
         s.user_settings.planned = autocam.planned.clone();
+        s.user_settings.last_export = Some(profiles::ExportProfile::capture(
+            &app,
+            profiles::ViewFovs::of(&s.camera_framing),
+        ));
         s.user_settings.save();
 
         // Reset cancel flag, start a fresh channel for completion.
@@ -4233,6 +4546,9 @@ fn main() -> anyhow::Result<()> {
             }
             if let Some(app) = app_weak.upgrade() {
                 sync_active_mask(&mut s, &app);
+                if app.get_export_dialog_open() {
+                    refresh_profile_modified(&s, &app);
+                }
             }
 
             // Check for update notification from the background thread.
@@ -4698,6 +5014,29 @@ fn sync_framing(s: &AppState, app: &RecoApp) {
     app.set_framing_set(!f.is_empty());
 }
 
+/// Show the export profiles and the chosen one in the export panel.
+fn sync_profiles(s: &AppState, app: &RecoApp) {
+    let names: Vec<slint::SharedString> = profiles::list().into_iter().map(Into::into).collect();
+    app.set_profile_names(Rc::new(slint::VecModel::from(names)).into());
+    let active = s
+        .profile_base
+        .as_ref()
+        .and(s.user_settings.export_profile.clone())
+        .unwrap_or_default();
+    app.set_profile_active(active.into());
+    refresh_profile_modified(s, app);
+}
+
+/// "(modified)" when the panel differs from the chosen profile.
+fn refresh_profile_modified(s: &AppState, app: &RecoApp) {
+    let modified = s.profile_base.as_ref().is_some_and(|base| {
+        *base != profiles::ExportProfile::capture(app, profiles::ViewFovs::of(&s.camera_framing))
+    });
+    if app.get_profile_modified() != modified {
+        app.set_profile_modified(modified);
+    }
+}
+
 /// Show the match's camera sync per recording in the Stitching section.
 fn sync_recording_rows(s: &AppState, app: &RecoApp) {
     let rows: Vec<SyncRow> = s
@@ -4888,8 +5227,15 @@ struct EditState {
     /// identifies the inputs, so a new pair is noticed on load.
     source: Option<PathBuf>,
     /// False when the file exists but could not be read (corrupt, or
-    /// from a newer version): it is then left alone rather than replaced.
+    /// from a newer version) or was made for other videos: it is then
+    /// left alone rather than replaced.
     writable: bool,
+    /// An edit file made for other videos, waiting for the user's choice
+    /// (use it anyway, or start a new edit).
+    pending: Option<edit_file::EditFile>,
+    /// Back the file up before the next save (it was made for other
+    /// files, so saving would lose what it recorded).
+    backup_first: bool,
     /// Input file names recorded in the file, captured on load so a
     /// flush during an input change still describes the old inputs.
     left: Vec<String>,
@@ -4938,7 +5284,11 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
             })
             .collect(),
         field_masks: s.field_masks.clone(),
-        camera_framing: s.camera_framing,
+        // Only the tilt is the match's; the views are export settings.
+        camera_framing: edit_file::CameraFraming {
+            pitch_deg: s.camera_framing.pitch_deg,
+            ..Default::default()
+        },
         recording_sync: s.recording_sync.clone(),
     })
 }
@@ -4956,6 +5306,20 @@ fn flush_edit_file(s: &mut AppState, app: &RecoApp) {
     if current.is_untrimmed() && !path.exists() {
         s.edit.saved = Some(current);
         return;
+    }
+    if s.edit.backup_first && path.exists() {
+        s.edit.backup_first = false;
+        match edit_file::backup(&path) {
+            Ok(to) => log::info!("Backed up {} to {}", path.display(), to.display()),
+            Err(e) => {
+                // Without a backup, leave the old file alone.
+                log::warn!("{e}; the edit file is not updated");
+                s.edit.writable = false;
+                s.toasts.push(Severity::Warn, "Edit file not updated", e);
+                crate::toast::sync_to_ui(&s.toasts, app);
+                return;
+            }
+        }
     }
     match edit_file::save(&path, &current) {
         Ok(()) => {
@@ -4980,9 +5344,85 @@ fn flush_edit_file(s: &mut AppState, app: &RecoApp) {
 
 /// After new inputs load (trim and cuts already reset to the whole clip),
 /// apply the inputs' edit file if there is one and it matches them.
+/// Put an edit file's trim, cuts, masks, framing and sync on screen.
+/// Entries past the end of a shorter clip are dropped.
+fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path: &Path) {
+    let clip_secs = app.get_clip_duration_secs() as f64;
+    let file_label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let end = if file.end_secs > 0.0 {
+        file.end_secs.min(clip_secs)
+    } else {
+        clip_secs
+    };
+    let start = file.start_secs.clamp(0.0, end);
+    app.set_export_start_secs(start as f32);
+    app.set_export_end_secs(end as f32);
+    {
+        let mut cuts = s.cuts.borrow_mut();
+        cuts.clear();
+        for c in &file.cuts {
+            cuts.add(
+                c.start as f32,
+                c.end as f32,
+                clip_secs as f32,
+                frame_secs(app),
+            );
+        }
+        sync_cuts(app, &cuts);
+    }
+    s.field_masks = file.field_masks.clone();
+    s.field_masks
+        .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    sync_field_masks(s, app);
+    // Views saved with a match before they moved to the export settings
+    // seed the settings when none are set yet.
+    let saved_views = profiles::ViewFovs::of(&file.camera_framing);
+    if !saved_views.is_empty() && profiles::ViewFovs::of(&s.camera_framing).is_empty() {
+        saved_views.set_in(&mut s.camera_framing);
+    }
+    s.camera_framing.pitch_deg = file.camera_framing.pitch_deg;
+    sync_framing(s, app);
+    // A recording that starts past the end of a shorter clip isn't here.
+    let total = s.playback.total_frames().unwrap_or(u64::MAX);
+    let sync: Vec<edit_file::RecordingSync> = file
+        .recording_sync
+        .iter()
+        .filter(|r| r.left_frame < total)
+        .cloned()
+        .collect();
+    if s.recording_sync != sync {
+        s.recording_sync = sync;
+        sync_recording_rows(s, app);
+        s.apply_recording_sync();
+    }
+    let restored = s.cuts.borrow().len();
+    let masks = s.field_masks.len();
+    log::info!(
+        "Restored edit ({restored} cut(s), {masks} field mask(s)) from {}",
+        path.display()
+    );
+    let mask_note = if masks > 0 {
+        format!(", {masks} field mask(s)")
+    } else {
+        String::new()
+    };
+    s.toasts.push(
+        Severity::Info,
+        "Edit restored",
+        format!("{restored} cut(s){mask_note} and the start/end range from {file_label}."),
+    );
+    crate::toast::sync_to_ui(&s.toasts, app);
+}
+
 fn restore_edit_file(s: &mut AppState, app: &RecoApp, source: Option<PathBuf>) {
     s.edit.source = source.clone();
     s.edit.writable = true;
+    s.edit.pending = None;
+    s.edit.backup_first = false;
+    app.set_edit_mismatch_text("".into());
     s.edit.left = s
         .left_input
         .as_ref()
@@ -5015,71 +5455,26 @@ fn restore_edit_file(s: &mut AppState, app: &RecoApp, source: Option<PathBuf>) {
     let clip_secs = app.get_clip_duration_secs() as f64;
     match edit_file::load(&path) {
         Ok(None) => {}
-        Ok(Some(file)) => match file.check_matches(&s.edit.left, &s.edit.right, clip_secs) {
-            Ok(()) => {
-                let end = if file.end_secs > 0.0 {
-                    file.end_secs.min(clip_secs)
-                } else {
-                    clip_secs
-                };
-                let start = file.start_secs.clamp(0.0, end);
-                app.set_export_start_secs(start as f32);
-                app.set_export_end_secs(end as f32);
-                {
-                    let mut cuts = s.cuts.borrow_mut();
-                    cuts.clear();
-                    for c in &file.cuts {
-                        cuts.add(
-                            c.start as f32,
-                            c.end as f32,
-                            clip_secs as f32,
-                            frame_secs(app),
-                        );
-                    }
-                    sync_cuts(app, &cuts);
-                }
-                s.field_masks = file.field_masks.clone();
-                s.field_masks
-                    .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-                sync_field_masks(s, app);
-                s.camera_framing = file.camera_framing;
-                sync_framing(s, app);
-                if s.recording_sync != file.recording_sync {
-                    s.recording_sync = file.recording_sync.clone();
-                    sync_recording_rows(s, app);
-                    s.apply_recording_sync();
-                }
-                let restored = s.cuts.borrow().len();
-                let masks = s.field_masks.len();
-                log::info!(
-                    "Restored edit ({restored} cut(s), {masks} field mask(s)) from {}",
-                    path.display()
-                );
-                let mask_note = if masks > 0 {
-                    format!(", {masks} field mask(s)")
-                } else {
-                    String::new()
-                };
+        Ok(Some(file)) => match file.fit(&s.edit.left, &s.edit.right, clip_secs) {
+            edit_file::Fit::Exact => apply_edit(s, app, &file, &path),
+            edit_file::Fit::SameStart(note) => {
+                log::info!("Edit file {}: {note}", path.display());
+                apply_edit(s, app, &file, &path);
+                s.edit.backup_first = true;
                 s.toasts.push(
                     Severity::Info,
-                    "Edit restored",
-                    format!(
-                        "{restored} cut(s){mask_note} and the start/end range from {file_label}."
-                    ),
+                    "Edit restored from other files",
+                    format!("{file_label}: {note}. It is backed up before it is first updated."),
                 );
                 crate::toast::sync_to_ui(&s.toasts, app);
             }
-            Err(reason) => {
+            edit_file::Fit::Mismatch(reason) => {
                 log::warn!("Edit file {} not applied: {reason}", path.display());
-                s.toasts.push(
-                    Severity::Warn,
-                    "Edit file not applied",
-                    format!(
-                        "{file_label} doesn't match these videos: {reason}. \
-                         It will be replaced if you trim or cut this clip."
-                    ),
+                s.edit.writable = false;
+                s.edit.pending = Some(file);
+                app.set_edit_mismatch_text(
+                    format!("{file_label} doesn't match these videos: {reason}.").into(),
                 );
-                crate::toast::sync_to_ui(&s.toasts, app);
             }
         },
         Err(e) => {
@@ -5780,7 +6175,8 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     // Masks and framing belong to the old footage too.
                     s.field_masks.clear();
                     sync_field_masks(&mut s, &app);
-                    s.camera_framing = edit_file::CameraFraming::default();
+                    // The tilt was the old footage's; the views stay.
+                    s.camera_framing.pitch_deg = None;
                     sync_framing(&s, &app);
                     app.set_framing_mode(false);
                     app.set_framing_from_export(false);
