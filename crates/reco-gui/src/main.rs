@@ -5782,6 +5782,8 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     sync_field_masks(&mut s, &app);
                     s.camera_framing = edit_file::CameraFraming::default();
                     sync_framing(&s, &app);
+                    app.set_framing_mode(false);
+                    app.set_framing_from_export(false);
                     // So does the sync measured for the old files.
                     if let Some(job) = s.sync_job.take() {
                         job.cancel.store(true, Ordering::Relaxed);

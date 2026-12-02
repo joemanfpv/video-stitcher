@@ -1024,6 +1024,10 @@ export component RecoApp inherits Window {
     // The match's planned-camera framing, as text, and whether any is set.
     in-out property <string> framing-summary: "";
     in-out property <bool> framing-set: false;
+    // Framing from the preview: a bar over the preview while choosing.
+    in-out property <bool> framing-mode: false;
+    // Framing was started from the export panel: reopen it on Done.
+    in-out property <bool> framing-from-export: false;
     callback use-view-as(string);
     callback clear-framing();
     callback apply-plan-style(string);
@@ -1945,6 +1949,58 @@ export component RecoApp inherits Window {
                         return accept;
                     }
                 }
+
+                // Framing from the preview (export panel > Framing > Set
+                // from preview): frame a shot, then use it as a limit.
+                if root.framing-mode && root.files-loaded && !root.export-in-progress && !root.lens-preview-active: Rectangle {
+                    width: min(parent.width - 24px, 620px);
+                    height: framing-bar.preferred-height + 16px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 12px;
+                    background: #000000cc;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #ffffff30;
+                    // Swallow clicks so they don't pan the preview.
+                    TouchArea { }
+                    framing-bar := VerticalLayout {
+                        x: 8px;
+                        y: 8px;
+                        width: parent.width - 16px;
+                        spacing: 6px;
+                        Text {
+                            text: "Export framing: drag and scroll the preview to frame a shot, then use it as the camera's tightest, preferred or widest view. Its tilt is kept too.";
+                            color: #eee;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.framing-summary;
+                            color: #bbb;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button { text: "Tightest"; clicked => { root.use-view-as("tightest"); } }
+                            Button { text: "Preferred"; clicked => { root.use-view-as("preferred"); } }
+                            Button { text: "Widest"; clicked => { root.use-view-as("widest"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.framing-set: Button { text: "Clear"; clicked => { root.clear-framing(); } }
+                            Button {
+                                text: "Done";
+                                primary: true;
+                                clicked => {
+                                    root.framing-mode = false;
+                                    if (root.framing-from-export) {
+                                        root.framing-from-export = false;
+                                        root.export-dialog-open = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Right-side controls panel. Collapsible sections keep
@@ -2011,43 +2067,6 @@ export component RecoApp inherits Window {
                     if !root.lens-preview-active: Button {
                         text: "Reset View";
                         clicked => { root.reset-view(); }
-                    }
-
-                    // Planned camera framing for this match, from the view.
-                    if !root.lens-preview-active: VerticalLayout {
-                        spacing: 4px;
-                        LabelTip {
-                            text: "Export framing";
-                            tip: "For the planned camera: frame a shot here and use it as this match's tightest, preferred or widest view. The tilt of the view is kept too, held level as the camera pans. Saved with the match.";
-                        }
-                        Text {
-                            text: root.framing-summary;
-                            color: #ccc;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: "Tightest";
-                                enabled: root.files-loaded;
-                                clicked => { root.use-view-as("tightest"); }
-                            }
-                            Button {
-                                text: "Preferred";
-                                enabled: root.files-loaded;
-                                clicked => { root.use-view-as("preferred"); }
-                            }
-                            Button {
-                                text: "Widest";
-                                enabled: root.files-loaded;
-                                clicked => { root.use-view-as("widest"); }
-                            }
-                        }
-                        if root.framing-set: Button {
-                            text: "Clear framing";
-                            clicked => { root.clear-framing(); }
-                        }
                     }
 
                     if !root.lens-preview-active: Rectangle { height: 1px; background: root.border-subtle; }
@@ -3572,13 +3591,31 @@ export component RecoApp inherits Window {
                                 spacing: 2px;
                                 LabelTip {
                                     text: "Framing";
-                                    tip: "Zoom limits, preferred view and tilt for this match. Set them beside the preview (Camera > Export framing): frame a shot and press Tightest, Preferred or Widest.";
+                                    tip: "The planned camera's zoom limits, the view it prefers and its tilt, for this match. Set from preview opens a bar over the preview: frame a shot there and use it as the tightest, preferred or widest view. Saved with the match.";
                                 }
                                 Text {
                                     text: root.framing-summary;
                                     color: #ccc;
                                     font-size: 11px;
                                     wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Button {
+                                        text: "Set from preview";
+                                        enabled: root.files-loaded && !root.export-in-progress;
+                                        // The panel steps aside while framing; Done brings it back.
+                                        clicked => {
+                                            root.framing-from-export = true;
+                                            root.framing-mode = true;
+                                            root.export-dialog-open = false;
+                                        }
+                                    }
+                                    if root.framing-set: Button {
+                                        text: "Clear";
+                                        clicked => { root.clear-framing(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
                             }
 
