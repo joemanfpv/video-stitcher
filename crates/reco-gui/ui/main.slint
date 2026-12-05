@@ -936,6 +936,11 @@ export component RecoApp inherits Window {
     in-out property <float> cal-intersect: 0.0;
     in-out property <float> cal-camera-axis-offset: 0.0;
     in-out property <float> cal-x-ty: 0.0;
+    // Per-camera plane rotations, in degrees (stored in radians).
+    in-out property <float> cal-left-roll: 0.0;  // zRx
+    in-out property <float> cal-right-roll: 0.0; // xRz
+    in-out property <float> cal-left-tilt: 0.0;  // zRz
+    in-out property <float> cal-right-tilt: 0.0; // xRx
     in-out property <bool> cal-dirty: false;  // true when user has edited
 
     // Side panel visibility (unified Controls + Stats).
@@ -1255,6 +1260,7 @@ export component RecoApp inherits Window {
     callback changed-cal-intersect(float);
     callback changed-cal-camera-axis-offset(float);
     callback changed-cal-x-ty(float);
+    callback changed-cal-rotation();
     callback save-calibration();
     callback reset-calibration();
     // Live lens parameter editing. Fires on any of the 8 sliders per
@@ -2372,6 +2378,54 @@ export component RecoApp inherits Window {
                             step: 0.0005;
                             decimals: 4;
                             changed(v) => { root.changed-cal-x-ty(v); }
+                        }
+
+                        NumericSlider {
+                            label: "Left roll";
+                            minimum: -20;
+                            maximum: 20;
+                            value <=> root.cal-left-roll;
+                            step: 0.05;
+                            decimals: 2;
+                            suffix: "°";
+                            tip: "Turns this camera's picture around its own centre. Use it when lines cross the seam at an angle.";
+                            changed(v) => { root.changed-cal-rotation(); }
+                        }
+
+                        NumericSlider {
+                            label: "Right roll";
+                            minimum: -20;
+                            maximum: 20;
+                            value <=> root.cal-right-roll;
+                            step: 0.05;
+                            decimals: 2;
+                            suffix: "°";
+                            tip: "Turns this camera's picture around its own centre. Use it when lines cross the seam at an angle.";
+                            changed(v) => { root.changed-cal-rotation(); }
+                        }
+
+                        NumericSlider {
+                            label: "Left tilt";
+                            minimum: -10;
+                            maximum: 10;
+                            value <=> root.cal-left-tilt;
+                            step: 0.05;
+                            decimals: 2;
+                            suffix: "°";
+                            tip: "Tilts this camera's picture up or down. Use it when x_ty lines up the middle of the seam but the top or bottom drift apart.";
+                            changed(v) => { root.changed-cal-rotation(); }
+                        }
+
+                        NumericSlider {
+                            label: "Right tilt";
+                            minimum: -10;
+                            maximum: 10;
+                            value <=> root.cal-right-tilt;
+                            step: 0.05;
+                            decimals: 2;
+                            suffix: "°";
+                            tip: "Tilts this camera's picture up or down. Use it when x_ty lines up the middle of the seam but the top or bottom drift apart.";
+                            changed(v) => { root.changed-cal-rotation(); }
                         }
 
                         // Saving lives in one place: the "Save Calibration"

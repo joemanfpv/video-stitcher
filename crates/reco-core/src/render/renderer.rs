@@ -27,6 +27,7 @@ use super::scene::SceneGeometry;
 use super::viewport::ResolvedViewport;
 use crate::calibration::{CameraParams, MatchCalibration};
 use crate::gpu::GpuContext;
+use crate::projection::seam::{SEAM_ROWS, Seam};
 
 use bytemuck::{Pod, Zeroable};
 use nalgebra::{Matrix4, Perspective3, Point3, UnitQuaternion};
@@ -71,6 +72,25 @@ pub(crate) struct GpuUniforms {
     color_offset_blend: [f32; 4],
     flags: [u32; 4],
     pub(crate) lens_preview: [f32; 4],
+    /// Quad texture UV -> leveled-frame direction (see `Seam::quad_to_level`).
+    seam_xform: [[f32; 4]; 4],
+    /// `(pitch_min, pitch_step, half_blend, enabled)`.
+    seam_params: [f32; 4],
+    /// Seam yaw per row, `SEAM_ROWS` floats packed four to a vec4.
+    seam_yaw: [[f32; 4]; SEAM_ROWS / 4],
+}
+
+impl GpuUniforms {
+    /// Place `seam` on this plane: the right plane fades in across it
+    /// (instead of at its own edge) and the left plane stops where the
+    /// blend ends.
+    pub(crate) fn set_seam(&mut self, seam: &Seam, model: &Matrix4<f32>, plane_aspect: f32) {
+        self.seam_xform = matrix4_to_columns(&seam.quad_to_level(model, plane_aspect));
+        self.seam_params = [seam.pitch_min, seam.pitch_step, seam.half_blend, 1.0];
+        for (i, yaw) in seam.yaw.iter().enumerate() {
+            self.seam_yaw[i / 4][i % 4] = *yaw;
+        }
+    }
 }
 
 /// Vertex with 3D position and UV coordinates.
@@ -240,6 +260,9 @@ pub(crate) struct Renderer {
     texture_layout: wgpu::BindGroupLayout,
     /// Shared sampler, stored for bind group creation.
     sampler: wgpu::Sampler,
+    /// The last seam placed and what it was placed for: the seam only
+    /// changes with the calibration, rig level or blend, not per frame.
+    seam_cache: std::sync::Mutex<Option<(Vec<u64>, Option<Seam>)>>,
     /// Device handle for creating bind groups (Arc-based, cheap to clone).
     device: wgpu::Device,
     /// Whether to flip UV coordinates for 180-degree rotation per camera [left, right].
@@ -432,6 +455,7 @@ impl Renderer {
             sampler,
             device: device.clone(),
             flip_180: [false, false],
+            seam_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -869,6 +893,24 @@ impl Renderer {
             self.is_full_range,
         );
         right_uniforms.lens_preview[0] = correction;
+        {
+            let (tilt, roll) = (viewport.config.rig_tilt, viewport.config.rig_roll);
+            let key = Seam::inputs_key(calibration, scene, tilt, roll, blend_width);
+            let mut cache = self
+                .seam_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                let seam = Seam::compute(calibration, scene, tilt, roll, blend_width);
+                *cache = Some((key, seam));
+            }
+            if let Some((_, Some(seam))) = cache.as_ref() {
+                let right_model = scene.model_matrix_right();
+                right_uniforms.set_seam(seam, &right_model, scene.plane_aspect);
+                let left_model = scene.model_matrix_left();
+                left_uniforms.set_seam(seam, &left_model, scene.plane_aspect);
+            }
+        }
 
         gpu.queue.write_buffer(
             &self.left.uniform_buffer,
@@ -1187,20 +1229,17 @@ fn sway_compensation(position: &[f32; 3], rotation: [f32; 3]) -> Matrix4<f32> {
     Matrix4::new_translation(&eye) * undo.to_homogeneous() * Matrix4::new_translation(&-eye)
 }
 
-fn view_matrix(
+/// The leveled frame's forward and up axes for a rig with `rig_tilt`
+/// and `rig_roll` (radians): the frame the rendered view pans in, with
+/// the horizon level. Shared by [`view_matrix`] and the stitch seam
+/// ([`Seam`](crate::projection::seam::Seam)), which stands vertical in
+/// this frame.
+pub(crate) fn level_axes(
     position: &[f32; 3],
-    yaw: f32,
-    pitch: f32,
     rig_tilt: f32,
     rig_roll: f32,
-) -> Matrix4<f32> {
-    // Basis is owned by VirtualCamera so view_matrix and the yaw/pitch
-    // decomposition in projection.rs share a single source of truth.
-    // The right-handed `(base_forward, base_right, world_up)` triple
-    // makes view_matrix's yaw sign agree with
-    // `direction_to_yaw_pitch` without any downstream sign reconciliation.
+) -> (nalgebra::Vector3<f32>, nalgebra::Vector3<f32>) {
     let cam = crate::projection::VirtualCamera::new(position);
-    let eye = Point3::from(cam.eye);
     let mut base_forward = cam.base_forward;
     let base_right = cam.base_right;
     let mut world_up = crate::projection::VirtualCamera::world_up();
@@ -1228,6 +1267,25 @@ fn view_matrix(
         );
         world_up = roll_q * world_up;
     }
+    (base_forward, world_up)
+}
+
+fn view_matrix(
+    position: &[f32; 3],
+    yaw: f32,
+    pitch: f32,
+    rig_tilt: f32,
+    rig_roll: f32,
+) -> Matrix4<f32> {
+    // Basis is owned by VirtualCamera so view_matrix and the yaw/pitch
+    // decomposition in projection.rs share a single source of truth.
+    // The right-handed `(base_forward, base_right, world_up)` triple
+    // makes view_matrix's yaw sign agree with
+    // `direction_to_yaw_pitch` without any downstream sign reconciliation.
+    let cam = crate::projection::VirtualCamera::new(position);
+    let eye = Point3::from(cam.eye);
+    let base_right = cam.base_right;
+    let (base_forward, world_up) = level_axes(position, rig_tilt, rig_roll);
 
     // Yaw: rotate around the (possibly tilted) up axis
     let up_axis = nalgebra::Unit::new_normalize(world_up);
@@ -1287,6 +1345,11 @@ pub(crate) fn build_gpu_uniforms(
         // Full correction for normal stitching. LensPreviewRenderer
         // overrides this field for the single-camera preview mode.
         lens_preview: [1.0, 0.0, 0.0, 0.0],
+        // No seam: the right plane fades in at its own edge until
+        // `set_seam` places one.
+        seam_xform: [[0.0; 4]; 4],
+        seam_params: [0.0; 4],
+        seam_yaw: [[0.0; 4]; SEAM_ROWS / 4],
     }
 }
 

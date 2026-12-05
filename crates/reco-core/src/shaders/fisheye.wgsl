@@ -28,6 +28,13 @@ struct Uniforms {
     // lens_preview.x: correction_amount (0.0 = no correction, 1.0 = full KB4)
     // lens_preview.y: split_view (> 0.5 = left half uncorrected, right half corrected)
     lens_preview: vec4<f32>,
+    // Stitch seam (right plane only; see reco-core `projection::seam`).
+    // seam_xform: quad texture UV -> leveled-frame direction (right, up, forward)
+    seam_xform: mat4x4<f32>,
+    // seam_params: (pitch_min, pitch_step, half_blend, enabled > 0.5)
+    seam_params: vec4<f32>,
+    // seam_yaw: seam yaw per pitch row, 64 floats packed four per vec4
+    seam_yaw: array<vec4<f32>, 16>,
 };
 
 // YUV420P plane textures (Y = full res R8Unorm, U/V = half res R8Unorm)
@@ -159,6 +166,30 @@ fn sample_yuv(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, 1.0);
 }
 
+// ---- Stitch seam ----
+
+fn seam_entry(i: u32) -> f32 {
+    return u.seam_yaw[i / 4u][i % 4u];
+}
+
+/// Seam yaw at `pitch` (leveled frame), linear between table rows.
+fn seam_yaw_at(pitch: f32) -> f32 {
+    var f = 0.0;
+    if u.seam_params.y > 0.0 {
+        f = clamp((pitch - u.seam_params.x) / u.seam_params.y, 0.0, 63.0);
+    }
+    let i = u32(floor(f));
+    let j = min(i + 1u, 63u);
+    let a = seam_entry(i);
+    let b = seam_entry(j);
+    // A row without overlap (-pi) lets the right image show wherever it
+    // has picture; next to one, do the same rather than sweep the seam.
+    if min(a, b) < -3.0 {
+        return min(a, b);
+    }
+    return mix(a, b, f - floor(f));
+}
+
 // ---- Fragment shader ----
 
 @fragment
@@ -228,10 +259,32 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Apply YUV-space color transfer
     color = apply_color_transfer(color, u.color_scale.xyz, u.color_offset_blend.xyz);
 
-    // Compute alpha for seam blending (right plane fades in at left edge)
+    // Seam: the right plane is drawn over the left one and fades in
+    // across the seam (vertical in the leveled view, inside the overlap).
+    // The left plane stops where the blend ends, so neither camera shows
+    // on the other's side of the seam, even where the other has no picture.
     var alpha = 1.0;
     let blend_width = u.color_offset_blend.w;
-    if u.flags.x == 1u && blend_width > 0.0 {
+    if u.flags.x == 0u && u.seam_params.w > 0.5 {
+        let d = (u.seam_xform * vec4<f32>(in.uv, 0.0, 1.0)).xyz;
+        let seam = seam_yaw_at(atan2(d.y, length(d.xz)));
+        // Rows with no overlap (sentinel seam) keep the whole left picture.
+        if seam > -3.0 && atan2(d.x, d.z) > seam + u.seam_params.z {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+    } else if u.flags.x == 1u && u.seam_params.w > 0.5 {
+        let d = (u.seam_xform * vec4<f32>(in.uv, 0.0, 1.0)).xyz;
+        let yaw = atan2(d.x, d.z);
+        let pitch = atan2(d.y, length(d.xz));
+        let seam = seam_yaw_at(pitch);
+        let hb = u.seam_params.z;
+        if hb > 0.0 {
+            alpha = smoothstep(seam - hb, seam + hb, yaw);
+        } else {
+            alpha = select(0.0, 1.0, yaw >= seam);
+        }
+    } else if u.flags.x == 1u && blend_width > 0.0 {
+        // No overlap to place a seam in: fade in at the plane's own edge.
         let edge_dist = uv.x;
         alpha = smoothstep(0.0, blend_width, edge_dist);
     }

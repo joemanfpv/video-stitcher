@@ -15,6 +15,7 @@
 
 mod coverage;
 mod geometry;
+pub mod seam;
 mod virtual_camera;
 
 // Re-export coverage types so external code can still use
@@ -291,20 +292,30 @@ pub fn panorama_to_camera(
     calibration: &MatchCalibration,
     scene: &SceneGeometry,
 ) -> Option<(f32, f32)> {
-    use nalgebra::{Point3, Vector3};
-
-    let params = match camera {
-        CameraId::Left => &calibration.left,
-        CameraId::Right => &calibration.right,
-    };
-
     // Step 1: yaw/pitch -> world ray direction, through the same
     // VirtualCamera basis camera_to_panorama uses. Step 2 replaced
     // the previous naive "+Z forward" formula that broke the
     // Forward A vs Forward C roundtrip.
     let cam = VirtualCamera::new(&scene.camera_position);
     let dir = cam.yaw_pitch_to_direction(yaw, pitch);
-    let cam_pos = Point3::from(cam.eye);
+    direction_to_camera(&dir, camera, calibration, scene)
+}
+
+/// The camera pixel (normalized `[0, 1]`) seen along world direction
+/// `dir` from the virtual camera eye, or `None` outside that camera's
+/// image. Steps 2-4 of [`panorama_to_camera`].
+pub(crate) fn direction_to_camera(
+    dir: &Vector3<f32>,
+    camera: CameraId,
+    calibration: &MatchCalibration,
+    scene: &SceneGeometry,
+) -> Option<(f32, f32)> {
+    let params = match camera {
+        CameraId::Left => &calibration.left,
+        CameraId::Right => &calibration.right,
+    };
+    let cam_pos = Point3::from(Vector3::from(scene.camera_position));
+    let dir = *dir;
 
     // Step 2: ray-plane intersection.
     let model = match camera {

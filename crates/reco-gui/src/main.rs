@@ -1569,6 +1569,19 @@ fn install_panic_hook() {
     }));
 }
 
+/// Show a plane layout in the Calibration panel sliders.
+///
+/// Rotations are stored in radians and shown in degrees.
+fn sync_cal_layout_ui(app: &RecoApp, layout: &reco_core::calibration::PlaneLayout) {
+    app.set_cal_intersect(layout.intersect as f32);
+    app.set_cal_camera_axis_offset(layout.camera_axis_offset as f32);
+    app.set_cal_x_ty(layout.x_ty as f32);
+    app.set_cal_left_roll(layout.z_rx.to_degrees() as f32);
+    app.set_cal_right_roll(layout.x_rz.to_degrees() as f32);
+    app.set_cal_left_tilt(layout.z_rz.to_degrees() as f32);
+    app.set_cal_right_tilt(layout.x_rx.to_degrees() as f32);
+}
+
 fn main() -> anyhow::Result<()> {
     init_tracing();
     install_panic_hook();
@@ -3130,6 +3143,26 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    // One callback for all four rotation sliders: read every slider
+    // (degrees) and write the radians the layout stores.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_changed_cal_rotation(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(mut layout) = s.calibration.as_ref().map(|c| c.layout.clone()) else {
+            return;
+        };
+        layout.z_rx = f64::from(app.get_cal_left_roll()).to_radians();
+        layout.x_rz = f64::from(app.get_cal_right_roll()).to_radians();
+        layout.z_rz = f64::from(app.get_cal_left_tilt()).to_radians();
+        layout.x_rx = f64::from(app.get_cal_right_tilt()).to_radians();
+        s.apply_layout(layout);
+        app.set_cal_dirty(true);
+    });
+
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
     app.on_save_calibration(move || {
@@ -3166,9 +3199,7 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         s.reset_calibration();
         if let (Some(app), Some(layout)) = (app_weak.upgrade(), s.cal_baseline_layout.as_ref()) {
-            app.set_cal_intersect(layout.intersect as f32);
-            app.set_cal_camera_axis_offset(layout.camera_axis_offset as f32);
-            app.set_cal_x_ty(layout.x_ty as f32);
+            sync_cal_layout_ui(&app, layout);
             app.set_cal_dirty(false);
         }
     });
@@ -6518,9 +6549,7 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     app.set_preview_frame(img);
                 }
                 if let Some(layout) = layout {
-                    app.set_cal_intersect(layout.intersect as f32);
-                    app.set_cal_camera_axis_offset(layout.camera_axis_offset as f32);
-                    app.set_cal_x_ty(layout.x_ty as f32);
+                    sync_cal_layout_ui(&app, &layout);
                     app.set_cal_dirty(false);
                 }
                 if let Some(rt) = rig_tilt_rad {
@@ -6779,9 +6808,7 @@ fn handle_calibration_result(
                             app.set_preview_frame(img);
                         }
                         if let Some(layout) = layout_baseline.as_ref() {
-                            app.set_cal_intersect(layout.intersect as f32);
-                            app.set_cal_camera_axis_offset(layout.camera_axis_offset as f32);
-                            app.set_cal_x_ty(layout.x_ty as f32);
+                            sync_cal_layout_ui(&app, layout);
                             app.set_cal_dirty(false);
                         }
                         if let Some(rt) = rig_tilt_rad {
