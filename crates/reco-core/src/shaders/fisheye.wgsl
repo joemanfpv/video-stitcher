@@ -35,6 +35,11 @@ struct Uniforms {
     seam_params: vec4<f32>,
     // seam_yaw: seam yaw per pitch row, 64 floats packed four per vec4
     seam_yaw: array<vec4<f32>, 16>,
+    // Seam color match (see reco-core `render::seam_match`):
+    // match_gain: (luma, chroma) gain per seam row, two rows per vec4
+    match_gain: array<vec4<f32>, 32>,
+    // match_params: (reach radians, enabled > 0.5, unused, unused)
+    match_params: vec4<f32>,
 };
 
 // YUV420P plane textures (Y = full res R8Unorm, U/V = half res R8Unorm)
@@ -190,6 +195,55 @@ fn seam_yaw_at(pitch: f32) -> f32 {
     return mix(a, b, f - floor(f));
 }
 
+// ---- Seam color match ----
+
+fn match_entry(i: u32) -> vec2<f32> {
+    let v = u.match_gain[i / 2u];
+    return select(v.xy, v.zw, i % 2u == 1u);
+}
+
+/// Scale this camera's luma and chroma toward the other camera's,
+/// fully at the seam and not at all `reach` from it.
+fn seam_match(rgb: vec3<f32>, from_seam: f32, pitch: f32) -> vec3<f32> {
+    let w = 1.0 - smoothstep(0.0, u.match_params.x, from_seam);
+    if w <= 0.0 {
+        return rgb;
+    }
+    var f = 0.0;
+    if u.seam_params.y > 0.0 {
+        f = clamp((pitch - u.seam_params.x) / u.seam_params.y, 0.0, 63.0);
+    }
+    let i = u32(floor(f));
+    let g = mix(match_entry(i), match_entry(min(i + 1u, 63u)), f - floor(f));
+    var yuv = rgb_to_yuv(rgb);
+    yuv.x = yuv.x * mix(1.0, g.x, w);
+    yuv = vec3<f32>(yuv.x, yuv.yz * mix(1.0, g.y, w));
+    return clamp(yuv_to_rgb(yuv), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Measurement pass: one texel per sample point, the camera's raw color
+// there (a = 1) or nothing (a = 0). Points: the left camera's
+// SEAM_ROWS (64) rows then the right camera's, each drawn with its own
+// camera's textures. SYNC_WITH `render::seam_match::SeamMatchGpu`.
+@group(2) @binding(0) var<storage, read> match_uv: array<vec2<f32>>;
+
+@vertex
+fn vs_measure(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    // One triangle covering the viewport.
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+@fragment
+fn fs_measure(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let per_row = arrayLength(&match_uv) / 128u;
+    let uv = match_uv[u32(pos.y) * per_row + u32(pos.x)];
+    if uv.x < 0.0 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(sample_yuv(uv).rgb, 1.0);
+}
+
 // ---- Fragment shader ----
 
 @fragment
@@ -263,25 +317,28 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // across the seam (vertical in the leveled view, inside the overlap).
     // The left plane stops where the blend ends, so neither camera shows
     // on the other's side of the seam, even where the other has no picture.
+    // Rows with no overlap have the sentinel seam (< -3): there the
+    // left picture stays whole and nothing is color matched.
     var alpha = 1.0;
     let blend_width = u.color_offset_blend.w;
-    if u.flags.x == 0u && u.seam_params.w > 0.5 {
-        let d = (u.seam_xform * vec4<f32>(in.uv, 0.0, 1.0)).xyz;
-        let seam = seam_yaw_at(atan2(d.y, length(d.xz)));
-        // Rows with no overlap (sentinel seam) keep the whole left picture.
-        if seam > -3.0 && atan2(d.x, d.z) > seam + u.seam_params.z {
-            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        }
-    } else if u.flags.x == 1u && u.seam_params.w > 0.5 {
+    if u.seam_params.w > 0.5 {
         let d = (u.seam_xform * vec4<f32>(in.uv, 0.0, 1.0)).xyz;
         let yaw = atan2(d.x, d.z);
         let pitch = atan2(d.y, length(d.xz));
         let seam = seam_yaw_at(pitch);
         let hb = u.seam_params.z;
-        if hb > 0.0 {
-            alpha = smoothstep(seam - hb, seam + hb, yaw);
-        } else {
-            alpha = select(0.0, 1.0, yaw >= seam);
+        if u.flags.x == 0u && seam > -3.0 && yaw > seam + hb {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        if u.match_params.y > 0.5 && seam > -3.0 {
+            color = seam_match(color, abs(yaw - seam), pitch);
+        }
+        if u.flags.x == 1u {
+            if hb > 0.0 {
+                alpha = smoothstep(seam - hb, seam + hb, yaw);
+            } else {
+                alpha = select(0.0, 1.0, yaw >= seam);
+            }
         }
     } else if u.flags.x == 1u && blend_width > 0.0 {
         // No overlap to place a seam in: fade in at the plane's own edge.

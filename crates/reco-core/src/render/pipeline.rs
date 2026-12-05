@@ -771,6 +771,31 @@ impl StitchPipeline {
         self.renderer.set_flip_180(left, right);
     }
 
+    /// Turn seam color matching on (`Some`) or off (`None`): each
+    /// camera's brightness and saturation are evened out toward the
+    /// other's near the seam.
+    ///
+    /// # Errors
+    /// Returns a description when the settings are invalid.
+    pub fn set_seam_match(
+        &mut self,
+        config: Option<crate::render::seam_match::SeamMatchConfig>,
+    ) -> Result<(), String> {
+        if let Some(c) = &config {
+            c.validate()?;
+        }
+        self.renderer.set_seam_match(config);
+        Ok(())
+    }
+
+    /// Measure seam colors afresh on the next frame instead of easing
+    /// from the last estimate. Call after a seek: the scene jumped, and
+    /// easing would show a stale correction for the first frames (or for
+    /// good, on a paused frame).
+    pub fn restart_seam_match(&self) {
+        self.renderer.restart_seam_match();
+    }
+
     pub fn set_full_range(&mut self, full_range: bool) {
         self.renderer.set_full_range(full_range);
     }

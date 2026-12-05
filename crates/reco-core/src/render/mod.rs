@@ -7,5 +7,6 @@ pub mod pipeline;
 pub mod planes;
 pub mod renderer;
 pub mod scene;
+pub mod seam_match;
 pub mod stitch_renderer;
 pub mod viewport;

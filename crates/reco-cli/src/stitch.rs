@@ -79,6 +79,8 @@ pub struct StitchArgs<'a> {
     pub field_masks_path: Option<&'a str>,
     /// Camera sync per recording (`--sync-changes`).
     pub sync_changes: Vec<(u64, i64)>,
+    /// Seam color match reach in degrees (`None` = off).
+    pub seam_match: Option<f32>,
 }
 
 /// Read a `--field-masks` file: a JSON list of mask changes, or a GUI
@@ -225,6 +227,18 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     }
     if args.no_zero_copy {
         job = job.force_cpu_decode();
+    }
+    if let Some(reach_degrees) = args.seam_match {
+        let config = reco_core::render::seam_match::SeamMatchConfig { reach_degrees };
+        config
+            .validate()
+            .map_err(|e| anyhow::anyhow!("--seam-match: {e}"))?;
+        job = job.on_session(move |session, _| {
+            if let Err(e) = session.pipeline_mut().set_seam_match(Some(config)) {
+                log::warn!("Seam color match: {e}");
+            }
+        });
+        log::info!("Seam color match: reach {reach_degrees} degrees");
     }
     // Lookahead only helps when an AI panner drives the camera: it buffers
     // future frames so the panner can lead and the loop can centered-smooth.

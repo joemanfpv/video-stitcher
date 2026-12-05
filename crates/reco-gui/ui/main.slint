@@ -926,6 +926,9 @@ export component RecoApp inherits Window {
     in-out property <float> pitch: 0.0;    // radians
     in-out property <float> fov: 75.0;     // degrees
     in-out property <float> blend-width: 0.05;
+    // Seam color match: even out brightness/saturation near the seam.
+    in-out property <bool> seam-match-enabled: false;
+    in-out property <float> seam-match-reach: 20.0; // degrees
     in-out property <float> rig-tilt: 0.0; // degrees
     in-out property <float> rig-roll: 0.0; // degrees
     in-out property <int> sync-offset: 0;  // frames
@@ -1228,6 +1231,7 @@ export component RecoApp inherits Window {
     callback reset-view();
     // Settings-panel slider callbacks.
     callback changed-blend-width(float);
+    callback changed-seam-match();
     callback changed-rig-tilt(float);
     callback changed-rig-roll(float);
     callback changed-sync-offset(int);
@@ -1725,6 +1729,24 @@ export component RecoApp inherits Window {
                             step: 0.001;
                             decimals: 4;
                             changed(v) => { root.changed-blend-width(v); }
+                        }
+
+                        if root.files-loaded: CheckBox {
+                            text: "Match seam colors";
+                            checked <=> root.seam-match-enabled;
+                            toggled => { root.changed-seam-match(); }
+                        }
+
+                        if root.files-loaded && root.seam-match-enabled: NumericSlider {
+                            label: "Match reach";
+                            minimum: 5;
+                            maximum: 60;
+                            value <=> root.seam-match-reach;
+                            step: 1;
+                            suffix: "°";
+                            decimals: 0;
+                            tip: "How far from the seam the brightness and saturation matching fades out. Wider spreads the change over more of each camera's picture.";
+                            changed(v) => { root.changed-seam-match(); }
                         }
 
                         if root.files-loaded: NumericSlider {

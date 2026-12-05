@@ -42,6 +42,13 @@ pub struct GuiSettings {
     /// Default seam blend width used when the export dialog opens.
     #[serde(default = "default_blend_width")]
     pub default_blend_width: f32,
+    /// Even out the cameras' brightness and saturation near the seam
+    /// (preview and export).
+    #[serde(default)]
+    pub seam_match_enabled: bool,
+    /// How far from the seam, in degrees, the seam color match reaches.
+    #[serde(default = "default_seam_match_reach")]
+    pub seam_match_reach: f32,
 
     /// Last chosen AI model path (YOLOv26n, RF-DETR, etc.) so the
     /// export dialog doesn't force the user to pick it every time.
@@ -174,6 +181,9 @@ fn default_quality() -> String {
 fn default_blend_width() -> f32 {
     0.05
 }
+fn default_seam_match_reach() -> f32 {
+    20.0
+}
 fn default_preview_aspect() -> String {
     "auto".into()
 }
@@ -187,6 +197,8 @@ impl Default for GuiSettings {
             default_codec: default_codec(),
             default_quality: default_quality(),
             default_blend_width: default_blend_width(),
+            seam_match_enabled: false,
+            seam_match_reach: default_seam_match_reach(),
             ai_model_path: None,
             ai_player_model_path: None,
             ai_ball_crop_model_path: None,
@@ -277,6 +289,9 @@ mod tests {
         assert_eq!(s.default_quality, "balanced");
         assert!((s.default_blend_width - 0.05).abs() < 1e-6);
         assert!(s.recent_left.is_empty());
+        // Seam color match is opt-in, with a 20 degree reach ready.
+        assert!(!s.seam_match_enabled);
+        assert!((s.seam_match_reach - 20.0).abs() < 1e-6);
     }
 
     #[test]

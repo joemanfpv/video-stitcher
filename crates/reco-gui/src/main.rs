@@ -49,6 +49,7 @@ use reco_core::wgpu;
 use crate::playback::{PlayState, Playback};
 use crate::preview::PreviewBridge;
 use crate::toast::{Severity, ToastManager};
+use reco_core::render::seam_match::SeamMatchConfig;
 
 /// wgpu handles captured from Slint's rendering notifier. Populated once
 /// on `RenderingSetup`; used to build `PreviewBridge` when files load.
@@ -643,7 +644,7 @@ impl AppState {
             .clone();
         // Save baseline layout so Reset Calibration can restore it.
         self.cal_baseline_layout = Some(cal.layout.clone());
-        PreviewBridge::new(
+        let mut bridge = PreviewBridge::new(
             gpu.device,
             gpu.queue,
             gpu.adapter_info,
@@ -653,7 +654,45 @@ impl AppState {
             PREVIEW_WIDTH_DEFAULT,
             PREVIEW_HEIGHT_DEFAULT,
         )
-        .map_err(|e| format!("GPU init error: {e}"))
+        .map_err(|e| format!("GPU init error: {e}"))?;
+        bridge
+            .renderer_mut()
+            .pipeline_mut()
+            .set_seam_match(self.seam_match_config())?;
+        Ok(bridge)
+    }
+
+    /// Seam color match settings from the user's choice (`None` = off).
+    fn seam_match_config(&self) -> Option<SeamMatchConfig> {
+        let s = &self.user_settings;
+        s.seam_match_enabled.then_some(SeamMatchConfig {
+            reach_degrees: s.seam_match_reach,
+        })
+    }
+
+    /// Turn seam color matching on or off, or change its reach, in the
+    /// live preview; saved as the user's setting.
+    fn set_seam_match(&mut self, enabled: bool, reach_degrees: f32) {
+        self.user_settings.seam_match_enabled = enabled;
+        self.user_settings.seam_match_reach = reach_degrees.clamp(1.0, 90.0);
+        let config = self.seam_match_config();
+        if let Some(bridge) = self.bridge.as_mut()
+            && let Err(e) = bridge.renderer_mut().pipeline_mut().set_seam_match(config)
+        {
+            log::warn!("Seam color match: {e}");
+        }
+        self.preview_dirty = true;
+        self.user_settings.save();
+    }
+
+    /// Seek playback to `fraction` of the clip. The seam color match
+    /// starts afresh there instead of easing from the old scene.
+    fn seek_playback(&mut self, fraction: f32) -> Result<(), reco_core::source::SourceError> {
+        self.playback.seek(fraction)?;
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.renderer().pipeline().restart_seam_match();
+        }
+        Ok(())
     }
 
     /// Apply an edited PlaneLayout to the renderer. `preview_dirty`
@@ -1103,7 +1142,7 @@ impl AppState {
         self.reopen_source();
         if total > 0
             && frame > 0
-            && let Err(e) = self.playback.seek(frame as f32 / total as f32)
+            && let Err(e) = self.seek_playback(frame as f32 / total as f32)
         {
             log::warn!("Couldn't return to frame {frame} after a sync change: {e}");
         }
@@ -1157,7 +1196,7 @@ impl AppState {
         let delta_frames = (secs as f64 * fps) as i64;
         let target = (current + delta_frames).clamp(0, total as i64 - 1) as u64;
         let fraction = target as f32 / total as f32;
-        self.playback.seek(fraction).map_err(|e| format!("{e}"))
+        self.seek_playback(fraction).map_err(|e| format!("{e}"))
     }
 }
 
@@ -1742,6 +1781,11 @@ fn main() -> anyhow::Result<()> {
     // the user never loaded anything before, these are empty and the
     // Recent button in the file bar stays disabled.
     sync_recent_paths(&state.borrow().user_settings, &app);
+    {
+        let s = state.borrow();
+        app.set_seam_match_enabled(s.user_settings.seam_match_enabled);
+        app.set_seam_match_reach(s.user_settings.seam_match_reach);
+    }
 
     // Restore last window size if the user resized before. Slint's
     // `set_size` takes a `PhysicalSize`; we stored logical dimensions
@@ -2961,7 +3005,7 @@ fn main() -> anyhow::Result<()> {
         let target = s.playback.frame_index().saturating_sub(2);
         let total = s.playback.total_frames().unwrap_or(1).max(1);
         let fraction = target as f32 / total as f32;
-        match s.playback.seek(fraction) {
+        match s.seek_playback(fraction) {
             Ok(()) => {
                 let img = s.render_current();
                 if let (Some(app), Some(img)) = (app_weak.upgrade(), img) {
@@ -3044,6 +3088,17 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = app_weak.upgrade() {
             app.set_cal_dirty(true);
         }
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
+    app.on_changed_seam_match(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        state_ref
+            .borrow_mut()
+            .set_seam_match(app.get_seam_match_enabled(), app.get_seam_match_reach());
     });
 
     let state_ref = Rc::clone(&state);
@@ -4447,6 +4502,7 @@ fn main() -> anyhow::Result<()> {
         let codec_str = app.get_export_codec().to_string();
         let quality_str = app.get_export_quality().to_string();
         let blend = app.get_blend_width();
+        let seam_match = s.seam_match_config();
         let (start_secs, end_secs) = export_range(&app);
         log::info!(
             "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
@@ -4561,6 +4617,7 @@ fn main() -> anyhow::Result<()> {
                 codec_str,
                 quality_str,
                 blend,
+                seam_match,
                 start_secs,
                 end_secs,
                 keep_segments,
@@ -5088,7 +5145,7 @@ fn main() -> anyhow::Result<()> {
                     >= Duration::from_millis(SEEK_DEBOUNCE_MS)
             {
                 s.pending_seek = None;
-                match s.playback.seek(frac) {
+                match s.seek_playback(frac) {
                     Ok(()) => {
                         let img = s.render_current();
                         if let (Some(app), Some(img)) = (app_weak.upgrade(), img) {

@@ -267,6 +267,46 @@ impl Seam {
         a + (b - a) * (f - i as f32)
     }
 
+    /// Where each camera sees points spread across the seam, for
+    /// measuring how the two pictures differ there.
+    ///
+    /// For every seam row, `per_row` yaws evenly spread over
+    /// `seam ± spread` (radians). Returns the left camera's
+    /// normalized pixels (`SEAM_ROWS * per_row`, row-major) followed by
+    /// the right camera's, with `[-1, -1]` where a camera has no picture
+    /// or the row has no overlap.
+    pub fn match_samples(
+        &self,
+        calibration: &MatchCalibration,
+        scene: &SceneGeometry,
+        per_row: usize,
+        spread: f32,
+    ) -> Vec<[f32; 2]> {
+        let mut out = vec![[-1.0; 2]; 2 * SEAM_ROWS * per_row];
+        let (left, right) = out.split_at_mut(SEAM_ROWS * per_row);
+        for row in 0..SEAM_ROWS {
+            let seam = self.yaw[row];
+            if seam <= NO_OVERLAP {
+                continue;
+            }
+            let pitch = self.pitch_min + self.pitch_step * row as f32;
+            for k in 0..per_row {
+                let t = (k as f32 + 0.5) / per_row as f32 * 2.0 - 1.0;
+                let dir = self.direction(seam + spread * t, pitch);
+                let i = row * per_row + k;
+                let see = |camera| {
+                    super::direction_to_camera(&dir, camera, calibration, scene)
+                        .map(|(u, v)| [u, v])
+                };
+                if let (Some(l), Some(r)) = (see(CameraId::Left), see(CameraId::Right)) {
+                    left[i] = l;
+                    right[i] = r;
+                }
+            }
+        }
+        out
+    }
+
     /// Leveled `(yaw, pitch)` of a world-space point, seen from the eye.
     pub fn angles(&self, world: &Point3<f32>) -> (f32, f32) {
         let d = world.coords - self.eye;
@@ -520,6 +560,33 @@ mod tests {
         let d = seam.direction(0.2, -0.1);
         let (yaw, pitch) = seam.angles(&Point3::from(seam.eye + d));
         assert!((yaw - 0.2).abs() < 1e-5 && (pitch + 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn match_samples_pair_up_the_same_scene_point() {
+        let mut cal = calibration((-10.0_f64).to_radians());
+        cal.rig_tilt = 8.0_f64.to_radians();
+        let (seam, scene) = seam_for(&cal);
+        let per_row = 8;
+        let samples = seam.match_samples(&cal, &scene, per_row, 4.0_f32.to_radians());
+        assert_eq!(samples.len(), 2 * SEAM_ROWS * per_row);
+        let (left, right) = samples.split_at(SEAM_ROWS * per_row);
+        let mut pairs = 0;
+        for (l, r) in left.iter().zip(right) {
+            // Both cameras or neither.
+            assert_eq!(l[0] < 0.0, r[0] < 0.0);
+            if l[0] < 0.0 {
+                continue;
+            }
+            pairs += 1;
+            for v in l.iter().chain(r) {
+                assert!((0.0..=1.0).contains(v), "{l:?} {r:?}");
+            }
+            // The left camera sees the seam on its right side, the
+            // right camera on its left side.
+            assert!(l[0] > 0.5 && r[0] < 0.5, "{l:?} {r:?}");
+        }
+        assert!(pairs > SEAM_ROWS * per_row / 2, "{pairs} pairs");
     }
 
     #[test]

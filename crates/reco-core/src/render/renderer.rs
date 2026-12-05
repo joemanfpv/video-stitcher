@@ -28,6 +28,7 @@ use super::viewport::ResolvedViewport;
 use crate::calibration::{CameraParams, MatchCalibration};
 use crate::gpu::GpuContext;
 use crate::projection::seam::{SEAM_ROWS, Seam};
+use crate::render::seam_match::{MATCH_SAMPLES, MATCH_SPREAD, SeamMatchConfig, SeamMatchGpu};
 
 use bytemuck::{Pod, Zeroable};
 use nalgebra::{Matrix4, Perspective3, Point3, UnitQuaternion};
@@ -78,9 +79,23 @@ pub(crate) struct GpuUniforms {
     seam_params: [f32; 4],
     /// Seam yaw per row, `SEAM_ROWS` floats packed four to a vec4.
     seam_yaw: [[f32; 4]; SEAM_ROWS / 4],
+    /// Seam color match `(luma, chroma)` gain per row, two rows per vec4.
+    match_gain: [[f32; 4]; SEAM_ROWS / 2],
+    /// `(reach radians, enabled, 0, 0)`.
+    match_params: [f32; 4],
 }
 
 impl GpuUniforms {
+    /// Color match this plane toward the other camera near the seam:
+    /// `gains` per seam row, fading out `reach` radians from the seam.
+    pub(crate) fn set_seam_match(&mut self, gains: &[[f32; 2]; SEAM_ROWS], reach: f32) {
+        for (i, g) in gains.iter().enumerate() {
+            self.match_gain[i / 2][(i % 2) * 2] = g[0];
+            self.match_gain[i / 2][(i % 2) * 2 + 1] = g[1];
+        }
+        self.match_params = [reach, 1.0, 0.0, 0.0];
+    }
+
     /// Place `seam` on this plane: the right plane fades in across it
     /// (instead of at its own edge) and the left plane stops where the
     /// blend ends.
@@ -263,6 +278,10 @@ pub(crate) struct Renderer {
     /// The last seam placed and what it was placed for: the seam only
     /// changes with the calibration, rig level or blend, not per frame.
     seam_cache: std::sync::Mutex<Option<(Vec<u64>, Option<Seam>)>>,
+    /// Seam color matching, when turned on.
+    seam_match: Option<SeamMatchConfig>,
+    /// Measurement pass and running estimate for seam color matching.
+    seam_match_gpu: std::sync::Mutex<SeamMatchGpu>,
     /// Device handle for creating bind groups (Arc-based, cheap to clone).
     device: wgpu::Device,
     /// Whether to flip UV coordinates for 180-degree rotation per camera [left, right].
@@ -391,6 +410,8 @@ impl Renderer {
             cache: None,
         });
 
+        let seam_match_gpu = SeamMatchGpu::new(device, &shader, &texture_layout, &uniform_layout);
+
         // Sampler (shared by both planes)
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video_sampler"),
@@ -456,6 +477,8 @@ impl Renderer {
             device: device.clone(),
             flip_180: [false, false],
             seam_cache: std::sync::Mutex::new(None),
+            seam_match: None,
+            seam_match_gpu: std::sync::Mutex::new(seam_match_gpu),
         }
     }
 
@@ -783,6 +806,20 @@ impl Renderer {
     ///
     /// When set, the shader flips texture coordinates before sampling,
     /// equivalent to the CPU path's buffer reversal for rotated video.
+    /// Turn seam color matching on (`Some`) or off (`None`).
+    pub fn set_seam_match(&mut self, config: Option<SeamMatchConfig>) {
+        self.seam_match = config;
+    }
+
+    /// Measure seam colors afresh on the next frame instead of easing
+    /// from the last estimate (after a seek: the scene jumped).
+    pub fn restart_seam_match(&self) {
+        self.seam_match_gpu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .restart();
+    }
+
     pub fn set_flip_180(&mut self, left: bool, right: bool) {
         self.flip_180 = [left, right];
     }
@@ -904,11 +941,48 @@ impl Renderer {
                 let seam = Seam::compute(calibration, scene, tilt, roll, blend_width);
                 *cache = Some((key, seam));
             }
-            if let Some((_, Some(seam))) = cache.as_ref() {
+            if let Some((key, Some(seam))) = cache.as_ref() {
                 let right_model = scene.model_matrix_right();
                 right_uniforms.set_seam(seam, &right_model, scene.plane_aspect);
                 let left_model = scene.model_matrix_left();
                 left_uniforms.set_seam(seam, &left_model, scene.plane_aspect);
+
+                if let Some(config) = self.seam_match {
+                    let mut m = self
+                        .seam_match_gpu
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if m.needs_samples(key) {
+                        let samples =
+                            seam.match_samples(calibration, scene, MATCH_SAMPLES, MATCH_SPREAD);
+                        m.set_samples(gpu, key.clone(), &samples);
+                    }
+                    // The measurement reads this frame's input format and
+                    // flips from the uniforms, so upload them first (the
+                    // gains are written again below).
+                    for (plane, uniforms) in
+                        [(&self.left, &left_uniforms), (&self.right, &right_uniforms)]
+                    {
+                        gpu.queue.write_buffer(
+                            &plane.uniform_buffer,
+                            0,
+                            bytemuck::bytes_of(uniforms),
+                        );
+                    }
+                    m.tick(
+                        gpu,
+                        (&self.left.texture_bind_group, &self.left.uniform_bind_group),
+                        (
+                            &self.right.texture_bind_group,
+                            &self.right.uniform_bind_group,
+                        ),
+                    );
+                    if let Some(g) = m.estimator.gains() {
+                        let reach = config.reach_degrees.to_radians();
+                        left_uniforms.set_seam_match(&g.left, reach);
+                        right_uniforms.set_seam_match(&g.right, reach);
+                    }
+                }
             }
         }
 
@@ -1350,6 +1424,9 @@ pub(crate) fn build_gpu_uniforms(
         seam_xform: [[0.0; 4]; 4],
         seam_params: [0.0; 4],
         seam_yaw: [[0.0; 4]; SEAM_ROWS / 4],
+        // No color match until `set_seam_match`.
+        match_gain: [[1.0; 4]; SEAM_ROWS / 2],
+        match_params: [0.0; 4],
     }
 }
 

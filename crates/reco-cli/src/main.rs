@@ -316,6 +316,12 @@ enum Commands {
         /// entry at 0 replaces the base sync offset).
         #[arg(long = "sync-changes", value_parser = parse_sync_changes)]
         sync_changes: Option<SyncChanges>,
+
+        /// Even out the two cameras' brightness and saturation near the
+        /// seam. The value is how far from the seam, in degrees, the
+        /// correction reaches before fading out (e.g. 20). Off when not set.
+        #[arg(long = "seam-match", value_name = "DEGREES")]
+        seam_match: Option<f32>,
     },
 
     /// Open an interactive preview window to debug the stitch.
@@ -1032,6 +1038,7 @@ fn main() -> anyhow::Result<()> {
             panner_preset,
             field_masks,
             sync_changes,
+            seam_match,
         } => stitch::run_stitch(
             stitch::StitchArgs {
                 left: &left,
@@ -1069,6 +1076,7 @@ fn main() -> anyhow::Result<()> {
                 panner_preset: panner_preset.as_deref(),
                 field_masks_path: field_masks.as_deref(),
                 sync_changes: sync_changes.map(|c| c.0).unwrap_or_default(),
+                seam_match,
             },
             &interrupted,
         ),
