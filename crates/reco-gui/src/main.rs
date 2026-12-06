@@ -27,6 +27,7 @@ mod playback;
 mod preview;
 mod profiles;
 mod recording_sync;
+mod scoreboard;
 mod settings;
 mod telemetry_client;
 mod toast;
@@ -356,6 +357,8 @@ struct AppState {
     game_log: Option<game_log::GameLogEntry>,
     /// Tone search for a game log being imported.
     game_log_job: Option<game_log::ScanJob>,
+    /// What the preview's scoreboard image shows (to redraw only on change).
+    sb_preview_key: Option<String>,
     /// The user chose what to do with unsaved calibration changes; the
     /// next export start goes ahead without asking.
     cal_export_ok: bool,
@@ -599,6 +602,7 @@ impl AppState {
             sync_job: None,
             game_log: None,
             game_log_job: None,
+            sb_preview_key: None,
             cal_export_ok: false,
             profile_base: None,
             export_panel_seeded: false,
@@ -1858,6 +1862,8 @@ fn main() -> anyhow::Result<()> {
         app.set_seam_match_enabled(s.user_settings.seam_match_enabled);
         app.set_seam_match_reach(s.user_settings.seam_match_reach);
         app.set_vertical_scale(s.vertical_scale() * 100.0);
+        sync_scoreboard_style(&s, &app);
+        app.set_left_panel_width(s.user_settings.left_panel_width.clamp(180.0, 900.0));
         let sections = s.user_settings.panel_sections;
         app.set_section_calibration_open(sections.calibration);
         app.set_section_sync_open(sections.sync);
@@ -3105,6 +3111,17 @@ fn main() -> anyhow::Result<()> {
     let cuts_rc = Rc::clone(&state.borrow().cuts);
     let edit_dirty = Rc::clone(&state.borrow().edit.dirty_since);
     register_cut_callbacks(&app, &cuts_rc, &edit_dirty);
+    register_scoreboard_callbacks(&app, &state);
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_left_panel_resized(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        s.user_settings.left_panel_width = app.get_left_panel_width();
+        s.user_settings.save();
+    });
 
     let state_ref = Rc::clone(&state);
     app.on_seek(move |fraction| {
@@ -4630,6 +4647,11 @@ fn main() -> anyhow::Result<()> {
         let seam_match = s.seam_match_config();
         let image_adjust = s.image_adjust();
         let vertical_scale = s.vertical_scale();
+        let scoreboard = s
+            .game_log
+            .clone()
+            .filter(|_| s.user_settings.show_scoreboard)
+            .map(|entry| (s.user_settings.scoreboard.sanitized(), entry));
         let (start_secs, end_secs) = export_range(&app);
         log::info!(
             "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
@@ -4747,6 +4769,7 @@ fn main() -> anyhow::Result<()> {
                 seam_match,
                 image_adjust,
                 vertical_scale,
+                scoreboard,
                 start_secs,
                 end_secs,
                 keep_segments,
@@ -5018,6 +5041,7 @@ fn main() -> anyhow::Result<()> {
                             recordings,
                             padding,
                             cuts: old_cuts,
+                            scoreboard: Default::default(),
                         });
                         apply_game_log(&mut s, &app);
                     }
@@ -5470,6 +5494,7 @@ fn refresh_profile_modified(s: &AppState, app: &RecoApp) {
 
 /// Show the imported game log in the Stitching section.
 fn sync_game_log_ui(s: &AppState, app: &RecoApp) {
+    sync_scoreboard_rows(s, app);
     let Some(g) = s.game_log.as_ref() else {
         app.set_game_log_summary(slint::SharedString::new());
         app.set_game_log_rows(Rc::new(slint::VecModel::<GameLogRow>::default()).into());
@@ -7112,4 +7137,392 @@ fn handle_calibration_result(
             }
         }
     }
+}
+
+/// The scoreboard look as set in the panel.
+fn scoreboard_style_from_ui(app: &RecoApp) -> scoreboard::ScoreboardStyle {
+    let position = usize::try_from(app.get_sb_position())
+        .ok()
+        .and_then(|i| scoreboard::Position::ALL.get(i).copied())
+        .unwrap_or_default();
+    scoreboard::ScoreboardStyle {
+        position,
+        size: app.get_sb_size(),
+        text_color: app.get_sb_text_color().trim().to_string(),
+        box_color: app.get_sb_box_color().trim().to_string(),
+        box_opacity: app.get_sb_box_opacity() / 100.0,
+        shadow: app.get_sb_shadow(),
+        team_colors: app.get_sb_team_colors(),
+    }
+    .sanitized()
+}
+
+fn swatch(color: &str) -> slint::Color {
+    match scoreboard::parse_color(color) {
+        Some([r, g, b]) => slint::Color::from_rgb_u8(r, g, b),
+        None => slint::Color::from_argb_u8(0, 0, 0, 0),
+    }
+}
+
+/// Show the saved scoreboard look in the panel.
+fn sync_scoreboard_style(s: &AppState, app: &RecoApp) {
+    let style = s.user_settings.scoreboard.sanitized();
+    app.set_sb_show(s.user_settings.show_scoreboard);
+    app.set_sb_position(style.position.index() as i32);
+    app.set_sb_size(style.size);
+    app.set_sb_text_color(style.text_color.clone().into());
+    app.set_sb_box_color(style.box_color.clone().into());
+    app.set_sb_box_opacity(style.box_opacity * 100.0);
+    app.set_sb_shadow(style.shadow);
+    app.set_sb_team_colors(style.team_colors);
+    app.set_sb_text_swatch(swatch(&style.text_color));
+    app.set_sb_box_swatch(swatch(&style.box_color));
+    app.set_sb_name_max(scoreboard::NAME_MAX_CHARS as i32);
+}
+
+/// Show the log's teams and scores (with the user's fixes).
+fn sync_scoreboard_rows(s: &AppState, app: &RecoApp) {
+    let Some(entry) = s.game_log.as_ref() else {
+        app.set_sb_rows(Rc::new(slint::VecModel::<ScoreRow>::default()).into());
+        app.set_sb_note(slint::SharedString::new());
+        app.set_sb_edited(false);
+        app.set_sb_preview_visible(false);
+        return;
+    };
+    let (home, away) = scoreboard::teams(entry);
+    app.set_sb_home_name(scoreboard::clamp_name(home.label()).into());
+    app.set_sb_away_name(scoreboard::clamp_name(away.label()).into());
+    app.set_sb_home_color(home.color.clone().into());
+    app.set_sb_away_color(away.color.clone().into());
+    app.set_sb_home_swatch(swatch(&home.color));
+    app.set_sb_away_swatch(swatch(&away.color));
+    let (hs, as_) = (
+        scoreboard::Side::of(&home).name,
+        scoreboard::Side::of(&away).name,
+    );
+    let mut score = (0, 0);
+    let mut unplaced = 0;
+    let rows: Vec<ScoreRow> = scoreboard::score_events(entry)
+        .iter()
+        .map(|e| {
+            score = scoreboard::add_points(score, e);
+            let at = game_log::timeline_secs(&entry.recordings, e.ms as f64);
+            if at.is_none() {
+                unplaced += 1;
+            }
+            ScoreRow {
+                time: at
+                    .map(format_clock)
+                    .unwrap_or_else(|| "not in the videos".into())
+                    .into(),
+                team: i32::from(e.team.as_deref() == Some("away")),
+                points: e.points.unwrap_or(0),
+                running: format!("{hs} {} \u{2013} {} {as_}", score.0, score.1).into(),
+                placed: at.is_some(),
+            }
+        })
+        .collect();
+    app.set_sb_rows(Rc::new(slint::VecModel::from(rows)).into());
+    app.set_sb_edited(entry.scoreboard != scoreboard::ScoreEdits::default());
+    app.set_sb_note(if unplaced > 0 {
+        format!("{unplaced} score(s) happened while no video was recording; they count toward the later totals.").into()
+    } else {
+        slint::SharedString::new()
+    });
+}
+
+/// Redraw the preview's scoreboard for the playhead, when what it shows
+/// changed.
+fn refresh_scoreboard_preview(s: &mut AppState, app: &RecoApp) {
+    let frame = app.get_preview_frame().size();
+    let entry = match s.game_log.as_ref() {
+        Some(e) if s.user_settings.show_scoreboard && frame.width > 0 && frame.height > 0 => e,
+        _ => {
+            app.set_sb_preview_visible(false);
+            s.sb_preview_key = None;
+            return;
+        }
+    };
+    let fps = app.get_fps();
+    let secs = if fps > 0.0 {
+        f64::from(app.get_current_frame()) / f64::from(fps)
+    } else {
+        0.0
+    };
+    let (changes, _) =
+        scoreboard::score_changes(&scoreboard::score_events(entry), &entry.recordings);
+    let score = scoreboard::score_at(&changes, secs);
+    let (home, away) = scoreboard::teams(entry);
+    let (home, away) = (scoreboard::Side::of(&home), scoreboard::Side::of(&away));
+    let style = s.user_settings.scoreboard.sanitized();
+    let key = format!(
+        "{score:?}{home:?}{away:?}{style:?}{}x{}",
+        frame.width, frame.height
+    );
+    if s.sb_preview_key.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    match scoreboard::render(&style, &home, &away, score, frame.width, frame.height) {
+        Ok(img) => {
+            let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                img.rgba(),
+                img.width(),
+                img.height(),
+            );
+            let (fw, fh) = (frame.width as f32, frame.height as f32);
+            app.set_sb_preview(slint::Image::from_rgba8(buffer));
+            app.set_sb_preview_x(img.x() as f32 / fw);
+            app.set_sb_preview_y(img.y() as f32 / fh);
+            app.set_sb_preview_w(img.width() as f32 / fw);
+            app.set_sb_preview_h(img.height() as f32 / fh);
+            app.set_sb_preview_visible(true);
+            s.sb_preview_key = Some(key);
+        }
+        Err(e) => {
+            log::warn!("Scoreboard preview: {e}");
+            app.set_sb_preview_visible(false);
+        }
+    }
+}
+
+/// The score events to edit: the user's list, made from the log's on the
+/// first change.
+fn edited_scores(entry: &mut game_log::GameLogEntry) -> &mut Vec<game_log::LogEvent> {
+    if entry.scoreboard.scores.is_none() {
+        entry.scoreboard.scores = Some(scoreboard::score_events(entry));
+    }
+    let scores = entry.scoreboard.scores.as_mut().expect("just set");
+    scores.sort_by_key(|e| e.ms);
+    scores
+}
+
+/// After a scoreboard change: save with the match, show it.
+fn scoreboard_changed(s: &mut AppState, app: &RecoApp) {
+    s.edit.dirty_since.set(Some(Instant::now()));
+    sync_scoreboard_rows(s, app);
+    s.sb_preview_key = None;
+    refresh_scoreboard_preview(s, app);
+}
+
+fn register_scoreboard_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_style_changed(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let style = scoreboard_style_from_ui(&app);
+        app.set_sb_text_swatch(swatch(&app.get_sb_text_color()));
+        app.set_sb_box_swatch(swatch(&app.get_sb_box_color()));
+        s.user_settings.scoreboard = style;
+        s.user_settings.show_scoreboard = app.get_sb_show();
+        s.user_settings.save();
+        s.sb_preview_key = None;
+        refresh_scoreboard_preview(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_teams_changed(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        let team = |name: slint::SharedString, color: slint::SharedString| {
+            let n: String = name.chars().take(scoreboard::NAME_MAX_CHARS).collect();
+            game_log::Team {
+                name: n,
+                short: String::new(),
+                color: color.trim().to_string(),
+            }
+        };
+        let home = team(app.get_sb_home_name(), app.get_sb_home_color());
+        let away = team(app.get_sb_away_name(), app.get_sb_away_color());
+        // Typing past the limit: keep the field at the limit.
+        if app.get_sb_home_name().chars().count() > scoreboard::NAME_MAX_CHARS {
+            app.set_sb_home_name(home.name.clone().into());
+        }
+        if app.get_sb_away_name().chars().count() > scoreboard::NAME_MAX_CHARS {
+            app.set_sb_away_name(away.name.clone().into());
+        }
+        app.set_sb_home_swatch(swatch(&home.color));
+        app.set_sb_away_swatch(swatch(&away.color));
+        entry.scoreboard.home = Some(home);
+        entry.scoreboard.away = Some(away);
+        s.edit.dirty_since.set(Some(Instant::now()));
+        s.sb_preview_key = None;
+        refresh_scoreboard_preview(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_refresh(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        // Skipped while the state is busy; the next frame redraws.
+        if let Ok(mut s) = state_ref.try_borrow_mut() {
+            refresh_scoreboard_preview(&mut s, &app);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_row_team(move |i, team| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        if let Some(e) = usize::try_from(i)
+            .ok()
+            .and_then(|i| edited_scores(entry).get_mut(i))
+        {
+            e.team = Some(if team == 1 { "away" } else { "home" }.into());
+        }
+        scoreboard_changed(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_row_points(move |i, points| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        if let Some(e) = usize::try_from(i)
+            .ok()
+            .and_then(|i| edited_scores(entry).get_mut(i))
+        {
+            e.points = Some(points.clamp(1, 3));
+        }
+        scoreboard_changed(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_row_to_playhead(move |i| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let secs = playhead_secs(&s);
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        let Some(ms) = scoreboard::phone_ms_at(&entry.recordings, secs) else {
+            s.toasts.push(
+                Severity::Warn,
+                "Can't move the score here",
+                "The playhead is in a recording the game log isn't lined up with.",
+            );
+            crate::toast::sync_to_ui(&s.toasts, &app);
+            return;
+        };
+        if let Some(e) = usize::try_from(i)
+            .ok()
+            .and_then(|i| edited_scores(entry).get_mut(i))
+        {
+            e.ms = ms;
+        }
+        scoreboard_changed(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_row_delete(move |i| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        let scores = edited_scores(entry);
+        if let Ok(i) = usize::try_from(i)
+            && i < scores.len()
+        {
+            scores.remove(i);
+        }
+        scoreboard_changed(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_row_go(move |i| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let secs = {
+            let s = state_ref.borrow();
+            let Some(entry) = s.game_log.as_ref() else {
+                return;
+            };
+            let events = scoreboard::score_events(entry);
+            let Some(e) = usize::try_from(i).ok().and_then(|i| events.get(i)) else {
+                return;
+            };
+            game_log::timeline_secs(&entry.recordings, e.ms as f64)
+        };
+        let clip = app.get_clip_duration_secs();
+        if let Some(secs) = secs
+            && clip > 0.0
+        {
+            app.invoke_seek((secs as f32 / clip).clamp(0.0, 1.0));
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_add(move |team, points| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let secs = playhead_secs(&s);
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        let Some(ms) = scoreboard::phone_ms_at(&entry.recordings, secs) else {
+            s.toasts.push(
+                Severity::Warn,
+                "Can't add a score here",
+                "The playhead is in a recording the game log isn't lined up with.",
+            );
+            crate::toast::sync_to_ui(&s.toasts, &app);
+            return;
+        };
+        let scores = edited_scores(entry);
+        scores.push(game_log::LogEvent {
+            ms,
+            kind: "score".into(),
+            team: Some(if team == 1 { "away" } else { "home" }.into()),
+            points: Some(points.clamp(1, 3)),
+        });
+        scores.sort_by_key(|e| e.ms);
+        scoreboard_changed(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_sb_reset(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(entry) = s.game_log.as_mut() else {
+            return;
+        };
+        entry.scoreboard = scoreboard::ScoreEdits::default();
+        scoreboard_changed(&mut s, &app);
+    });
 }

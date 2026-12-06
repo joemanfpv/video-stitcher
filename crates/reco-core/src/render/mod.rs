@@ -4,6 +4,7 @@
 //! stitched panoramic output on the GPU.
 
 pub mod image_adjust;
+pub mod overlay;
 pub mod pipeline;
 pub mod planes;
 pub mod renderer;

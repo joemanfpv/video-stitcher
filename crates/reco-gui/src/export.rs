@@ -411,6 +411,10 @@ struct ExportParams<'a> {
     seam_match: Option<reco_core::render::seam_match::SeamMatchConfig>,
     image_adjust: reco_core::render::image_adjust::ImageAdjust,
     vertical_scale: f32,
+    scoreboard: Option<(
+        crate::scoreboard::ScoreboardStyle,
+        crate::game_log::GameLogEntry,
+    )>,
     start_secs: f32,
     end_secs: f32,
     keep_segments: Option<Vec<(f32, f32)>>,
@@ -439,6 +443,10 @@ pub fn run_export(
     seam_match: Option<reco_core::render::seam_match::SeamMatchConfig>,
     image_adjust: reco_core::render::image_adjust::ImageAdjust,
     vertical_scale: f32,
+    scoreboard: Option<(
+        crate::scoreboard::ScoreboardStyle,
+        crate::game_log::GameLogEntry,
+    )>,
     start_secs: f32,
     end_secs: f32,
     keep_segments: Option<Vec<(f32, f32)>>,
@@ -463,6 +471,7 @@ pub fn run_export(
         seam_match,
         image_adjust,
         vertical_scale,
+        scoreboard,
         start_secs,
         end_secs,
         keep_segments,
@@ -785,6 +794,22 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
                 log::warn!("Vertical scale: {e}");
             }
         });
+    }
+
+    // Scoreboard from the game log, drawn over the rendered video (pass 1's
+    // throwaway video needs none).
+    if let Some((style, entry)) = p.scoreboard.as_ref()
+        && !matches!(pass, Pass::Analyze { .. })
+    {
+        match crate::scoreboard::overlay_track(style, entry, width, height) {
+            Ok(track) => {
+                log::info!("Export: scoreboard with {} score state(s)", track.len());
+                job = job.on_session(move |session, _| {
+                    session.set_overlay_track(Some(track.clone()));
+                });
+            }
+            Err(e) => log::warn!("Scoreboard not drawn: {e}"),
+        }
     }
 
     if let Some(segments) = p.keep_segments.clone() {

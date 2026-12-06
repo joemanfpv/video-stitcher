@@ -649,6 +649,7 @@ impl StitchSession {
         &mut self,
         render_commands: wgpu::CommandBuffer,
     ) -> Result<(), SessionError> {
+        let render_commands = self.with_overlay(render_commands);
         let readback_t0 = std::time::Instant::now();
         let nv12_data = self.nv12_converter.convert_and_readback(
             self.core.gpu(),
@@ -687,6 +688,7 @@ impl StitchSession {
         &mut self,
         render_commands: wgpu::CommandBuffer,
     ) -> Result<Option<&[u8]>, SessionError> {
+        let render_commands = self.with_overlay(render_commands);
         let nv12_data = self.nv12_converter.convert_and_readback(
             self.core.gpu(),
             self.core.pipeline().render_target(),

@@ -110,6 +110,15 @@ pub struct StitchSession {
     /// Source time (seconds) of the frame last pulled from the source,
     /// when the source reports frame positions. Handed to the panner.
     pub(crate) source_secs: Option<f64>,
+    /// Source time of the frame being rendered (the lookahead loop renders
+    /// frames pulled earlier); `None` falls back to `source_secs`.
+    pub(crate) render_secs: Option<f64>,
+    /// Images drawn over the output by source time
+    /// ([`Self::set_overlay_track`]), with their GPU pass.
+    pub(crate) overlay: Option<(
+        crate::render::overlay::OverlayTrack,
+        crate::render::overlay::OverlayPass,
+    )>,
     /// Tripod sway measurement on a worker thread, when enabled
     /// ([`Self::set_stabilizer`]).
     pub(crate) stabilizer: Option<crate::stabilize::SwayCorrections>,
@@ -272,6 +281,8 @@ impl StitchSession {
             last_world_state: crate::detect::tracker::WorldState::default(),
             skip_detection: false,
             source_secs: None,
+            render_secs: None,
+            overlay: None,
             stabilizer: None,
             sway: [0.0; 3],
             sway_seq: None,
@@ -373,6 +384,42 @@ impl StitchSession {
         self.stabilizer = Some(crate::stabilize::SwayCorrections::Live(
             crate::stabilize::BackgroundStabilizer::with(stab),
         ));
+    }
+
+    /// Draw `track`'s images over the output frames by source time
+    /// (see [`crate::render::overlay`]); `None` removes the overlay. Needs
+    /// a source that reports frame positions; without one nothing shows.
+    pub fn set_overlay_track(&mut self, track: Option<crate::render::overlay::OverlayTrack>) {
+        self.overlay = track.filter(|t| !t.is_empty()).map(|t| {
+            let format = self.core.pipeline().render_target().format();
+            let pass = crate::render::overlay::OverlayPass::new(self.core.gpu(), format);
+            (t, pass)
+        });
+    }
+
+    /// Append the overlay's draw for the frame being rendered after
+    /// `render_commands` (submitting those first), or pass them through.
+    pub(crate) fn with_overlay(
+        &mut self,
+        render_commands: wgpu::CommandBuffer,
+    ) -> wgpu::CommandBuffer {
+        let Some(secs) = self.render_secs.or(self.source_secs) else {
+            return render_commands;
+        };
+        let Some((track, pass)) = self.overlay.as_mut() else {
+            return render_commands;
+        };
+        let target = self.core.pipeline().render_target();
+        match pass.encode(self.core.gpu(), track, secs, target) {
+            Some(overlay) => {
+                self.core
+                    .gpu()
+                    .queue
+                    .submit(std::iter::once(render_commands));
+                overlay
+            }
+            None => render_commands,
+        }
     }
 
     /// Cancel tripod sway with saved per-frame `corrections` (by source

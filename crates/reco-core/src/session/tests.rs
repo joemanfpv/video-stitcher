@@ -545,3 +545,73 @@ fn frame_time_reaches_detector() {
         assert!((t - expect).abs() < 1e-9, "{times:?}");
     }
 }
+
+/// Each recorded frame: width and luma plane.
+type LumaFrames = Arc<Mutex<Vec<(u32, Vec<u8>)>>>;
+
+/// Encoder keeping each frame's luma plane.
+struct LumaRecorder {
+    frames: LumaFrames,
+}
+
+impl Encoder for LumaRecorder {
+    fn submit(&mut self, frame: OutputFrame<'_>) -> Result<(), EncodeError> {
+        let luma = (frame.width * frame.height) as usize;
+        self.frames
+            .lock()
+            .unwrap()
+            .push((frame.width, frame.data[..luma].to_vec()));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), EncodeError> {
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore] // requires GPU
+fn overlay_shows_from_its_source_time() {
+    use crate::render::overlay::{OverlayImage, OverlayTrack};
+
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let encoder = LumaRecorder {
+        frames: Arc::clone(&frames),
+    };
+    let mut session = build_test_session(Some(Box::new(encoder)), None, 1).expect("session build");
+    // A white 16x16 square at (8, 8) from 1 s (frame 30 at 30 fps).
+    let white = OverlayImage::new(8, 8, 16, 16, vec![255; 16 * 16 * 4]).unwrap();
+    let track = OverlayTrack::new(vec![(1.0, Some(Arc::new(white)))]).unwrap();
+    session.set_overlay_track(Some(track));
+
+    let mut source = MockSource::new(45);
+    source.next_position = Some(0);
+    let interrupted = AtomicBool::new(false);
+    session
+        .run(&mut source, u64::MAX, &interrupted, None)
+        .expect("run");
+    session.finish().expect("finish");
+
+    let frames = frames.lock().unwrap();
+    assert!(frames.len() >= 44, "frames: {}", frames.len());
+    let y_at = |f: &(u32, Vec<u8>), x: u32, y: u32| f.1[(y * f.0 + x) as usize];
+    // Before 1 s: the square's spot looks like the rest of the frame.
+    let before = &frames[10];
+    assert!(
+        (i32::from(y_at(before, 16, 16)) - i32::from(y_at(before, 48, 48))).abs() < 20,
+        "no overlay yet: {} vs {}",
+        y_at(before, 16, 16),
+        y_at(before, 48, 48)
+    );
+    // After: white inside the square, unchanged outside.
+    let after = &frames[40];
+    assert!(
+        y_at(after, 16, 16) > 220,
+        "overlay: {}",
+        y_at(after, 16, 16)
+    );
+    assert!(
+        (i32::from(y_at(after, 48, 48)) - i32::from(y_at(before, 48, 48))).abs() < 3,
+        "outside untouched"
+    );
+}

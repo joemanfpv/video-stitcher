@@ -57,6 +57,8 @@ base64 = "0.22"
 ureq = "3"
 uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
+# Scoreboard text (bundled font, see assets/fonts).
+ab_glyph = "0.2"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }

@@ -56,6 +56,15 @@ pub struct GuiSettings {
     /// Which left pane sections are open.
     #[serde(default)]
     pub panel_sections: PanelSections,
+    /// Width of the left panel, logical pixels.
+    #[serde(default = "default_left_panel_width")]
+    pub left_panel_width: f32,
+    /// Draw the game log's scoreboard over exports.
+    #[serde(default = "default_true")]
+    pub show_scoreboard: bool,
+    /// How the scoreboard looks.
+    #[serde(default)]
+    pub scoreboard: crate::scoreboard::ScoreboardStyle,
 
     /// Last chosen AI model path (YOLOv26n, RF-DETR, etc.) so the
     /// export dialog doesn't force the user to pick it every time.
@@ -225,6 +234,12 @@ fn default_blend_width() -> f32 {
 fn default_seam_match_reach() -> f32 {
     20.0
 }
+fn default_left_panel_width() -> f32 {
+    320.0
+}
+fn default_true() -> bool {
+    true
+}
 fn default_vertical_scale() -> f32 {
     1.0
 }
@@ -245,6 +260,9 @@ impl Default for GuiSettings {
             seam_match_reach: default_seam_match_reach(),
             vertical_scale: default_vertical_scale(),
             panel_sections: PanelSections::default(),
+            left_panel_width: default_left_panel_width(),
+            show_scoreboard: true,
+            scoreboard: Default::default(),
             ai_model_path: None,
             ai_player_model_path: None,
             ai_ball_crop_model_path: None,

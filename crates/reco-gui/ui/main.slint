@@ -629,6 +629,18 @@ export struct GameLogRow {
     warn: bool,
 }
 
+// One score event in the Edit scores window.
+export struct ScoreRow {
+    // Where it lands on the timeline ("not in the videos" when nowhere).
+    time: string,
+    // 0 home, 1 away.
+    team: int,
+    points: int,
+    // Running score after it.
+    running: string,
+    placed: bool,
+}
+
 export struct SyncRow {
     label: string,
     offset: int,
@@ -863,6 +875,94 @@ component SegmentList inherits Rectangle {
             background: #8ae68a;
         }
     }
+}
+
+// A scoreboard team: name and color fields with a swatch.
+component SbTeamRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> name;
+    in-out property <string> color-text;
+    in property <color> swatch;
+    in property <int> name-max;
+    callback changed();
+    spacing: 4px;
+    Text {
+        text: root.label;
+        color: #aaa;
+        font-size: 11px;
+        width: 36px;
+        vertical-alignment: center;
+    }
+    LineEdit {
+        text <=> root.name;
+        placeholder-text: "Name (up to " + root.name-max + " characters)";
+        horizontal-stretch: 1;
+        edited => { root.changed(); }
+    }
+    LineEdit {
+        text <=> root.color-text;
+        placeholder-text: "#rrggbb";
+        width: 76px;
+        edited => { root.changed(); }
+    }
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: #888;
+        background: root.swatch;
+    }
+}
+
+// A scoreboard color: hex field, swatch, and preset dots.
+component SbColorRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> color-text;
+    in property <color> swatch;
+    in property <[color]> presets;
+    in property <[string]> preset-names;
+    callback changed();
+    spacing: 4px;
+    Text {
+        text: root.label;
+        color: #aaa;
+        font-size: 11px;
+        width: 64px;
+        vertical-alignment: center;
+    }
+    LineEdit {
+        text <=> root.color-text;
+        placeholder-text: "#rrggbb";
+        width: 76px;
+        edited => { root.changed(); }
+    }
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: #888;
+        background: root.swatch;
+    }
+    for c[i] in root.presets: Rectangle {
+        width: 18px;
+        height: 18px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: #666;
+        background: c;
+        TouchArea {
+            clicked => {
+                root.color-text = root.preset-names[i];
+                root.changed();
+            }
+        }
+    }
+    Rectangle { horizontal-stretch: 1; }
 }
 
 export component RecoApp inherits Window {
@@ -1294,6 +1394,51 @@ export component RecoApp inherits Window {
     callback remove-game-log();
     callback game-log-line-up(int);
     callback game-log-apply(float, float, float);
+
+    // Scoreboard drawn from the game log (style app-wide, teams and
+    // score corrections saved with the match).
+    in-out property <bool> sb-show: true;
+    in-out property <int> sb-position: 4;
+    in-out property <float> sb-size: 100;
+    in-out property <string> sb-text-color: "#ffffff";
+    in-out property <string> sb-box-color: "#101014";
+    in-out property <float> sb-box-opacity: 80;
+    in-out property <bool> sb-shadow: true;
+    in-out property <bool> sb-team-colors: true;
+    in-out property <color> sb-text-swatch: #ffffff;
+    in-out property <color> sb-box-swatch: #101014;
+    in-out property <string> sb-home-name: "";
+    in-out property <string> sb-away-name: "";
+    in-out property <string> sb-home-color: "";
+    in-out property <string> sb-away-color: "";
+    in-out property <color> sb-home-swatch: transparent;
+    in-out property <color> sb-away-swatch: transparent;
+    in-out property <int> sb-name-max: 20;
+    in-out property <[ScoreRow]> sb-rows: [];
+    in-out property <bool> sb-edited: false;
+    in-out property <string> sb-note: "";
+    in-out property <bool> sb-editor-open: false;
+    in-out property <int> sb-add-team: 0;
+    in-out property <int> sb-add-points: 1;
+    // The preview's scoreboard image and where it sits, as fractions of
+    // the preview frame.
+    in-out property <image> sb-preview;
+    in-out property <bool> sb-preview-visible: false;
+    in-out property <float> sb-preview-x: 0;
+    in-out property <float> sb-preview-y: 0;
+    in-out property <float> sb-preview-w: 0;
+    in-out property <float> sb-preview-h: 0;
+    callback sb-style-changed();
+    callback sb-teams-changed();
+    callback sb-refresh();
+    callback sb-row-team(int, int);
+    callback sb-row-points(int, int);
+    callback sb-row-to-playhead(int);
+    callback sb-row-delete(int);
+    callback sb-row-go(int);
+    callback sb-add(int, int);
+    callback sb-reset();
+    changed current-frame => { root.sb-refresh(); }
     callback cancel-sync();
     callback set-recording-sync(int, int);
     callback clear-recording-sync();
@@ -1411,7 +1556,9 @@ export component RecoApp inherits Window {
     // Left panel (files) visibility.
     in-out property <bool> files-panel-open: false;
     // Panel widths (resizable via drag handles).
-    in-out property <length> left-panel-width: 260px;
+    in-out property <length> left-panel-width: 320px;
+    // Drag of the left panel's edge ended (the width is saved).
+    callback left-panel-resized();
     in-out property <length> right-panel-width: 280px;
 
     // Keyboard handling. The FocusScope must *wrap* the content so
@@ -1563,25 +1710,42 @@ export component RecoApp inherits Window {
             // ── Left files panel ──
             if root.files-panel-open: Rectangle {
                 background: root.bg-panel;
-                width: root.left-panel-width;
+                // Never narrower than its content needs (plus the
+                // scrollbar), so nothing is cut off.
+                width: max(root.left-panel-width, min(640px, left-content.min-width + 16px));
 
                 // Clicking empty space in the panel unfocuses active text inputs
                 TouchArea {
                     clicked => { root.refocus(); }
                 }
 
-                // Resize handle on the right edge
+                // Resize handle on the right edge (drag to widen).
                 Rectangle {
-                    x: parent.width - 4px;
+                    x: parent.width - 6px;
                     width: 6px;
                     height: parent.height;
-                    background: left-resize.has-hover || left-resize.pressed ? #555 : #333;
+                    background: left-resize.has-hover || left-resize.pressed ? #6a6a6a : #3a3a3a;
+
+                    // Grip marks in the middle.
+                    for i in 3: Rectangle {
+                        x: 2px;
+                        y: parent.height / 2 - 10px + i * 8px;
+                        width: 2px;
+                        height: 4px;
+                        border-radius: 1px;
+                        background: #999;
+                    }
 
                     left-resize := TouchArea {
                         mouse-cursor: ew-resize;
                         moved => {
                             if (self.pressed) {
-                                root.left-panel-width = max(180px, root.left-panel-width + (self.mouse-x - self.pressed-x));
+                                root.left-panel-width = min(900px, max(left-content.min-width + 16px, root.left-panel-width + (self.mouse-x - self.pressed-x)));
+                            }
+                        }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.up) {
+                                root.left-panel-resized();
                             }
                         }
                     }
@@ -1589,8 +1753,9 @@ export component RecoApp inherits Window {
 
                 ScrollView {
                     horizontal-scrollbar-policy: always-off;
+                    width: parent.width - 6px;
 
-                    VerticalLayout {
+                    left-content := VerticalLayout {
                         padding: 10px;
                         spacing: 8px;
                         alignment: start;
@@ -2072,6 +2237,114 @@ export component RecoApp inherits Window {
                                     font-size: 10px;
                                     wrap: word-wrap;
                                 }
+
+                                Rectangle { height: 1px; background: root.border-mid; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    CheckBox {
+                                        text: "Scoreboard on exports";
+                                        checked <=> root.sb-show;
+                                        toggled => { root.sb-style-changed(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button {
+                                        text: "Edit scores...";
+                                        clicked => { root.sb-editor-open = true; }
+                                    }
+                                }
+                                if root.sb-show: VerticalLayout {
+                                    spacing: 6px;
+                                    SbTeamRow {
+                                        label: "Home";
+                                        name <=> root.sb-home-name;
+                                        color-text <=> root.sb-home-color;
+                                        swatch: root.sb-home-swatch;
+                                        name-max: root.sb-name-max;
+                                        changed => { root.sb-teams-changed(); }
+                                    }
+                                    SbTeamRow {
+                                        label: "Away";
+                                        name <=> root.sb-away-name;
+                                        color-text <=> root.sb-away-color;
+                                        swatch: root.sb-away-swatch;
+                                        name-max: root.sb-name-max;
+                                        changed => { root.sb-teams-changed(); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text { text: "Position"; color: #aaa; font-size: 11px; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right"];
+                                            current-index <=> root.sb-position;
+                                            horizontal-stretch: 1;
+                                            selected => { root.sb-style-changed(); }
+                                        }
+                                    }
+                                    NumericSlider {
+                                        label: "Size";
+                                        minimum: 50;
+                                        maximum: 200;
+                                        value <=> root.sb-size;
+                                        step: 5;
+                                        suffix: "%";
+                                        decimals: 0;
+                                        tip: "Scoreboard size. 100 = about 6% of the picture height.";
+                                        changed(v) => { root.sb-style-changed(); }
+                                    }
+                                    SbColorRow {
+                                        label: "Text color";
+                                        color-text <=> root.sb-text-color;
+                                        swatch: root.sb-text-swatch;
+                                        presets: [#ffffff, #ffd400, #000000];
+                                        preset-names: ["#ffffff", "#ffd400", "#000000"];
+                                        changed => { root.sb-style-changed(); }
+                                    }
+                                    SbColorRow {
+                                        label: "Box color";
+                                        color-text <=> root.sb-box-color;
+                                        swatch: root.sb-box-swatch;
+                                        presets: [#101014, #ffffff, #0b2a5b];
+                                        preset-names: ["#101014", "#ffffff", "#0b2a5b"];
+                                        changed => { root.sb-style-changed(); }
+                                    }
+                                    NumericSlider {
+                                        label: "Box opacity";
+                                        minimum: 0;
+                                        maximum: 100;
+                                        value <=> root.sb-box-opacity;
+                                        step: 5;
+                                        suffix: "%";
+                                        decimals: 0;
+                                        tip: "0 = text only, 100 = solid box.";
+                                        changed(v) => { root.sb-style-changed(); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        CheckBox {
+                                            text: "Shadow";
+                                            checked <=> root.sb-shadow;
+                                            toggled => { root.sb-style-changed(); }
+                                        }
+                                        CheckBox {
+                                            text: "Team colors";
+                                            checked <=> root.sb-team-colors;
+                                            toggled => { root.sb-style-changed(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    Text {
+                                        text: "The look applies to every match; names and score fixes are saved with this one.";
+                                        color: #777;
+                                        font-size: 10px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if root.sb-note != "": Text {
+                                    text: root.sb-note;
+                                    color: #e6c36a;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
 
@@ -2195,6 +2468,20 @@ export component RecoApp inherits Window {
                         image-fit: contain;
                         width: 100%;
                         height: 100%;
+                    }
+
+                    // The scoreboard at the playhead, placed on the
+                    // frame as the export will draw it.
+                    if root.files-loaded && root.sb-preview-visible && !root.export-in-progress: Image {
+                        property <float> frame-aspect: root.preview-frame.width / max(1, root.preview-frame.height);
+                        property <length> frame-w: min(preview-box.width, preview-box.height * frame-aspect);
+                        property <length> frame-h: frame-w / frame-aspect;
+                        x: (preview-box.width - frame-w) / 2 + root.sb-preview-x * frame-w;
+                        y: (preview-box.height - frame-h) / 2 + root.sb-preview-y * frame-h;
+                        width: root.sb-preview-w * frame-w;
+                        height: root.sb-preview-h * frame-h;
+                        source: root.sb-preview;
+                        image-fit: fill;
                     }
 
                     // Preview is released during export to free VRAM; show
@@ -2834,6 +3121,143 @@ export component RecoApp inherits Window {
             }
         }
         }  // close VerticalBox
+
+        // ── Edit scores dialog (modal) ──
+        if root.sb-editor-open: Rectangle {
+            background: root.bg-scrim;
+            TouchArea {
+                clicked => { root.sb-editor-open = false; }
+            }
+
+            Rectangle {
+                width: min(parent.width - 40px, 680px);
+                height: min(parent.height - 40px, 640px);
+                background: root.bg-surface;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: root.border-mid;
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Scores";
+                            color: #fff;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.sb-edited: Button {
+                            text: "Reset to log";
+                            clicked => { root.sb-reset(); }
+                        }
+                        Button {
+                            text: "Close";
+                            clicked => { root.sb-editor-open = false; }
+                        }
+                    }
+                    Text {
+                        text: "Click a time to see that moment. 'To playhead' moves a score to the current frame (" + root.current-time-text + "), e.g. when it was tapped late. Changes are saved with this match; the log file is not changed.";
+                        color: #999;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 2px;
+                            if root.sb-rows.length == 0: Text {
+                                text: "No scores yet.";
+                                color: #888;
+                                font-size: 12px;
+                            }
+                            for row[i] in root.sb-rows: Rectangle {
+                                height: 34px;
+                                border-radius: 4px;
+                                background: mod(i, 2) == 0 ? #ffffff0a : transparent;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    spacing: 6px;
+                                    Button {
+                                        text: row.time;
+                                        width: 110px;
+                                        enabled: row.placed;
+                                        clicked => { root.sb-row-go(i); }
+                                    }
+                                    ComboBox {
+                                        model: [root.sb-home-name, root.sb-away-name];
+                                        current-index: row.team;
+                                        width: 170px;
+                                        selected => { root.sb-row-team(i, self.current-index); }
+                                    }
+                                    ComboBox {
+                                        model: ["+1", "+2", "+3"];
+                                        current-index: row.points - 1;
+                                        width: 70px;
+                                        selected => { root.sb-row-points(i, self.current-index + 1); }
+                                    }
+                                    Text {
+                                        text: row.running;
+                                        color: #ddd;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Button {
+                                        text: "To playhead";
+                                        clicked => { root.sb-row-to-playhead(i); }
+                                    }
+                                    Button {
+                                        text: "Delete";
+                                        clicked => { root.sb-row-delete(i); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Add at " + root.current-time-text + ":";
+                            color: #aaa;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            model: [root.sb-home-name, root.sb-away-name];
+                            current-index <=> root.sb-add-team;
+                            width: 170px;
+                        }
+                        ComboBox {
+                            model: ["+1", "+2", "+3"];
+                            current-index: root.sb-add-points - 1;
+                            width: 70px;
+                            selected => { root.sb-add-points = self.current-index + 1; }
+                        }
+                        Button {
+                            text: "Add";
+                            clicked => { root.sb-add(root.sb-add-team, root.sb-add-points); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.sb-note != "": Text {
+                        text: root.sb-note;
+                        color: #e6c36a;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
 
         // ── Recent files dialog (modal) ──
         // Three columns (Left / Right / Calibration). Each entry is a

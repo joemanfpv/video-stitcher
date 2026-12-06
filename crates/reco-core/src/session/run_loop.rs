@@ -227,13 +227,16 @@ impl StitchSession {
             self.core.pipeline_mut().set_frame_rotation(sway);
         }
         let frame_t0 = std::time::Instant::now();
-        self.process_frame_any(
+        self.render_secs = oldest.source_secs;
+        let rendered = self.process_frame_any(
             &oldest.frame,
             start.elapsed(),
             oldest.decode_time,
             frame_t0,
             ctx,
-        )?;
+        );
+        self.render_secs = None;
+        rendered?;
 
         if let (Some(slot), Some(ref mut pool)) = (oldest.vram_slot, self.vram_pool.as_mut()) {
             pool.release(slot);

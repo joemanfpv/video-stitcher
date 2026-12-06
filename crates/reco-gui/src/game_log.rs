@@ -16,8 +16,8 @@
 //!    the export range.
 //!
 //! The log and the placement are saved with the match ([`crate::edit_file`])
-//! so cuts can be redone with other padding; scores wait for the
-//! scoreboard overlay. Pure data, no Slint types, so it is unit tested
+//! so cuts can be redone with other padding; the scores drive the
+//! scoreboard overlay ([`crate::scoreboard`]). Pure data, no Slint types, so it is unit tested
 //! here; [`start_scan`] runs the tone search on a background thread.
 
 use std::path::PathBuf;
@@ -615,6 +615,9 @@ pub struct GameLogEntry {
     /// The cuts last made from the log (replaced when they are redone).
     #[serde(default)]
     pub cuts: Vec<CutEntry>,
+    /// The user's scoreboard corrections (team names, scores).
+    #[serde(default)]
+    pub scoreboard: crate::scoreboard::ScoreEdits,
 }
 
 /// A running tone search.

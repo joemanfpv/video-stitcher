@@ -5691,6 +5691,7 @@ dependencies = [
 name = "reco-gui"
 version = "0.5.4"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "arboard",
  "base64",
