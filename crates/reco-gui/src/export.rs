@@ -137,6 +137,7 @@ impl PlannedUi {
             fov_wide_deg: wide,
             preferred_fov_deg: Some(preferred),
             pitch_deg: framing.pitch_deg,
+            fit_coverage: framing.fits_coverage(),
             max_pan_speed_deg_s: f64::from(max_pan_speed_deg.max(1.0)),
             ball_margin_deg: f64::from(self.ball_margin_deg.max(0.0)),
             still_weight: still,
@@ -787,6 +788,11 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
             }
         });
     }
+    // Black edges allowed (constrained look off for this match): the
+    // export renders the camera's pose as it is.
+    if !p.autocam.camera_framing.fits_coverage() {
+        job = job.on_session(|session, _| session.set_constrained_look(false));
+    }
     if p.vertical_scale != 1.0 {
         let scale = p.vertical_scale;
         job = job.on_session(move |session, _| {
@@ -1069,5 +1075,17 @@ mod tests {
         }
         .planner_config(&CameraFraming::default(), 20.0);
         assert!(steady.still_weight > def.still_weight * 3.9);
+        // The match's constrained look decides whether the zoom fits the
+        // coverage (on unless turned off).
+        assert!(def.fit_coverage);
+        let black_ok = CameraFraming {
+            constrained_look: Some(false),
+            ..Default::default()
+        };
+        assert!(
+            !PlannedUi::default()
+                .planner_config(&black_ok, 20.0)
+                .fit_coverage
+        );
     }
 }

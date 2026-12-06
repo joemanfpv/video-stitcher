@@ -114,6 +114,11 @@ pub struct PlannerConfig {
     /// How far past midcourt (degrees) play must go before the half-court
     /// view switches sides, so play around the line doesn't flip it.
     pub half_court_switch_deg: f64,
+    /// Keep the view inside what the cameras cover: the widest zoom is
+    /// capped at the panorama's narrowest height (see
+    /// [`PlanScene::fov_cap_deg`]). Off allows black edges in exchange
+    /// for wider shots.
+    pub fit_coverage: bool,
     /// Cost per degree per second of view half-width: higher = tighter
     /// shots, more moving. Used when no
     /// [`preferred_fov_deg`](Self::preferred_fov_deg) is set.
@@ -181,6 +186,7 @@ impl Default for PlannerConfig {
             goal_hold_secs: 2.0,
             half_court_weight: 0.0,
             half_court_switch_deg: 8.0,
+            fit_coverage: true,
             tight_weight: 1.0,
             preferred_fov_deg: None,
             preferred_weight: 3.0,

@@ -26,8 +26,9 @@ impl StitchSession {
         // convert to the user-space pitch the renderer expects (the
         // view_matrix applies rig_tilt as a basis rotation, so the
         // render-site pitch must compensate via rig_correction).
+        let constrained = self.core.constrained_look();
         if let Some(coverage) = self.core.coverage() {
-            if let Some(ref mut fov) = pos.fov_degrees {
+            if constrained && let Some(ref mut fov) = pos.fov_degrees {
                 *fov = fov.min(coverage.max_fov_degrees());
             }
             let fov = pos
@@ -37,7 +38,14 @@ impl StitchSession {
             let rig_tilt = self.core.pipeline().viewport().rig_tilt;
             // Clamp in world space (rig_tilt=0 so coverage stays in
             // the panorama's native coordinate system).
-            let clamped = coverage.safe_clamp(pos.yaw, pos.pitch, fov, aspect, 0.0);
+            let clamped = if constrained {
+                coverage.safe_clamp(pos.yaw, pos.pitch, fov, aspect, 0.0)
+            } else {
+                crate::projection::ClampedPosition {
+                    yaw: pos.yaw,
+                    pitch: pos.pitch,
+                }
+            };
             pos.yaw = clamped.yaw;
             // Convert world (yaw, pitch) to render-space via exact
             // quaternion inversion of view_matrix's tilt+roll basis.

@@ -386,6 +386,14 @@ impl StitchSession {
         ));
     }
 
+    /// Keep each output view inside the cameras' coverage (default on):
+    /// the zoom is capped and the pan and tilt are nudged so no black
+    /// shows. Off renders the panner's pose as it is, black edges
+    /// included.
+    pub fn set_constrained_look(&mut self, enabled: bool) {
+        self.core.set_constrained_look(enabled);
+    }
+
     /// Draw `track`'s images over the output frames by source time
     /// (see [`crate::render::overlay`]); `None` removes the overlay. Needs
     /// a source that reports frame positions; without one nothing shows.

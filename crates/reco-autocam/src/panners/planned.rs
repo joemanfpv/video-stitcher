@@ -42,7 +42,12 @@ fn plan_scene(
             goals_deg: goals_deg.to_vec(),
         };
     };
-    let cap = f64::from(cov.max_fov_degrees());
+    // With black edges allowed, the configured widest view stands.
+    let cap = if config.fit_coverage {
+        f64::from(cov.max_fov_degrees())
+    } else {
+        config.fov_wide_deg
+    };
     let (p_lo, p_hi) = cov.pitch_range();
     let (edge_lo, edge_hi) = cov.yaw_range();
     let mut lo = f64::NEG_INFINITY;

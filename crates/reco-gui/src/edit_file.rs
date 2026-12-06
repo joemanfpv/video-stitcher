@@ -91,6 +91,18 @@ pub struct CameraFraming {
     /// Camera tilt, degrees against the horizon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch_deg: Option<f64>,
+    /// Keep views inside the cameras' coverage (the preview's
+    /// "constrained look"); `Some(false)` allows black edges, also in
+    /// the export. `None` = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constrained_look: Option<bool>,
+}
+
+impl CameraFraming {
+    /// Whether views stay inside the coverage (default on).
+    pub fn fits_coverage(&self) -> bool {
+        self.constrained_look.unwrap_or(true)
+    }
 }
 
 impl CameraFraming {

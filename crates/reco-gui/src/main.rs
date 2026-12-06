@@ -328,6 +328,13 @@ struct AppState {
     /// calibration debug where the user wants to see beyond the stitched
     /// region. Bound to the Slint `use-constrained-look` checkbox.
     use_constrained_look: bool,
+    /// While choosing the export framing: the widest view the export can
+    /// show (the planned camera holds one widest zoom that fits the
+    /// panorama everywhere), so the preview never frames wider.
+    framing_fov_cap: Option<f32>,
+    /// While framing with the tilt locked: the held tilt, degrees against
+    /// the horizon (as the planned camera holds it).
+    framing_tilt_deg: Option<f32>,
     /// When true, the preview shows a single camera through orthographic
     /// projection instead of the stitched panorama.
     lens_preview_active: bool,
@@ -590,6 +597,8 @@ impl AppState {
             cal_baseline_left_params: None,
             cal_baseline_right_params: None,
             use_constrained_look: true,
+            framing_fov_cap: None,
+            framing_tilt_deg: None,
             lens_preview_active: false,
             lens_preview_side: "left".into(),
             lens_correction_amount: 1.0,
@@ -1246,19 +1255,45 @@ impl AppState {
     /// Clamp the pose through the coverage boundary so pan input
     /// cannot set an unreachable goal. Delegates to
     /// `PoseControl::clamp_via_coverage`.
+    /// While framing, the export's zoom limit applies even with the
+    /// constrained look off (the export doesn't read that switch).
     fn clamp_targets(&mut self) {
-        if !self.use_constrained_look {
-            return;
+        // Locked tilt: the pitch that renders at that tilt for the yaw
+        // (inverse of rig_correction::render_pitch).
+        if let Some(tilt) = self.framing_tilt_deg {
+            let rig_tilt = self
+                .bridge
+                .as_ref()
+                .map_or(0.0, |b| b.renderer().pipeline().viewport().rig_tilt);
+            let yaw = self.pose.target_pose().yaw;
+            let pitch = tilt.to_radians() + (yaw.cos() * rig_tilt.tan()).atan();
+            IntentTranslator::new(&mut self.pose)
+                .dispatch(ControlIntent::Pose(PoseIntent::SetPitchRad(pitch)));
         }
-        let Some(bridge) = self.bridge.as_ref() else {
-            return;
-        };
-        let renderer = bridge.renderer();
-        let (vw, vh) = bridge.viewport_size();
-        let aspect = renderer.pipeline().view_aspect(vw as f32 / vh as f32);
-        let rig_tilt = renderer.pipeline().viewport().rig_tilt;
-        self.pose
-            .clamp_via_coverage(renderer.coverage(), aspect, rig_tilt);
+        if self.use_constrained_look
+            && let Some(bridge) = self.bridge.as_ref()
+        {
+            let renderer = bridge.renderer();
+            let (vw, vh) = bridge.viewport_size();
+            let aspect = renderer.pipeline().view_aspect(vw as f32 / vh as f32);
+            let rig_tilt = renderer.pipeline().viewport().rig_tilt;
+            self.pose
+                .clamp_via_coverage(renderer.coverage(), aspect, rig_tilt);
+        }
+        if let Some(cap) = self.framing_fov_cap
+            && self.pose.target_pose().fov_degrees.is_some_and(|f| f > cap)
+        {
+            IntentTranslator::new(&mut self.pose)
+                .dispatch(ControlIntent::Pose(PoseIntent::SetFovDeg(cap)));
+        }
+    }
+
+    /// The widest view the export can show: the planned camera's zoom
+    /// cap, the narrowest vertical coverage across the panorama.
+    fn export_fov_cap(&self) -> Option<f32> {
+        self.bridge
+            .as_ref()
+            .map(|b| b.renderer().coverage().max_fov_degrees())
     }
 
     /// Seek by a relative number of seconds (positive = forward).
@@ -3114,6 +3149,48 @@ fn main() -> anyhow::Result<()> {
     register_scoreboard_callbacks(&app, &state);
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
+    app.on_framing_tilt_changed(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        s.framing_tilt_deg =
+            (app.get_framing_mode() && app.get_framing_tilt_lock()).then(|| app.get_framing_tilt());
+        s.clamp_targets();
+        s.preview_dirty = true;
+    });
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
+    app.on_framing_mode_changed(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let cap = s.export_fov_cap().filter(|_| s.use_constrained_look);
+        let on = app.get_framing_mode();
+        s.framing_fov_cap = if on { cap } else { None };
+        app.set_framing_fov_cap(cap.unwrap_or(0.0));
+        // Start from the saved tilt, else the view's.
+        if on {
+            let rig_tilt = s
+                .bridge
+                .as_ref()
+                .map_or(0.0, |b| b.renderer().pipeline().viewport().rig_tilt);
+            let tilt = s
+                .camera_framing
+                .pitch_deg
+                .map(|p| p as f32)
+                .unwrap_or_else(|| s.pose.render_pose(rig_tilt).pitch.to_degrees());
+            let tilt = (tilt * 2.0).round() / 2.0;
+            app.set_framing_tilt(tilt.clamp(-45.0, 20.0));
+        }
+        s.framing_tilt_deg = (on && app.get_framing_tilt_lock()).then(|| app.get_framing_tilt());
+        s.clamp_targets();
+        s.preview_dirty = true;
+        sync_framing(&s, &app);
+    });
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(&state);
     app.on_left_panel_resized(move || {
         let Some(app) = app_weak.upgrade() else {
             return;
@@ -3731,6 +3808,14 @@ fn main() -> anyhow::Result<()> {
         let new_value = app.get_use_constrained_look();
         let mut s = state_ref.borrow_mut();
         s.use_constrained_look = new_value;
+        // Saved with the match; it also decides the export's black edges.
+        s.camera_framing.constrained_look = (!new_value).then_some(false);
+        s.edit.dirty_since.set(Some(Instant::now()));
+        if app.get_framing_mode() {
+            s.framing_fov_cap = s.export_fov_cap().filter(|_| new_value);
+            app.set_framing_fov_cap(s.framing_fov_cap.unwrap_or(0.0));
+        }
+        sync_framing(&s, &app);
         // When re-enabling, apply the clamp to the current target so
         // the camera snaps back inside coverage instead of waiting for
         // the next pan/zoom input.
@@ -3929,14 +4014,22 @@ fn main() -> anyhow::Result<()> {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        let fov = f64::from(s.pose.current_fov_deg());
+        let mut fov = f64::from(s.pose.current_fov_deg());
+        if let Some(cap) = s.export_fov_cap()
+            && s.use_constrained_look
+        {
+            fov = fov.min(f64::from(cap));
+        }
         // The tilt as rendered: the renderer's frame is the level one (see
         // reco_core::lens::rig_correction::RigLevel).
         let rig_tilt = s
             .bridge
             .as_ref()
             .map_or(0.0, |b| b.renderer().pipeline().viewport().rig_tilt);
-        let pitch = f64::from(s.pose.render_pose(rig_tilt).pitch.to_degrees());
+        let pitch = match s.framing_tilt_deg {
+            Some(t) => f64::from(t),
+            None => f64::from(s.pose.render_pose(rig_tilt).pitch.to_degrees()),
+        };
         let what = match kind.as_str() {
             "tightest" => {
                 s.camera_framing.tightest_fov_deg = Some(fov);
@@ -3961,7 +4054,11 @@ fn main() -> anyhow::Result<()> {
     let state_ref = Rc::clone(&state);
     app.on_clear_framing(move || {
         let mut s = state_ref.borrow_mut();
-        s.camera_framing = edit_file::CameraFraming::default();
+        // The constrained-look choice is not a view: it stays.
+        s.camera_framing = edit_file::CameraFraming {
+            constrained_look: s.camera_framing.constrained_look,
+            ..Default::default()
+        };
         s.edit.dirty_since.set(Some(Instant::now()));
         if let Some(app) = app_weak.upgrade() {
             sync_framing(&s, &app);
@@ -5456,16 +5553,28 @@ fn sync_framing(s: &AppState, app: &RecoApp) {
         Some(p) => format!("{p:+.1}\u{00B0}"),
         None => "from the players".to_string(),
     };
-    app.set_framing_summary(
-        format!(
-            "Tightest {}, preferred {}, widest {}; tilt {}",
-            fov(f.tightest_fov_deg, DEFAULT_TIGHTEST_FOV),
-            fov(f.preferred_fov_deg, DEFAULT_PREFERRED_FOV),
-            fov(f.widest_fov_deg, DEFAULT_WIDEST_FOV),
-            tilt
-        )
-        .into(),
+    let mut summary = format!(
+        "Tightest {}, preferred {}, widest {}; tilt {}",
+        fov(f.tightest_fov_deg, DEFAULT_TIGHTEST_FOV),
+        fov(f.preferred_fov_deg, DEFAULT_PREFERRED_FOV),
+        fov(f.widest_fov_deg, DEFAULT_WIDEST_FOV),
+        tilt
     );
+    if !f.fits_coverage() {
+        summary.push_str("; black edges allowed (constrained look off)");
+    } else if let Some(cap) = s.export_fov_cap() {
+        let cap = f64::from(cap);
+        let wider = [f.tightest_fov_deg, f.preferred_fov_deg, f.widest_fov_deg]
+            .into_iter()
+            .flatten()
+            .any(|v| v > cap + 0.5);
+        if wider {
+            summary.push_str(&format!(
+                ". The export can show at most {cap:.0}°, so wider views are zoomed in to that"
+            ));
+        }
+    }
+    app.set_framing_summary(summary.into());
     app.set_framing_set(!f.is_empty());
 }
 
@@ -5843,6 +5952,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
         // Only the tilt is the match's; the views are export settings.
         camera_framing: edit_file::CameraFraming {
             pitch_deg: s.camera_framing.pitch_deg,
+            constrained_look: s.camera_framing.constrained_look,
             ..Default::default()
         },
         recording_sync: s.recording_sync.clone(),
@@ -5950,6 +6060,9 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
         saved_views.set_in(&mut s.camera_framing);
     }
     s.camera_framing.pitch_deg = file.camera_framing.pitch_deg;
+    s.camera_framing.constrained_look = file.camera_framing.constrained_look;
+    s.use_constrained_look = s.camera_framing.fits_coverage();
+    app.set_use_constrained_look(s.use_constrained_look);
     sync_framing(s, app);
     // A recording that starts past the end of a shorter clip isn't here.
     let total = s.playback.total_frames().unwrap_or(u64::MAX);
@@ -6750,6 +6863,9 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     sync_field_masks(&mut s, &app);
                     // The tilt was the old footage's; the views stay.
                     s.camera_framing.pitch_deg = None;
+                    s.camera_framing.constrained_look = None;
+                    s.use_constrained_look = true;
+                    app.set_use_constrained_look(true);
                     sync_framing(&s, &app);
                     app.set_framing_mode(false);
                     app.set_framing_from_export(false);

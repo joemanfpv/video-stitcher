@@ -1165,6 +1165,14 @@ export component RecoApp inherits Window {
     in-out property <bool> framing-set: false;
     // Framing from the preview: a bar over the preview while choosing.
     in-out property <bool> framing-mode: false;
+    // Widest view the export can show (degrees; 0 = unknown).
+    in-out property <float> framing-fov-cap: 0;
+    callback framing-mode-changed();
+    // Tilt held while framing (degrees against the horizon).
+    in-out property <bool> framing-tilt-lock: true;
+    in-out property <float> framing-tilt: -20;
+    callback framing-tilt-changed();
+    changed framing-mode => { root.framing-mode-changed(); }
     // An edit file made for other videos (empty: none): banner over the
     // preview offering to apply it anyway or start a new edit.
     in-out property <string> edit-mismatch-text: "";
@@ -2447,8 +2455,11 @@ export component RecoApp inherits Window {
                 // chosen it shrinks one axis to maintain that ratio,
                 // centered within the outer Rectangle.
                 preview-box := Rectangle {
+                    // While framing, the preview takes the export's shape
+                    // so the framed view is exactly what gets exported.
                     property <float> ratio:
-                        root.preview-aspect == "16:9" ? (16.0 / 9.0)
+                        root.framing-mode && root.export-height > 0 ? (root.export-width / root.export-height)
+                      : root.preview-aspect == "16:9" ? (16.0 / 9.0)
                       : root.preview-aspect == "4:3"  ? (4.0 / 3.0)
                       : root.preview-aspect == "21:9" ? (21.0 / 9.0)
                       : 0;
@@ -2468,6 +2479,27 @@ export component RecoApp inherits Window {
                         image-fit: contain;
                         width: 100%;
                         height: 100%;
+                    }
+
+                    // Outline of the exported frame while framing.
+                    if root.files-loaded && root.framing-mode && !root.export-in-progress: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-width: 2px;
+                        border-color: #ffd400;
+                        Rectangle {
+                            x: 6px;
+                            y: parent.height - self.height - 6px;
+                            width: frame-label.preferred-width + 12px;
+                            height: frame-label.preferred-height + 6px;
+                            border-radius: 3px;
+                            background: #000000aa;
+                            frame-label := Text {
+                                text: "Export frame " + root.export-width + " x " + root.export-height;
+                                color: #ffd400;
+                                font-size: 11px;
+                            }
+                        }
                     }
 
                     // The scoreboard at the playhead, placed on the
@@ -2601,7 +2633,8 @@ export component RecoApp inherits Window {
                         width: parent.width - 16px;
                         spacing: 6px;
                         Text {
-                            text: "Export framing: drag and scroll the preview to frame a shot, then use it as the camera's tightest, preferred or widest view. Its tilt is kept too.";
+                            text: "Export framing: drag and scroll the preview to frame a shot, then use it as the camera's tightest, preferred or widest view. Its tilt is kept too."
+                                + (root.framing-fov-cap > 0 ? " Zooming out stops at " + round(root.framing-fov-cap) + "°, the widest the exported camera can show everywhere it pans." : "");
                             color: #eee;
                             font-size: 12px;
                             wrap: word-wrap;
@@ -2611,6 +2644,29 @@ export component RecoApp inherits Window {
                             color: #bbb;
                             font-size: 11px;
                             wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            CheckBox {
+                                text: "Lock tilt";
+                                checked <=> root.framing-tilt-lock;
+                                toggled => { root.framing-tilt-changed(); }
+                            }
+                            NumericSlider {
+                                label: "Tilt";
+                                minimum: -45;
+                                maximum: 20;
+                                value <=> root.framing-tilt;
+                                step: 0.5;
+                                suffix: "°";
+                                decimals: 1;
+                                tip: "The camera's tilt against the horizon, held as it pans (like the export). Pan left and right to check the framing all around the court.";
+                                horizontal-stretch: 1;
+                                changed(v) => {
+                                    root.framing-tilt-lock = true;
+                                    root.framing-tilt-changed();
+                                }
+                            }
                         }
                         HorizontalLayout {
                             spacing: 6px;
