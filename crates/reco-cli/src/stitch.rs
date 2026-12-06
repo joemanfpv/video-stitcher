@@ -81,6 +81,8 @@ pub struct StitchArgs<'a> {
     pub sync_changes: Vec<(u64, i64)>,
     /// Seam color match reach in degrees (`None` = off).
     pub seam_match: Option<f32>,
+    /// Brightness, contrast and saturation (`--brightness` etc.).
+    pub image_adjust: reco_core::render::image_adjust::ImageAdjust,
 }
 
 /// Read a `--field-masks` file: a JSON list of mask changes, or a GUI
@@ -239,6 +241,21 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             }
         });
         log::info!("Seam color match: reach {reach_degrees} degrees");
+    }
+    if !args.image_adjust.is_neutral() {
+        let adjust = args.image_adjust;
+        adjust.validate().map_err(|e| anyhow::anyhow!("--{e}"))?;
+        job = job.on_session(move |session, _| {
+            if let Err(e) = session.pipeline_mut().set_image_adjust(adjust) {
+                log::warn!("Image adjustment: {e}");
+            }
+        });
+        log::info!(
+            "Image adjustment: brightness {:+}, contrast {}, saturation {}",
+            adjust.brightness,
+            adjust.contrast,
+            adjust.saturation
+        );
     }
     // Lookahead only helps when an AI panner drives the camera: it buffers
     // future frames so the panner can lead and the loop can centered-smooth.

@@ -28,6 +28,7 @@ use super::viewport::ResolvedViewport;
 use crate::calibration::{CameraParams, MatchCalibration};
 use crate::gpu::GpuContext;
 use crate::projection::seam::{SEAM_ROWS, Seam};
+use crate::render::image_adjust::ImageAdjust;
 use crate::render::seam_match::{MATCH_SAMPLES, MATCH_SPREAD, SeamMatchConfig, SeamMatchGpu};
 
 use bytemuck::{Pod, Zeroable};
@@ -83,6 +84,8 @@ pub(crate) struct GpuUniforms {
     match_gain: [[f32; 4]; SEAM_ROWS / 2],
     /// `(reach radians, enabled, 0, 0)`.
     match_params: [f32; 4],
+    /// Image adjustment `(brightness, contrast, saturation, enabled)`.
+    adjust: [f32; 4],
 }
 
 impl GpuUniforms {
@@ -282,6 +285,8 @@ pub(crate) struct Renderer {
     seam_match: Option<SeamMatchConfig>,
     /// Measurement pass and running estimate for seam color matching.
     seam_match_gpu: std::sync::Mutex<SeamMatchGpu>,
+    /// Brightness, contrast and saturation for the whole picture.
+    image_adjust: ImageAdjust,
     /// Device handle for creating bind groups (Arc-based, cheap to clone).
     device: wgpu::Device,
     /// Whether to flip UV coordinates for 180-degree rotation per camera [left, right].
@@ -479,6 +484,7 @@ impl Renderer {
             seam_cache: std::sync::Mutex::new(None),
             seam_match: None,
             seam_match_gpu: std::sync::Mutex::new(seam_match_gpu),
+            image_adjust: ImageAdjust::NEUTRAL,
         }
     }
 
@@ -802,10 +808,6 @@ impl Renderer {
         self.right.texture_bind_group = bind_group;
     }
 
-    /// Enable 180-degree UV flip for the GPU zero-copy path.
-    ///
-    /// When set, the shader flips texture coordinates before sampling,
-    /// equivalent to the CPU path's buffer reversal for rotated video.
     /// Turn seam color matching on (`Some`) or off (`None`).
     pub fn set_seam_match(&mut self, config: Option<SeamMatchConfig>) {
         self.seam_match = config;
@@ -820,6 +822,16 @@ impl Renderer {
             .restart();
     }
 
+    /// Set the brightness, contrast and saturation of the whole picture
+    /// (validate with [`ImageAdjust::validate`] first).
+    pub fn set_image_adjust(&mut self, adjust: ImageAdjust) {
+        self.image_adjust = adjust;
+    }
+
+    /// Enable 180-degree UV flip for the GPU zero-copy path.
+    ///
+    /// When set, the shader flips texture coordinates before sampling,
+    /// equivalent to the CPU path's buffer reversal for rotated video.
     pub fn set_flip_180(&mut self, left: bool, right: bool) {
         self.flip_180 = [left, right];
     }
@@ -918,6 +930,7 @@ impl Renderer {
             self.is_full_range,
         );
         left_uniforms.lens_preview[0] = correction;
+        left_uniforms.adjust = self.image_adjust.to_uniform();
 
         let right_mvp = projection * view * scene.model_matrix_right();
         let mut right_uniforms = build_gpu_uniforms(
@@ -930,6 +943,7 @@ impl Renderer {
             self.is_full_range,
         );
         right_uniforms.lens_preview[0] = correction;
+        right_uniforms.adjust = self.image_adjust.to_uniform();
         {
             let (tilt, roll) = (viewport.config.rig_tilt, viewport.config.rig_roll);
             let key = Seam::inputs_key(calibration, scene, tilt, roll, blend_width);
@@ -1427,6 +1441,8 @@ pub(crate) fn build_gpu_uniforms(
         // No color match until `set_seam_match`.
         match_gain: [[1.0; 4]; SEAM_ROWS / 2],
         match_params: [0.0; 4],
+        // No image adjustment until `Renderer::set_image_adjust`.
+        adjust: ImageAdjust::NEUTRAL.to_uniform(),
     }
 }
 

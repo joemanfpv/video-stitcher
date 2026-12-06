@@ -796,6 +796,21 @@ impl StitchPipeline {
         self.renderer.restart_seam_match();
     }
 
+    /// Set the brightness, contrast and saturation of the whole stitched
+    /// picture ([`ImageAdjust::NEUTRAL`](crate::render::image_adjust::ImageAdjust::NEUTRAL)
+    /// = untouched).
+    ///
+    /// # Errors
+    /// Returns a description when a value is out of range.
+    pub fn set_image_adjust(
+        &mut self,
+        adjust: crate::render::image_adjust::ImageAdjust,
+    ) -> Result<(), String> {
+        adjust.validate()?;
+        self.renderer.set_image_adjust(adjust);
+        Ok(())
+    }
+
     pub fn set_full_range(&mut self, full_range: bool) {
         self.renderer.set_full_range(full_range);
     }

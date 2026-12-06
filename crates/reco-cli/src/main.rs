@@ -322,6 +322,19 @@ enum Commands {
         /// correction reaches before fading out (e.g. 20). Off when not set.
         #[arg(long = "seam-match", value_name = "DEGREES")]
         seam_match: Option<f32>,
+
+        /// Overall brightness: added to luma, -0.5 to 0.5 (0 = unchanged,
+        /// 0.05 = 5% of full white brighter).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        brightness: f32,
+
+        /// Overall contrast around mid-grey, 0 to 3 (1 = unchanged).
+        #[arg(long, default_value_t = 1.0)]
+        contrast: f32,
+
+        /// Overall saturation, 0 to 3 (1 = unchanged, 0 = black and white).
+        #[arg(long, default_value_t = 1.0)]
+        saturation: f32,
     },
 
     /// Open an interactive preview window to debug the stitch.
@@ -1039,6 +1052,9 @@ fn main() -> anyhow::Result<()> {
             field_masks,
             sync_changes,
             seam_match,
+            brightness,
+            contrast,
+            saturation,
         } => stitch::run_stitch(
             stitch::StitchArgs {
                 left: &left,
@@ -1077,6 +1093,11 @@ fn main() -> anyhow::Result<()> {
                 field_masks_path: field_masks.as_deref(),
                 sync_changes: sync_changes.map(|c| c.0).unwrap_or_default(),
                 seam_match,
+                image_adjust: reco_core::render::image_adjust::ImageAdjust {
+                    brightness,
+                    contrast,
+                    saturation,
+                },
             },
             &interrupted,
         ),

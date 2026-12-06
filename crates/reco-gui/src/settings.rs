@@ -49,6 +49,9 @@ pub struct GuiSettings {
     /// How far from the seam, in degrees, the seam color match reaches.
     #[serde(default = "default_seam_match_reach")]
     pub seam_match_reach: f32,
+    /// Which left pane sections are open.
+    #[serde(default)]
+    pub panel_sections: PanelSections,
 
     /// Last chosen AI model path (YOLOv26n, RF-DETR, etc.) so the
     /// export dialog doesn't force the user to pick it every time.
@@ -178,6 +181,40 @@ fn default_codec() -> String {
 fn default_quality() -> String {
     "balanced".into()
 }
+/// Which left pane sections are open (Files is not remembered: it
+/// closes by itself once a match loads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSections {
+    /// Calibration: load, auto-calibrate, save.
+    pub calibration: bool,
+    /// Camera sync.
+    pub sync: bool,
+    /// Stitching: seam blend, seam color match, rig level.
+    pub stitching: bool,
+    /// Image: brightness, contrast, saturation.
+    pub image: bool,
+    /// Game log.
+    pub game_log: bool,
+    /// Field mask.
+    pub field_mask: bool,
+}
+
+impl Default for PanelSections {
+    /// Open where a new match needs a step (calibrate, sync, game log);
+    /// closed where the defaults usually do.
+    fn default() -> Self {
+        Self {
+            calibration: true,
+            sync: true,
+            stitching: false,
+            image: false,
+            game_log: true,
+            field_mask: false,
+        }
+    }
+}
+
 fn default_blend_width() -> f32 {
     0.05
 }
@@ -199,6 +236,7 @@ impl Default for GuiSettings {
             default_blend_width: default_blend_width(),
             seam_match_enabled: false,
             seam_match_reach: default_seam_match_reach(),
+            panel_sections: PanelSections::default(),
             ai_model_path: None,
             ai_player_model_path: None,
             ai_ball_crop_model_path: None,
@@ -292,6 +330,11 @@ mod tests {
         // Seam color match is opt-in, with a 20 degree reach ready.
         assert!(!s.seam_match_enabled);
         assert!((s.seam_match_reach - 20.0).abs() < 1e-6);
+        assert!(s.panel_sections.calibration && !s.panel_sections.image);
+        // A settings file from before the sections keeps the defaults; a
+        // partial entry fills in the rest.
+        let partial: PanelSections = serde_json::from_str(r#"{"image": true}"#).unwrap();
+        assert!(partial.image && partial.calibration && !partial.stitching);
     }
 
     #[test]

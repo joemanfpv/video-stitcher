@@ -40,6 +40,9 @@ struct Uniforms {
     match_gain: array<vec4<f32>, 32>,
     // match_params: (reach radians, enabled > 0.5, unused, unused)
     match_params: vec4<f32>,
+    // Image adjustment (see reco-core `render::image_adjust`):
+    // (brightness, contrast, saturation, enabled > 0.5)
+    adjust: vec4<f32>,
 };
 
 // YUV420P plane textures (Y = full res R8Unorm, U/V = half res R8Unorm)
@@ -221,6 +224,17 @@ fn seam_match(rgb: vec3<f32>, from_seam: f32, pitch: f32) -> vec3<f32> {
     return clamp(yuv_to_rgb(yuv), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// ---- Image adjustment ----
+
+/// Brightness (luma offset), contrast (luma scale around mid-grey) and
+/// saturation (chroma scale) for the whole picture.
+fn image_adjust(rgb: vec3<f32>) -> vec3<f32> {
+    var yuv = rgb_to_yuv(rgb);
+    yuv.x = (yuv.x - 0.5) * u.adjust.y + 0.5 + u.adjust.x;
+    yuv = vec3<f32>(yuv.x, yuv.yz * u.adjust.z);
+    return clamp(yuv_to_rgb(yuv), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 // Measurement pass: one texel per sample point, the camera's raw color
 // there (a = 1) or nothing (a = 0). Points: the left camera's
 // SEAM_ROWS (64) rows then the right camera's, each drawn with its own
@@ -344,6 +358,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // No overlap to place a seam in: fade in at the plane's own edge.
         let edge_dist = uv.x;
         alpha = smoothstep(0.0, blend_width, edge_dist);
+    }
+
+    if u.adjust.w > 0.5 {
+        color = image_adjust(color);
     }
 
     // Split-view separator line (1px white at the midpoint)

@@ -34,6 +34,12 @@
 //! }
 //! ```
 //!
+//! `image` (optional) is the match's brightness, contrast and
+//! saturation, in the units of
+//! [`ImageAdjust`](reco_core::render::image_adjust::ImageAdjust):
+//! `{ "brightness": 0.05, "contrast": 1.2, "saturation": 1.3 }`; missing
+//! means unchanged.
+//!
 //! `camera_framing` holds the planned camera's framing for this match
 //! (zoom limits, preferred view, tilt), set from the preview; each value
 //! is optional and falls back to a default when missing.
@@ -166,6 +172,49 @@ pub struct EditFile {
     /// the timeline (see [`crate::game_log`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_log: Option<crate::game_log::GameLogEntry>,
+    /// Brightness, contrast and saturation for this match (`None` =
+    /// unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageEntry>,
+}
+
+/// A match's image adjustment as saved (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ImageEntry {
+    /// Added to luma, full-scale units (0 = unchanged).
+    pub brightness: f32,
+    /// Luma scale around mid-grey (1 = unchanged).
+    pub contrast: f32,
+    /// Chroma scale (1 = unchanged).
+    pub saturation: f32,
+}
+
+impl ImageEntry {
+    /// The entry for `adjust`, or `None` when it changes nothing.
+    pub fn of(adjust: reco_core::render::image_adjust::ImageAdjust) -> Option<Self> {
+        (!adjust.is_neutral()).then_some(Self {
+            brightness: adjust.brightness,
+            contrast: adjust.contrast,
+            saturation: adjust.saturation,
+        })
+    }
+
+    /// The adjustment to render, or neutral when the saved values are
+    /// out of range (a hand-edited file).
+    pub fn adjust(self) -> reco_core::render::image_adjust::ImageAdjust {
+        let a = reco_core::render::image_adjust::ImageAdjust {
+            brightness: self.brightness,
+            contrast: self.contrast,
+            saturation: self.saturation,
+        };
+        match a.validate() {
+            Ok(()) => a,
+            Err(e) => {
+                log::warn!("Edit file image settings ignored: {e}");
+                reco_core::render::image_adjust::ImageAdjust::NEUTRAL
+            }
+        }
+    }
 }
 
 impl EditFile {
@@ -178,6 +227,7 @@ impl EditFile {
             && self.camera_framing.is_empty()
             && self.recording_sync.is_empty()
             && self.game_log.is_none()
+            && self.image.is_none()
             && self.start_secs <= 0.0
             && self.end_secs >= self.duration_secs
     }
@@ -548,6 +598,7 @@ mod tests {
             camera_framing: CameraFraming::default(),
             recording_sync: Vec::new(),
             game_log: None,
+            image: None,
             duration_secs: 100.0,
             start_secs: 5.0,
             end_secs: 95.0,
@@ -594,6 +645,39 @@ mod tests {
         save(&path, &changed).unwrap();
         assert_eq!(load(&path).unwrap(), Some(changed));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_settings_round_trip_and_neutral_is_not_saved() {
+        use reco_core::render::image_adjust::ImageAdjust;
+        assert_eq!(ImageEntry::of(ImageAdjust::NEUTRAL), None);
+        let look = ImageAdjust {
+            brightness: 0.05,
+            contrast: 1.2,
+            saturation: 1.3,
+        };
+        let mut f = sample();
+        f.image = ImageEntry::of(look);
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains("\"image\""));
+        let back: EditFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.image.unwrap().adjust(), look);
+        // Without image settings the key is left out, and the match
+        // counts as edited only with them.
+        assert!(!serde_json::to_string(&sample()).unwrap().contains("image"));
+        let mut whole = sample();
+        whole.cuts.clear();
+        (whole.start_secs, whole.end_secs) = (0.0, whole.duration_secs);
+        assert!(whole.is_untrimmed());
+        whole.image = ImageEntry::of(look);
+        assert!(!whole.is_untrimmed());
+        // Out-of-range values from a hand edit render unchanged.
+        let bad = ImageEntry {
+            brightness: 2.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        };
+        assert!(bad.adjust().is_neutral());
     }
 
     #[test]

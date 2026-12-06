@@ -49,6 +49,7 @@ use reco_core::wgpu;
 use crate::playback::{PlayState, Playback};
 use crate::preview::PreviewBridge;
 use crate::toast::{Severity, ToastManager};
+use reco_core::render::image_adjust::ImageAdjust;
 use reco_core::render::seam_match::SeamMatchConfig;
 
 /// wgpu handles captured from Slint's rendering notifier. Populated once
@@ -343,6 +344,9 @@ struct AppState {
     /// The planned camera's framing for the loaded match (saved in the
     /// edit file), set with the preview's "use this view as" buttons.
     camera_framing: edit_file::CameraFraming,
+    /// Brightness, contrast and saturation for the loaded match (saved
+    /// in the edit file).
+    image_adjust: ImageAdjust,
     /// Camera sync per recording for the loaded match (saved in the edit
     /// file); empty: the calibration's sync offset for the whole match.
     recording_sync: Vec<edit_file::RecordingSync>,
@@ -590,6 +594,7 @@ impl AppState {
             pending_reload: None,
             field_masks: Vec::new(),
             camera_framing: edit_file::CameraFraming::default(),
+            image_adjust: ImageAdjust::NEUTRAL,
             recording_sync: Vec::new(),
             sync_job: None,
             game_log: None,
@@ -659,6 +664,10 @@ impl AppState {
             .renderer_mut()
             .pipeline_mut()
             .set_seam_match(self.seam_match_config())?;
+        bridge
+            .renderer_mut()
+            .pipeline_mut()
+            .set_image_adjust(self.image_adjust())?;
         Ok(bridge)
     }
 
@@ -683,6 +692,33 @@ impl AppState {
         }
         self.preview_dirty = true;
         self.user_settings.save();
+    }
+
+    /// Overall brightness, contrast and saturation from the user's
+    /// setting (stored in percent).
+    fn image_adjust(&self) -> ImageAdjust {
+        self.image_adjust
+    }
+
+    /// Set this match's brightness, contrast and saturation in the live
+    /// preview (out-of-range values: unchanged). The edit file saves it
+    /// when the caller marks the edit dirty.
+    fn set_image_adjust(&mut self, adjust: ImageAdjust) {
+        let adjust = if adjust.validate().is_ok() {
+            adjust
+        } else {
+            ImageAdjust::NEUTRAL
+        };
+        self.image_adjust = adjust;
+        if let Some(bridge) = self.bridge.as_mut()
+            && let Err(e) = bridge
+                .renderer_mut()
+                .pipeline_mut()
+                .set_image_adjust(adjust)
+        {
+            log::warn!("Image adjustment: {e}");
+        }
+        self.preview_dirty = true;
     }
 
     /// Seek playback to `fraction` of the clip. The seam color match
@@ -1785,6 +1821,13 @@ fn main() -> anyhow::Result<()> {
         let s = state.borrow();
         app.set_seam_match_enabled(s.user_settings.seam_match_enabled);
         app.set_seam_match_reach(s.user_settings.seam_match_reach);
+        let sections = s.user_settings.panel_sections;
+        app.set_section_calibration_open(sections.calibration);
+        app.set_section_sync_open(sections.sync);
+        app.set_section_stitching_open(sections.stitching);
+        app.set_section_image_open(sections.image);
+        app.set_section_game_log_open(sections.game_log);
+        app.set_section_mask_open(sections.field_mask);
     }
 
     // Restore last window size if the user resized before. Slint's
@@ -3099,6 +3142,40 @@ fn main() -> anyhow::Result<()> {
         state_ref
             .borrow_mut()
             .set_seam_match(app.get_seam_match_enabled(), app.get_seam_match_reach());
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
+    app.on_section_toggled(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        s.user_settings.panel_sections = settings::PanelSections {
+            calibration: app.get_section_calibration_open(),
+            sync: app.get_section_sync_open(),
+            stitching: app.get_section_stitching_open(),
+            image: app.get_section_image_open(),
+            game_log: app.get_section_game_log_open(),
+            field_mask: app.get_section_mask_open(),
+        };
+        s.user_settings.save();
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
+    app.on_changed_image_adjust(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        s.set_image_adjust(ImageAdjust {
+            brightness: app.get_adjust_brightness() / 100.0,
+            contrast: app.get_adjust_contrast() / 100.0,
+            saturation: app.get_adjust_saturation() / 100.0,
+        });
+        s.edit.dirty_since.set(Some(Instant::now()));
+        sync_image_ui(&s, &app);
     });
 
     let state_ref = Rc::clone(&state);
@@ -4503,6 +4580,7 @@ fn main() -> anyhow::Result<()> {
         let quality_str = app.get_export_quality().to_string();
         let blend = app.get_blend_width();
         let seam_match = s.seam_match_config();
+        let image_adjust = s.image_adjust();
         let (start_secs, end_secs) = export_range(&app);
         log::info!(
             "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
@@ -4618,6 +4696,7 @@ fn main() -> anyhow::Result<()> {
                 quality_str,
                 blend,
                 seam_match,
+                image_adjust,
                 start_secs,
                 end_secs,
                 keep_segments,
@@ -5691,7 +5770,16 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
         },
         recording_sync: s.recording_sync.clone(),
         game_log: s.game_log.clone(),
+        image: edit_file::ImageEntry::of(s.image_adjust),
     })
+}
+
+/// Put the match's image settings on the sliders (percent).
+fn sync_image_ui(s: &AppState, app: &RecoApp) {
+    let a = s.image_adjust;
+    app.set_adjust_brightness(a.brightness * 100.0);
+    app.set_adjust_contrast(a.contrast * 100.0);
+    app.set_adjust_saturation(a.saturation * 100.0);
 }
 
 /// Write the edit file if the trim/cuts changed since it was last saved
@@ -5801,6 +5889,11 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
     }
     s.game_log = file.game_log.clone();
     sync_game_log_ui(s, app);
+    s.set_image_adjust(
+        file.image
+            .map_or(ImageAdjust::NEUTRAL, edit_file::ImageEntry::adjust),
+    );
+    sync_image_ui(s, app);
     let restored = s.cuts.borrow().len();
     let masks = s.field_masks.len();
     log::info!(
@@ -6597,6 +6690,11 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     app.set_game_log_running(false);
                     s.game_log = None;
                     sync_game_log_ui(&s, &app);
+                    // A new match starts with an unchanged picture.
+                    s.set_image_adjust(ImageAdjust::NEUTRAL);
+                    sync_image_ui(&s, &app);
+                    // The match is in: the file list can make room.
+                    app.set_section_files_open(false);
                     log::info!(
                         "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
                     );

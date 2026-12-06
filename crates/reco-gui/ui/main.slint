@@ -568,14 +568,22 @@ component VramRiskSlider inherits VerticalLayout {
 /// Collapsible section header with clear hover feedback.
 component SectionHeader inherits Rectangle {
     in property <string> title;
+    /// Shown dimmed after the title while the section is closed: what
+    /// is set inside, so it needn't be opened to check.
+    in property <string> summary;
     in-out property <bool> expanded: false;
+    /// The user opened or closed the section.
+    callback toggled();
 
     height: 30px;
     border-radius: 4px;
     background: section-touch.has-hover ? #2e2e2e : #1e1e1e;
 
     section-touch := TouchArea {
-        clicked => { root.expanded = !root.expanded; }
+        clicked => {
+            root.expanded = !root.expanded;
+            root.toggled();
+        }
         mouse-cursor: pointer;
     }
 
@@ -597,6 +605,15 @@ component SectionHeader inherits Rectangle {
             font-size: 13px;
             font-weight: 600;
             vertical-alignment: center;
+            horizontal-stretch: root.summary == "" || root.expanded ? 1 : 0;
+        }
+        if root.summary != "" && !root.expanded: Text {
+            text: root.summary;
+            color: #888;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
             horizontal-stretch: 1;
         }
     }
@@ -929,6 +946,11 @@ export component RecoApp inherits Window {
     // Seam color match: even out brightness/saturation near the seam.
     in-out property <bool> seam-match-enabled: false;
     in-out property <float> seam-match-reach: 20.0; // degrees
+    // Overall image adjustment, in percent (brightness: of full white,
+    // added; contrast and saturation: 100 = unchanged).
+    in-out property <float> adjust-brightness: 0.0;
+    in-out property <float> adjust-contrast: 100.0;
+    in-out property <float> adjust-saturation: 100.0;
     in-out property <float> rig-tilt: 0.0; // degrees
     in-out property <float> rig-roll: 0.0; // degrees
     in-out property <int> sync-offset: 0;  // frames
@@ -1232,6 +1254,17 @@ export component RecoApp inherits Window {
     // Settings-panel slider callbacks.
     callback changed-blend-width(float);
     callback changed-seam-match();
+    callback changed-image-adjust();
+    // Left pane sections: open or closed (remembered, except Files,
+    // which closes by itself once a match loads).
+    in-out property <bool> section-files-open: true;
+    in-out property <bool> section-calibration-open: true;
+    in-out property <bool> section-sync-open: true;
+    in-out property <bool> section-stitching-open: false;
+    in-out property <bool> section-image-open: false;
+    in-out property <bool> section-game-log-open: true;
+    in-out property <bool> section-mask-open: false;
+    callback section-toggled();
     callback changed-rig-tilt(float);
     callback changed-rig-roll(float);
     callback changed-sync-offset(int);
@@ -1557,411 +1590,518 @@ export component RecoApp inherits Window {
                         spacing: 8px;
                         alignment: start;
 
-                        // Left video section
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Text { text: "Left"; color: #8ae68a; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                            Button { text: "+"; clicked => { root.pick-left-video(); } }
-                            Button { text: "Clear"; enabled: root.left-path != ""; clicked => { root.clear-left(); } }
+                        // Files: always shown until both videos are in; then a
+                        // section that closes by itself once the match loads.
+                        if root.has-both-videos: SectionHeader {
+                            title: "Files";
+                            summary: root.left-path + " + " + root.right-path;
+                            expanded <=> root.section-files-open;
                         }
-
-                        if root.left-segments.length == 0: Text {
-                            text: "No video selected";
-                            color: #666;
-                            font-size: 11px;
-                        }
-
-                        SegmentList {
-                            segments: root.left-segments;
-                            card-bg: root.bg-card;
-                            remove(i) => { root.remove-left-segment(i); }
-                            reorder(f, t) => { root.reorder-left-segment(f, t); }
-                        }
-
-                        Rectangle { height: 1px; background: root.border-subtle; }
-
-                        // Right video section
-                        HorizontalLayout {
-                            spacing: 6px;
-                            Text { text: "Right"; color: #8ae68a; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                            Button { text: "+"; clicked => { root.pick-right-video(); } }
-                            Button { text: "Clear"; enabled: root.right-path != ""; clicked => { root.clear-right(); } }
-                        }
-
-                        if root.right-segments.length == 0: Text {
-                            text: "No video selected";
-                            color: #666;
-                            font-size: 11px;
-                        }
-
-                        SegmentList {
-                            segments: root.right-segments;
-                            card-bg: root.bg-card;
-                            remove(i) => { root.remove-right-segment(i); }
-                            reorder(f, t) => { root.reorder-right-segment(f, t); }
-                        }
-
-                        if root.has-both-videos || root.calibration-path != "": Rectangle { height: 1px; background: root.border-subtle; }
-
-                        if root.has-both-videos || root.calibration-path != "": Text { text: "Calibration"; color: #aaa; font-size: 12px; font-weight: 600; }
-
-                        if root.has-both-videos: HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: root.calibrating
-                                    ? "Calibrating..."
-                                    : (root.files-loaded ? "Re-calibrate" : "Auto Calibrate");
-                                enabled: !root.calibrating;
-                                horizontal-stretch: 1;
-                                clicked => { root.auto-calibrate(); }
-                            }
-                            Button {
-                                text: "Load…";
-                                clicked => { root.pick-calibration(); }
-                            }
-                        }
-
-                        if root.has-both-videos: VerticalLayout {
-                            spacing: 6px;
-
-                            cal-advanced := SectionHeader {
-                                title: "Advanced";
-                                expanded: false;
-                            }
-
-                            if cal-advanced.expanded: VerticalLayout {
-                                spacing: 4px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text { text: "Frames:"; color: #888; font-size: 11px; vertical-alignment: center; }
-                                    ComboBox {
-                                        model: ["2", "4", "6", "8"];
-                                        current-value: root.calibration-frames;
-                                        width: 56px;
-                                        enabled: !root.calibrating;
-                                        selected(v) => { root.calibration-frames = max(2, v.to-float()); }
-                                    }
-
-                                    CheckBox {
-                                        text: "IMU seeds";
-                                        checked <=> root.use-imu-seeds;
-                                        enabled: !root.calibrating;
-                                    }
-                                }
-
-                                NumericSlider {
-                                    label: "AKAZE threshold";
-                                    minimum: 0.00005;
-                                    maximum: 0.005;
-                                    value <=> root.cal-akaze-threshold;
-                                    decimals: 4;
-                                    changed(v) => {}
-                                }
-
-                                NumericSlider {
-                                    label: "Detect Y min";
-                                    minimum: 0;
-                                    maximum: 0.5;
-                                    value <=> root.cal-detect-y-min;
-                                    decimals: 2;
-                                    changed(v) => {}
-                                }
-
-                                NumericSlider {
-                                    label: "Detect Y max";
-                                    minimum: 0.5;
-                                    maximum: 1.0;
-                                    value <=> root.cal-detect-y-max;
-                                    decimals: 2;
-                                    changed(v) => {}
-                                }
-
-                                NumericSlider {
-                                    label: "Skip end";
-                                    minimum: 0;
-                                    maximum: 60;
-                                    value <=> root.cal-skip-end-secs;
-                                    suffix: "s";
-                                    decimals: 0;
-                                    changed(v) => {}
-                                }
-                            }
-                        }
-
-                        if root.calibration-path != "": Rectangle {
-                            height: 26px;
-                            border-radius: 4px;
-                            background: root.bg-card;
+                        if !root.has-both-videos || root.section-files-open: VerticalLayout {
+                            spacing: 8px;
                             HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 4px;
+                                spacing: 6px;
+                                Text { text: "Left"; color: #8ae68a; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "+"; clicked => { root.pick-left-video(); } }
+                                Button { text: "Clear"; enabled: root.left-path != ""; clicked => { root.clear-left(); } }
+                            }
+
+                            if root.left-segments.length == 0: Text {
+                                text: "No video selected";
+                                color: #666;
+                                font-size: 11px;
+                            }
+
+                            SegmentList {
+                                segments: root.left-segments;
+                                card-bg: root.bg-card;
+                                remove(i) => { root.remove-left-segment(i); }
+                                reorder(f, t) => { root.reorder-left-segment(f, t); }
+                            }
+
+                            Rectangle { height: 1px; background: root.border-subtle; }
+
+                            // Right video section
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { text: "Right"; color: #8ae68a; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                                Button { text: "+"; clicked => { root.pick-right-video(); } }
+                                Button { text: "Clear"; enabled: root.right-path != ""; clicked => { root.clear-right(); } }
+                            }
+
+                            if root.right-segments.length == 0: Text {
+                                text: "No video selected";
+                                color: #666;
+                                font-size: 11px;
+                            }
+
+                            SegmentList {
+                                segments: root.right-segments;
+                                card-bg: root.bg-card;
+                                remove(i) => { root.remove-right-segment(i); }
+                                reorder(f, t) => { root.reorder-right-segment(f, t); }
+                            }
+                        }
+
+                        if root.has-both-videos || root.calibration-path != "": SectionHeader {
+                            title: "Calibration";
+                            summary: root.cal-dirty || root.lens-dirty ? "unsaved changes" : (root.calibration-path != "" ? root.calibration-path : "none");
+                            expanded <=> root.section-calibration-open;
+                            toggled => { root.section-toggled(); }
+                        }
+                        // Shown even while the section is closed, so unsaved
+                        // edits (from the Calibration panel on the right) are
+                        // not forgotten.
+                        if root.files-loaded && (root.cal-dirty || root.lens-dirty): Button {
+                            text: "Save Calibration";
+                            primary: true;
+                            clicked => { root.save-calibration(); }
+                        }
+                        if (root.has-both-videos || root.calibration-path != "") && root.section-calibration-open: VerticalLayout {
+                            spacing: 8px;
+                            if root.has-both-videos: HorizontalLayout {
                                 spacing: 4px;
-                                Text {
-                                    text: root.calibration-path;
-                                    color: #ccc;
-                                    font-size: 10px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                                Button {
+                                    text: root.calibrating
+                                        ? "Calibrating..."
+                                        : (root.files-loaded ? "Re-calibrate" : "Auto Calibrate");
+                                    enabled: !root.calibrating;
                                     horizontal-stretch: 1;
+                                    clicked => { root.auto-calibrate(); }
                                 }
-                                Rectangle {
-                                    width: 18px;
-                                    height: 18px;
-                                    border-radius: 3px;
-                                    background: cal-rm.has-hover ? #3a2020 : transparent;
-                                    Text { text: "×"; color: #888; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
-                                    cal-rm := TouchArea { clicked => { root.clear-calibration(); } }
+                                Button {
+                                    text: "Load…";
+                                    clicked => { root.pick-calibration(); }
                                 }
                             }
-                        }
 
-                        // Stitching settings only appear after calibration is loaded
-                        if root.files-loaded: Rectangle { height: 1px; background: root.border-subtle; }
+                            if root.has-both-videos: VerticalLayout {
+                                spacing: 6px;
 
-                        if root.files-loaded: Text { text: "Stitching"; color: #aaa; font-size: 12px; font-weight: 600; }
+                                cal-advanced := SectionHeader {
+                                    title: "Advanced";
+                                    expanded: false;
+                                }
 
-                        if root.files-loaded: NumericSlider {
-                            label: "Seam blend";
-                            minimum: 0;
-                            maximum: 0.3;
-                            value <=> root.blend-width;
-                            step: 0.001;
-                            decimals: 4;
-                            changed(v) => { root.changed-blend-width(v); }
-                        }
+                                if cal-advanced.expanded: VerticalLayout {
+                                    spacing: 4px;
 
-                        if root.files-loaded: CheckBox {
-                            text: "Match seam colors";
-                            checked <=> root.seam-match-enabled;
-                            toggled => { root.changed-seam-match(); }
-                        }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: "Frames:"; color: #888; font-size: 11px; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["2", "4", "6", "8"];
+                                            current-value: root.calibration-frames;
+                                            width: 56px;
+                                            enabled: !root.calibrating;
+                                            selected(v) => { root.calibration-frames = max(2, v.to-float()); }
+                                        }
 
-                        if root.files-loaded && root.seam-match-enabled: NumericSlider {
-                            label: "Match reach";
-                            minimum: 5;
-                            maximum: 60;
-                            value <=> root.seam-match-reach;
-                            step: 1;
-                            suffix: "°";
-                            decimals: 0;
-                            tip: "How far from the seam the brightness and saturation matching fades out. Wider spreads the change over more of each camera's picture.";
-                            changed(v) => { root.changed-seam-match(); }
-                        }
+                                        CheckBox {
+                                            text: "IMU seeds";
+                                            checked <=> root.use-imu-seeds;
+                                            enabled: !root.calibrating;
+                                        }
+                                    }
 
-                        if root.files-loaded: NumericSlider {
-                            label: "Rig tilt";
-                            minimum: -30;
-                            maximum: 30;
-                            value <=> root.rig-tilt;
-                            step: 0.1;
-                            suffix: "°";
-                            decimals: 2;
-                            changed(v) => { root.changed-rig-tilt(v); }
-                        }
+                                    NumericSlider {
+                                        label: "AKAZE threshold";
+                                        minimum: 0.00005;
+                                        maximum: 0.005;
+                                        value <=> root.cal-akaze-threshold;
+                                        decimals: 4;
+                                        changed(v) => {}
+                                    }
 
-                        if root.files-loaded: NumericSlider {
-                            label: "Rig roll";
-                            minimum: -15;
-                            maximum: 15;
-                            value <=> root.rig-roll;
-                            step: 0.05;
-                            suffix: "°";
-                            decimals: 2;
-                            changed(v) => { root.changed-rig-roll(v); }
-                        }
+                                    NumericSlider {
+                                        label: "Detect Y min";
+                                        minimum: 0;
+                                        maximum: 0.5;
+                                        value <=> root.cal-detect-y-min;
+                                        decimals: 2;
+                                        changed(v) => {}
+                                    }
 
-                        if root.files-loaded && root.sync-rows.length == 0: HorizontalLayout {
-                            spacing: 4px;
-                            Text { text: "Sync offset"; color: #aaa; font-size: 11px; vertical-alignment: center; }
-                            sync-input := LineEdit {
-                                text: root.sync-offset;
-                                width: 70px;
-                                accepted => { root.sync-offset = self.text.to-float(); root.changed-sync-offset(self.text.to-float()); }
-                            }
-                            Text { text: "frames"; color: #777; font-size: 10px; vertical-alignment: center; }
-                            Button { text: "Apply"; clicked => { root.sync-offset = sync-input.text.to-float(); root.changed-sync-offset(sync-input.text.to-float()); } }
-                        }
+                                    NumericSlider {
+                                        label: "Detect Y max";
+                                        minimum: 0.5;
+                                        maximum: 1.0;
+                                        value <=> root.cal-detect-y-max;
+                                        decimals: 2;
+                                        changed(v) => {}
+                                    }
 
-                        // Auto sync: the cameras' offset per recording.
-                        if root.files-loaded: HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: root.sync-running ? "Cancel" : "Auto sync";
-                                clicked => {
-                                    if (root.sync-running) {
-                                        root.cancel-sync();
-                                    } else {
-                                        root.auto-sync();
+                                    NumericSlider {
+                                        label: "Skip end";
+                                        minimum: 0;
+                                        maximum: 60;
+                                        value <=> root.cal-skip-end-secs;
+                                        suffix: "s";
+                                        decimals: 0;
+                                        changed(v) => {}
                                     }
                                 }
                             }
-                            InfoTip {
-                                text: "Measures how far apart in time the two cameras are, for each recording (each time the cameras were started, e.g. after half-time), from the sound (a few seconds), or, when the sound is unclear, from the wind shaking the rig (about a minute per recording). The results are saved with the match and used by the preview and exports; if one looks wrong, type another offset (frames; positive when the right camera started first).";
-                                y: (parent.height - self.height) / 2;
+
+                            if root.calibration-path != "": Rectangle {
+                                height: 26px;
+                                border-radius: 4px;
+                                background: root.bg-card;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 4px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: root.calibration-path;
+                                        color: #ccc;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 3px;
+                                        background: cal-rm.has-hover ? #3a2020 : transparent;
+                                        Text { text: "×"; color: #888; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                                        cal-rm := TouchArea { clicked => { root.clear-calibration(); } }
+                                    }
+                                }
                             }
-                            if root.sync-rows.length > 0 && !root.sync-running: Button {
-                                text: "Clear";
-                                clicked => { root.clear-recording-sync(); }
+                        }
+
+                        if root.files-loaded: SectionHeader {
+                            title: "Camera sync";
+                            summary: root.sync-running ? "measuring..." : (root.sync-rows.length > 0 ? root.sync-rows.length + (root.sync-rows.length == 1 ? " recording" : " recordings") : "offset " + root.sync-offset + " frames");
+                            expanded <=> root.section-sync-open;
+                            toggled => { root.section-toggled(); }
+                        }
+                        if root.files-loaded && root.section-sync-open: VerticalLayout {
+                            spacing: 8px;
+                            if root.sync-rows.length == 0: HorizontalLayout {
+                                spacing: 4px;
+                                Text { text: "Sync offset"; color: #aaa; font-size: 11px; vertical-alignment: center; }
+                                sync-input := LineEdit {
+                                    text: root.sync-offset;
+                                    width: 70px;
+                                    accepted => { root.sync-offset = self.text.to-float(); root.changed-sync-offset(self.text.to-float()); }
+                                }
+                                Text { text: "frames"; color: #777; font-size: 10px; vertical-alignment: center; }
+                                Button { text: "Apply"; clicked => { root.sync-offset = sync-input.text.to-float(); root.changed-sync-offset(sync-input.text.to-float()); } }
                             }
-                            Rectangle { horizontal-stretch: 1; }
+
+                            // Auto sync: the cameras' offset per recording.
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Button {
+                                    text: root.sync-running ? "Cancel" : "Auto sync";
+                                    clicked => {
+                                        if (root.sync-running) {
+                                            root.cancel-sync();
+                                        } else {
+                                            root.auto-sync();
+                                        }
+                                    }
+                                }
+                                InfoTip {
+                                    text: "Measures how far apart in time the two cameras are, for each recording (each time the cameras were started, e.g. after half-time), from the sound (a few seconds), or, when the sound is unclear, from the wind shaking the rig (about a minute per recording). The results are saved with the match and used by the preview and exports; if one looks wrong, type another offset (frames; positive when the right camera started first).";
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if root.sync-rows.length > 0 && !root.sync-running: Button {
+                                    text: "Clear";
+                                    clicked => { root.clear-recording-sync(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.sync-running: Text {
+                                text: root.sync-progress;
+                                color: #ccc;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                for row[i] in root.sync-rows: VerticalLayout {
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Text { text: row.label; color: #aaa; font-size: 11px; vertical-alignment: center; }
+                                        sync-row-input := LineEdit {
+                                            text: row.offset;
+                                            width: 60px;
+                                            accepted => { root.set-recording-sync(i, self.text.to-float()); }
+                                        }
+                                        Text { text: "frames"; color: #777; font-size: 10px; vertical-alignment: center; }
+                                        Button { text: "Apply"; clicked => { root.set-recording-sync(i, sync-row-input.text.to-float()); } }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    Text {
+                                        text: row.detail;
+                                        color: row.warn ? #e6c36a : #888;
+                                        font-size: 10px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
                         }
-                        if root.files-loaded && root.sync-running: Text {
-                            text: root.sync-progress;
-                            color: #ccc;
-                            font-size: 11px;
-                            wrap: word-wrap;
+
+                        if root.files-loaded: SectionHeader {
+                            title: "Stitching";
+                            summary: "blend " + round(root.blend-width * 1000) / 1000 + (root.seam-match-enabled ? " · color match" : "");
+                            expanded <=> root.section-stitching-open;
+                            toggled => { root.section-toggled(); }
                         }
-                        if root.files-loaded: VerticalLayout {
-                            spacing: 6px;
-                            for row[i] in root.sync-rows: VerticalLayout {
-                                spacing: 2px;
+                        if root.files-loaded && root.section-stitching-open: VerticalLayout {
+                            spacing: 8px;
+                            NumericSlider {
+                                label: "Seam blend";
+                                minimum: 0;
+                                maximum: 0.3;
+                                value <=> root.blend-width;
+                                step: 0.001;
+                                decimals: 4;
+                                changed(v) => { root.changed-blend-width(v); }
+                            }
+
+                            CheckBox {
+                                text: "Match seam colors";
+                                checked <=> root.seam-match-enabled;
+                                toggled => { root.changed-seam-match(); }
+                            }
+
+                            if root.seam-match-enabled: NumericSlider {
+                                label: "Match reach";
+                                minimum: 5;
+                                maximum: 60;
+                                value <=> root.seam-match-reach;
+                                step: 1;
+                                suffix: "°";
+                                decimals: 0;
+                                tip: "How far from the seam the brightness and saturation matching fades out. Wider spreads the change over more of each camera's picture.";
+                                changed(v) => { root.changed-seam-match(); }
+                            }
+
+                            NumericSlider {
+                                label: "Rig tilt";
+                                minimum: -30;
+                                maximum: 30;
+                                value <=> root.rig-tilt;
+                                step: 0.1;
+                                suffix: "°";
+                                decimals: 2;
+                                changed(v) => { root.changed-rig-tilt(v); }
+                            }
+
+                            NumericSlider {
+                                label: "Rig roll";
+                                minimum: -15;
+                                maximum: 15;
+                                value <=> root.rig-roll;
+                                step: 0.05;
+                                suffix: "°";
+                                decimals: 2;
+                                changed(v) => { root.changed-rig-roll(v); }
+                            }
+                        }
+
+                        if root.files-loaded: SectionHeader {
+                            title: "Image";
+                            summary: (root.adjust-brightness == 0 && root.adjust-contrast == 100 && root.adjust-saturation == 100) ? "unchanged" : ((root.adjust-brightness >= 0 ? "+" : "") + round(root.adjust-brightness) + "% · " + round(root.adjust-contrast) + "% · " + round(root.adjust-saturation) + "%");
+                            expanded <=> root.section-image-open;
+                            toggled => { root.section-toggled(); }
+                        }
+                        if root.files-loaded && root.section-image-open: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                Rectangle { horizontal-stretch: 1; }
+                                Button {
+                                    text: "Reset";
+                                    enabled: root.adjust-brightness != 0 || root.adjust-contrast != 100 || root.adjust-saturation != 100;
+                                    clicked => {
+                                        root.adjust-brightness = 0;
+                                        root.adjust-contrast = 100;
+                                        root.adjust-saturation = 100;
+                                        root.changed-image-adjust();
+                                    }
+                                }
+                            }
+
+                            NumericSlider {
+                                label: "Brightness";
+                                minimum: -50;
+                                maximum: 50;
+                                value <=> root.adjust-brightness;
+                                step: 1;
+                                suffix: "%";
+                                decimals: 0;
+                                tip: "Brighten or darken the whole picture, as a share of full white. 0 = unchanged.";
+                                changed(v) => { root.changed-image-adjust(); }
+                            }
+
+                            NumericSlider {
+                                label: "Contrast";
+                                minimum: 0;
+                                maximum: 200;
+                                value <=> root.adjust-contrast;
+                                step: 1;
+                                suffix: "%";
+                                decimals: 0;
+                                tip: "Spread or squeeze the tones around mid-grey. 100 = unchanged.";
+                                changed(v) => { root.changed-image-adjust(); }
+                            }
+
+                            NumericSlider {
+                                label: "Saturation";
+                                minimum: 0;
+                                maximum: 200;
+                                value <=> root.adjust-saturation;
+                                step: 1;
+                                suffix: "%";
+                                decimals: 0;
+                                tip: "Color strength. 100 = unchanged, 0 = black and white.";
+                                changed(v) => { root.changed-image-adjust(); }
+                            }
+
+                            Text {
+                                text: "Saved with this match.";
+                                color: #777;
+                                font-size: 10px;
+                            }
+                        }
+
+                        if root.files-loaded: SectionHeader {
+                            title: "Game log";
+                            summary: root.game-log-running ? "lining up..." : (root.game-log-summary != "" ? root.game-log-summary : "none");
+                            expanded <=> root.section-game-log-open;
+                            toggled => { root.section-toggled(); }
+                        }
+                        if root.files-loaded && root.section-game-log-open: VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Button {
+                                    text: root.game-log-running ? "Cancel" : "Import game log...";
+                                    clicked => {
+                                        if (root.game-log-running) {
+                                            root.cancel-game-log();
+                                        } else {
+                                            root.import-game-log();
+                                        }
+                                    }
+                                }
+                                InfoTip {
+                                    text: "Load the log from the Reco Game Log phone app (a .recolog.json file). Reco listens for the app's sync tone in the left camera's sound to line the log up with each recording, then cuts the stoppages (pause to resume) and sets the start and end from the game. A recording without a tone is placed by the camera's clock: check it, and if it is off, move the playhead to a moment in the log (e.g. the kick-off) and click 'is here'.";
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                if root.game-log-summary != "" && !root.game-log-running: Button {
+                                    text: "Remove";
+                                    clicked => { root.remove-game-log(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.game-log-running: Text {
+                                text: root.game-log-progress;
+                                color: #ccc;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            if root.game-log-summary != "": VerticalLayout {
+                                spacing: 4px;
+                                Text { text: root.game-log-summary; color: #ccc; font-size: 11px; wrap: word-wrap; }
+                                for row in root.game-log-rows: Text {
+                                    text: row.text;
+                                    color: row.warn ? #e6c36a : #888;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
                                 HorizontalLayout {
                                     spacing: 4px;
-                                    Text { text: row.label; color: #aaa; font-size: 11px; vertical-alignment: center; }
-                                    sync-row-input := LineEdit {
-                                        text: row.offset;
-                                        width: 60px;
-                                        accepted => { root.set-recording-sync(i, self.text.to-float()); }
+                                    ComboBox {
+                                        model: root.game-log-events;
+                                        current-index <=> root.game-log-event-index;
+                                        horizontal-stretch: 1;
                                     }
-                                    Text { text: "frames"; color: #777; font-size: 10px; vertical-alignment: center; }
-                                    Button { text: "Apply"; clicked => { root.set-recording-sync(i, sync-row-input.text.to-float()); } }
+                                    Button {
+                                        text: "is at " + root.current-time-text;
+                                        clicked => { root.game-log-line-up(root.game-log-event-index); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Text { text: "Keep"; color: #aaa; font-size: 11px; vertical-alignment: center; }
+                                    gl-after := LineEdit { text: root.game-log-after; width: 40px; }
+                                    Text { text: "s after pause,"; color: #777; font-size: 10px; vertical-alignment: center; }
+                                    gl-before := LineEdit { text: root.game-log-before; width: 40px; }
+                                    Text { text: "s before resume"; color: #777; font-size: 10px; vertical-alignment: center; }
                                     Rectangle { horizontal-stretch: 1; }
                                 }
-                                Text {
-                                    text: row.detail;
-                                    color: row.warn ? #e6c36a : #888;
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Text { text: "Cut stoppages from"; color: #aaa; font-size: 11px; vertical-alignment: center; }
+                                    gl-min := LineEdit { text: root.game-log-min; width: 40px; }
+                                    Text { text: "s"; color: #777; font-size: 10px; vertical-alignment: center; }
+                                    Button {
+                                        text: "Redo cuts";
+                                        clicked => {
+                                            root.game-log-apply(gl-after.text.to-float(), gl-before.text.to-float(), gl-min.text.to-float());
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.game-log-note != "": Text {
+                                    text: root.game-log-note;
+                                    color: #888;
                                     font-size: 10px;
                                     wrap: word-wrap;
                                 }
                             }
                         }
 
-                        // Game log from the phone app: cuts at stoppages.
-                        if root.files-loaded: Rectangle { height: 1px; background: root.border-subtle; }
-                        if root.files-loaded: HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: root.game-log-running ? "Cancel" : "Import game log...";
-                                clicked => {
-                                    if (root.game-log-running) {
-                                        root.cancel-game-log();
-                                    } else {
-                                        root.import-game-log();
-                                    }
-                                }
-                            }
-                            InfoTip {
-                                text: "Load the log from the Reco Game Log phone app (a .recolog.json file). Reco listens for the app's sync tone in the left camera's sound to line the log up with each recording, then cuts the stoppages (pause to resume) and sets the start and end from the game. A recording without a tone is placed by the camera's clock: check it, and if it is off, move the playhead to a moment in the log (e.g. the kick-off) and click 'is here'.";
-                                y: (parent.height - self.height) / 2;
-                            }
-                            if root.game-log-summary != "" && !root.game-log-running: Button {
-                                text: "Remove";
-                                clicked => { root.remove-game-log(); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
+                        if root.files-loaded: SectionHeader {
+                            title: "Field mask";
+                            summary: root.field-mask-count > 1 ? root.field-mask-count + " masks" : (root.has-roi ? "set" : "none");
+                            expanded <=> root.section-mask-open;
+                            toggled => { root.section-toggled(); }
                         }
-                        if root.files-loaded && root.game-log-running: Text {
-                            text: root.game-log-progress;
-                            color: #ccc;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                        if root.files-loaded && root.game-log-summary != "": VerticalLayout {
-                            spacing: 4px;
-                            Text { text: root.game-log-summary; color: #ccc; font-size: 11px; wrap: word-wrap; }
-                            for row in root.game-log-rows: Text {
-                                text: row.text;
-                                color: row.warn ? #e6c36a : #888;
-                                font-size: 10px;
-                                wrap: word-wrap;
-                            }
+                        if root.files-loaded && root.section-mask-open: VerticalLayout {
+                            spacing: 8px;
                             HorizontalLayout {
-                                spacing: 4px;
-                                ComboBox {
-                                    model: root.game-log-events;
-                                    current-index <=> root.game-log-event-index;
+                                spacing: 6px;
+                                Text {
+                                    text: root.field-mask-count > 1
+                                        ? "Field mask " + (root.active-field-mask + 1) + " of " + root.field-mask-count
+                                        : root.has-roi ? "Field mask: set" : "Field mask: none";
+                                    color: root.has-roi ? #8ae68a : #777;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
                                     horizontal-stretch: 1;
                                 }
-                                Button {
-                                    text: "is at " + root.current-time-text;
-                                    clicked => { root.game-log-line-up(root.game-log-event-index); }
+                                InfoTip {
+                                    text: "Move to a frame where the camera is in place, then click Set mask. The mask applies from that time on; set another later (e.g. after half-time) if the camera moved. Blue flags on the timeline mark each one: click to jump there, right-click to remove. Players count when their feet are inside the mask; a ball already being tracked can be followed a little way outside it.";
+                                    y: (parent.height - self.height) / 2;
                                 }
                             }
+
                             HorizontalLayout {
                                 spacing: 4px;
-                                Text { text: "Keep"; color: #aaa; font-size: 11px; vertical-alignment: center; }
-                                gl-after := LineEdit { text: root.game-log-after; width: 40px; }
-                                Text { text: "s after pause,"; color: #777; font-size: 10px; vertical-alignment: center; }
-                                gl-before := LineEdit { text: root.game-log-before; width: 40px; }
-                                Text { text: "s before resume"; color: #777; font-size: 10px; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                Text { text: "Cut stoppages from"; color: #aaa; font-size: 11px; vertical-alignment: center; }
-                                gl-min := LineEdit { text: root.game-log-min; width: 40px; }
-                                Text { text: "s"; color: #777; font-size: 10px; vertical-alignment: center; }
                                 Button {
-                                    text: "Redo cuts";
-                                    clicked => {
-                                        root.game-log-apply(gl-after.text.to-float(), gl-before.text.to-float(), gl-min.text.to-float());
-                                    }
+                                    text: "Set mask at " + root.current-time-text + "...";
+                                    horizontal-stretch: 1;
+                                    clicked => { root.launch-roi-editor(); }
                                 }
-                                Rectangle { horizontal-stretch: 1; }
+                                Button {
+                                    text: "Paste ROI";
+                                    clicked => { root.paste-roi(); }
+                                }
                             }
-                            if root.game-log-note != "": Text {
-                                text: root.game-log-note;
-                                color: #888;
-                                font-size: 10px;
-                                wrap: word-wrap;
-                            }
-                        }
 
-                        if root.files-loaded && (root.cal-dirty || root.lens-dirty): Button {
-                            text: "Save Calibration";
-                            primary: true;
-                            clicked => { root.save-calibration(); }
-                        }
-
-                        // Field ROI status
-                        if root.files-loaded: Rectangle { height: 1px; background: root.border-subtle; }
-
-                        if root.files-loaded: HorizontalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: root.field-mask-count > 1
-                                    ? "Field mask " + (root.active-field-mask + 1) + " of " + root.field-mask-count
-                                    : root.has-roi ? "Field mask: set" : "Field mask: none";
-                                color: root.has-roi ? #8ae68a : #777;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            InfoTip {
-                                text: "Move to a frame where the camera is in place, then click Set mask. The mask applies from that time on; set another later (e.g. after half-time) if the camera moved. Blue flags on the timeline mark each one: click to jump there, right-click to remove. Players count when their feet are inside the mask; a ball already being tracked can be followed a little way outside it.";
-                                y: (parent.height - self.height) / 2;
-                            }
-                        }
-
-                        if root.files-loaded: HorizontalLayout {
-                            spacing: 4px;
-                            Button {
-                                text: "Set mask at " + root.current-time-text + "...";
-                                horizontal-stretch: 1;
-                                clicked => { root.launch-roi-editor(); }
-                            }
-                            Button {
-                                text: "Paste ROI";
-                                clicked => { root.paste-roi(); }
-                            }
-                        }
-
-                        if root.files-loaded: LineEdit {
-                            placeholder-text: "Or paste ROI JSON here...";
-                            accepted(text) => {
-                                root.roi-manual-json = text;
-                                root.paste-roi();
+                            LineEdit {
+                                placeholder-text: "Or paste ROI JSON here...";
+                                accepted(text) => {
+                                    root.roi-manual-json = text;
+                                    root.paste-roi();
+                                }
                             }
                         }
 
