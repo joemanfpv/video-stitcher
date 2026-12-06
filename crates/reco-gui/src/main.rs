@@ -668,6 +668,10 @@ impl AppState {
             .renderer_mut()
             .pipeline_mut()
             .set_image_adjust(self.image_adjust())?;
+        bridge
+            .renderer_mut()
+            .pipeline_mut()
+            .set_vertical_scale(self.vertical_scale())?;
         Ok(bridge)
     }
 
@@ -689,6 +693,38 @@ impl AppState {
             && let Err(e) = bridge.renderer_mut().pipeline_mut().set_seam_match(config)
         {
             log::warn!("Seam color match: {e}");
+        }
+        self.preview_dirty = true;
+        self.user_settings.save();
+    }
+
+    /// The saved picture height (1 = unchanged), or 1 if the settings
+    /// file holds an invalid value.
+    fn vertical_scale(&self) -> f32 {
+        let scale = self.user_settings.vertical_scale;
+        if reco_core::render::renderer::validate_vertical_scale(scale).is_ok() {
+            scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Change the picture height in the live preview; saved as the
+    /// user's setting (applies to every match).
+    fn set_vertical_scale(&mut self, scale: f32) {
+        let scale = if reco_core::render::renderer::validate_vertical_scale(scale).is_ok() {
+            scale
+        } else {
+            1.0
+        };
+        self.user_settings.vertical_scale = scale;
+        if let Some(bridge) = self.bridge.as_mut()
+            && let Err(e) = bridge
+                .renderer_mut()
+                .pipeline_mut()
+                .set_vertical_scale(scale)
+        {
+            log::warn!("Vertical scale: {e}");
         }
         self.preview_dirty = true;
         self.user_settings.save();
@@ -1821,6 +1857,7 @@ fn main() -> anyhow::Result<()> {
         let s = state.borrow();
         app.set_seam_match_enabled(s.user_settings.seam_match_enabled);
         app.set_seam_match_reach(s.user_settings.seam_match_reach);
+        app.set_vertical_scale(s.vertical_scale() * 100.0);
         let sections = s.user_settings.panel_sections;
         app.set_section_calibration_open(sections.calibration);
         app.set_section_sync_open(sections.sync);
@@ -3142,6 +3179,17 @@ fn main() -> anyhow::Result<()> {
         state_ref
             .borrow_mut()
             .set_seam_match(app.get_seam_match_enabled(), app.get_seam_match_reach());
+    });
+
+    let state_ref = Rc::clone(&state);
+    let app_weak = app.as_weak();
+    app.on_changed_vertical_scale(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        state_ref
+            .borrow_mut()
+            .set_vertical_scale(app.get_vertical_scale() / 100.0);
     });
 
     let state_ref = Rc::clone(&state);
@@ -4581,6 +4629,7 @@ fn main() -> anyhow::Result<()> {
         let blend = app.get_blend_width();
         let seam_match = s.seam_match_config();
         let image_adjust = s.image_adjust();
+        let vertical_scale = s.vertical_scale();
         let (start_secs, end_secs) = export_range(&app);
         log::info!(
             "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
@@ -4697,6 +4746,7 @@ fn main() -> anyhow::Result<()> {
                 blend,
                 seam_match,
                 image_adjust,
+                vertical_scale,
                 start_secs,
                 end_secs,
                 keep_segments,

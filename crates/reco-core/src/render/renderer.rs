@@ -287,6 +287,9 @@ pub(crate) struct Renderer {
     seam_match_gpu: std::sync::Mutex<SeamMatchGpu>,
     /// Brightness, contrast and saturation for the whole picture.
     image_adjust: ImageAdjust,
+    /// Vertical scale of the picture: `1.0` = as projected, below 1
+    /// squashes (people look shorter), above 1 stretches.
+    vertical_scale: f32,
     /// Device handle for creating bind groups (Arc-based, cheap to clone).
     device: wgpu::Device,
     /// Whether to flip UV coordinates for 180-degree rotation per camera [left, right].
@@ -485,6 +488,7 @@ impl Renderer {
             seam_match: None,
             seam_match_gpu: std::sync::Mutex::new(seam_match_gpu),
             image_adjust: ImageAdjust::NEUTRAL,
+            vertical_scale: 1.0,
         }
     }
 
@@ -828,6 +832,13 @@ impl Renderer {
         self.image_adjust = adjust;
     }
 
+    /// Set the picture's vertical scale (`1.0` = as projected; validate
+    /// with [`validate_vertical_scale`] first). Applied as a one-axis
+    /// zoom-in, so it never shows past the coverage.
+    pub fn set_vertical_scale(&mut self, scale: f32) {
+        self.vertical_scale = scale;
+    }
+
     /// Enable 180-degree UV flip for the GPU zero-copy path.
     ///
     /// When set, the shader flips texture coordinates before sampling,
@@ -910,6 +921,7 @@ impl Renderer {
                 FAR_PLANE,
             )
             .to_homogeneous();
+        let projection = vertical_scale_matrix(self.vertical_scale) * projection;
         let view = view_matrix(
             &scene.camera_position,
             viewport.position.yaw,
@@ -1446,6 +1458,42 @@ pub(crate) fn build_gpu_uniforms(
     }
 }
 
+/// Valid range for [`Renderer::set_vertical_scale`].
+pub const VERTICAL_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+
+/// Check a vertical scale is finite and in [`VERTICAL_SCALE_RANGE`].
+///
+/// # Errors
+/// Returns a description when it is not.
+pub fn validate_vertical_scale(scale: f32) -> Result<(), String> {
+    if scale.is_finite() && VERTICAL_SCALE_RANGE.contains(&scale) {
+        Ok(())
+    } else {
+        Err(format!(
+            "vertical scale must be between {} and {}, got {scale}",
+            VERTICAL_SCALE_RANGE.start(),
+            VERTICAL_SCALE_RANGE.end()
+        ))
+    }
+}
+
+/// Clip-space scale that changes the picture's height-to-width ratio by
+/// `scale`.
+///
+/// It only ever magnifies one axis: a squash (`scale < 1`) widens
+/// everything by `1 / scale`, a stretch magnifies the height by `scale`.
+/// The view frustum therefore only narrows, so it never shows past the
+/// coverage the pan clamp already allows for the configured FOV (no
+/// black edges), at the cost of a slightly tighter shot.
+pub(crate) fn vertical_scale_matrix(scale: f32) -> Matrix4<f32> {
+    let (sx, sy) = if scale < 1.0 {
+        (1.0 / scale, 1.0)
+    } else {
+        (1.0, scale)
+    };
+    Matrix4::new_nonuniform_scaling(&nalgebra::Vector3::new(sx, sy, 1.0))
+}
+
 /// Convert a nalgebra `Matrix4` to column-major `[[f32; 4]; 4]` for wgpu.
 pub(crate) fn matrix4_to_columns(m: &Matrix4<f32>) -> [[f32; 4]; 4] {
     let s = m.as_slice();
@@ -1473,6 +1521,27 @@ pub(crate) fn opengl_to_wgpu_matrix() -> Matrix4<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_scale_only_zooms_in() {
+        use super::{validate_vertical_scale, vertical_scale_matrix};
+        let id = vertical_scale_matrix(1.0);
+        assert_eq!(id, nalgebra::Matrix4::identity());
+        // Squash: widen x, keep y.
+        let m = vertical_scale_matrix(0.8);
+        assert!((m[(0, 0)] - 1.25).abs() < 1e-6 && (m[(1, 1)] - 1.0).abs() < 1e-6);
+        // Stretch: magnify y, keep x.
+        let m = vertical_scale_matrix(1.2);
+        assert!((m[(0, 0)] - 1.0).abs() < 1e-6 && (m[(1, 1)] - 1.2).abs() < 1e-6);
+        // Height-to-width ratio of the content changes by the scale.
+        for s in [0.7_f32, 0.9, 1.1, 1.5] {
+            let m = vertical_scale_matrix(s);
+            assert!((m[(1, 1)] / m[(0, 0)] - s).abs() < 1e-6);
+        }
+        assert!(validate_vertical_scale(1.0).is_ok());
+        assert!(validate_vertical_scale(0.4).is_err());
+        assert!(validate_vertical_scale(f32::NAN).is_err());
+    }
+
     use super::*;
 
     #[test]

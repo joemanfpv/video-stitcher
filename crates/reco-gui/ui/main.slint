@@ -953,6 +953,8 @@ export component RecoApp inherits Window {
     in-out property <float> adjust-saturation: 100.0;
     in-out property <float> rig-tilt: 0.0; // degrees
     in-out property <float> rig-roll: 0.0; // degrees
+    // Picture height relative to width, percent (100 = unchanged).
+    in-out property <float> vertical-scale: 100.0;
     in-out property <int> sync-offset: 0;  // frames
 
     // Live calibration adjustments (PlaneLayout fields on MatchCalibration).
@@ -1255,6 +1257,7 @@ export component RecoApp inherits Window {
     callback changed-blend-width(float);
     callback changed-seam-match();
     callback changed-image-adjust();
+    callback changed-vertical-scale();
     // Left pane sections: open or closed (remembered, except Files,
     // which closes by itself once a match loads).
     in-out property <bool> section-files-open: true;
@@ -1848,7 +1851,7 @@ export component RecoApp inherits Window {
 
                         if root.files-loaded: SectionHeader {
                             title: "Stitching";
-                            summary: "blend " + round(root.blend-width * 1000) / 1000 + (root.seam-match-enabled ? " · color match" : "");
+                            summary: "blend " + round(root.blend-width * 1000) / 1000 + (root.seam-match-enabled ? " · color match" : "") + (root.vertical-scale != 100 ? " · height " + round(root.vertical-scale) + "%" : "");
                             expanded <=> root.section-stitching-open;
                             toggled => { root.section-toggled(); }
                         }
@@ -1902,6 +1905,18 @@ export component RecoApp inherits Window {
                                 suffix: "°";
                                 decimals: 2;
                                 changed(v) => { root.changed-rig-roll(v); }
+                            }
+
+                            NumericSlider {
+                                label: "Picture height";
+                                minimum: 70;
+                                maximum: 130;
+                                value <=> root.vertical-scale;
+                                step: 1;
+                                suffix: "%";
+                                decimals: 0;
+                                tip: "Squash or stretch the picture vertically so players keep natural proportions. Below 100% makes everyone shorter. Works by zooming in on one axis, so the shot gets slightly tighter. Applies to every match.";
+                                changed(v) => { root.changed-vertical-scale(); }
                             }
                         }
 

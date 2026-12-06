@@ -335,6 +335,12 @@ enum Commands {
         /// Overall saturation, 0 to 3 (1 = unchanged, 0 = black and white).
         #[arg(long, default_value_t = 1.0)]
         saturation: f32,
+
+        /// Picture height relative to width, 0.5 to 2 (1 = unchanged,
+        /// 0.9 = people 10% shorter). Zooms in one axis, so the shot gets
+        /// slightly tighter.
+        #[arg(long, default_value_t = 1.0)]
+        vertical_scale: f32,
     },
 
     /// Open an interactive preview window to debug the stitch.
@@ -1055,6 +1061,7 @@ fn main() -> anyhow::Result<()> {
             brightness,
             contrast,
             saturation,
+            vertical_scale,
         } => stitch::run_stitch(
             stitch::StitchArgs {
                 left: &left,
@@ -1098,6 +1105,7 @@ fn main() -> anyhow::Result<()> {
                     contrast,
                     saturation,
                 },
+                vertical_scale,
             },
             &interrupted,
         ),

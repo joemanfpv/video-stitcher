@@ -811,6 +811,21 @@ impl StitchPipeline {
         Ok(())
     }
 
+    /// Change the stitched picture's height-to-width ratio: `1.0` = as
+    /// projected, `0.9` = everything 10% shorter relative to its width
+    /// (for lenses or rigs that make people look too tall), `1.1` = 10%
+    /// taller. Implemented as a one-axis zoom-in, so the shot gets
+    /// slightly tighter but never shows past the coverage.
+    ///
+    /// # Errors
+    /// Returns a description when `scale` is outside
+    /// [`VERTICAL_SCALE_RANGE`](crate::render::renderer::VERTICAL_SCALE_RANGE).
+    pub fn set_vertical_scale(&mut self, scale: f32) -> Result<(), String> {
+        crate::render::renderer::validate_vertical_scale(scale)?;
+        self.renderer.set_vertical_scale(scale);
+        Ok(())
+    }
+
     pub fn set_full_range(&mut self, full_range: bool) {
         self.renderer.set_full_range(full_range);
     }

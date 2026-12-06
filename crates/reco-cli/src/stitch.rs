@@ -83,6 +83,8 @@ pub struct StitchArgs<'a> {
     pub seam_match: Option<f32>,
     /// Brightness, contrast and saturation (`--brightness` etc.).
     pub image_adjust: reco_core::render::image_adjust::ImageAdjust,
+    /// Picture height relative to width (`--vertical-scale`, 1 = unchanged).
+    pub vertical_scale: f32,
 }
 
 /// Read a `--field-masks` file: a JSON list of mask changes, or a GUI
@@ -256,6 +258,17 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
             adjust.contrast,
             adjust.saturation
         );
+    }
+    if args.vertical_scale != 1.0 {
+        let scale = args.vertical_scale;
+        reco_core::render::renderer::validate_vertical_scale(scale)
+            .map_err(|e| anyhow::anyhow!("--vertical-scale: {e}"))?;
+        job = job.on_session(move |session, _| {
+            if let Err(e) = session.pipeline_mut().set_vertical_scale(scale) {
+                log::warn!("Vertical scale: {e}");
+            }
+        });
+        log::info!("Vertical scale: {scale}");
     }
     // Lookahead only helps when an AI panner drives the camera: it buffers
     // future frames so the panner can lead and the loop can centered-smooth.

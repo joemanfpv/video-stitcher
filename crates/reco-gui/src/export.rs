@@ -397,6 +397,7 @@ struct ExportParams<'a> {
     blend: f32,
     seam_match: Option<reco_core::render::seam_match::SeamMatchConfig>,
     image_adjust: reco_core::render::image_adjust::ImageAdjust,
+    vertical_scale: f32,
     start_secs: f32,
     end_secs: f32,
     keep_segments: Option<Vec<(f32, f32)>>,
@@ -424,6 +425,7 @@ pub fn run_export(
     blend: f32,
     seam_match: Option<reco_core::render::seam_match::SeamMatchConfig>,
     image_adjust: reco_core::render::image_adjust::ImageAdjust,
+    vertical_scale: f32,
     start_secs: f32,
     end_secs: f32,
     keep_segments: Option<Vec<(f32, f32)>>,
@@ -447,6 +449,7 @@ pub fn run_export(
         blend,
         seam_match,
         image_adjust,
+        vertical_scale,
         start_secs,
         end_secs,
         keep_segments,
@@ -759,6 +762,14 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
         job = job.on_session(move |session, _| {
             if let Err(e) = session.pipeline_mut().set_image_adjust(adjust) {
                 log::warn!("Image adjustment: {e}");
+            }
+        });
+    }
+    if p.vertical_scale != 1.0 {
+        let scale = p.vertical_scale;
+        job = job.on_session(move |session, _| {
+            if let Err(e) = session.pipeline_mut().set_vertical_scale(scale) {
+                log::warn!("Vertical scale: {e}");
             }
         });
     }

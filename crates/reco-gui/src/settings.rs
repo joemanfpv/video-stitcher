@@ -49,6 +49,10 @@ pub struct GuiSettings {
     /// How far from the seam, in degrees, the seam color match reaches.
     #[serde(default = "default_seam_match_reach")]
     pub seam_match_reach: f32,
+    /// Picture height relative to width (1 = unchanged), for rigs that
+    /// make players look too tall. Applies to preview and export.
+    #[serde(default = "default_vertical_scale")]
+    pub vertical_scale: f32,
     /// Which left pane sections are open.
     #[serde(default)]
     pub panel_sections: PanelSections,
@@ -221,6 +225,9 @@ fn default_blend_width() -> f32 {
 fn default_seam_match_reach() -> f32 {
     20.0
 }
+fn default_vertical_scale() -> f32 {
+    1.0
+}
 fn default_preview_aspect() -> String {
     "auto".into()
 }
@@ -236,6 +243,7 @@ impl Default for GuiSettings {
             default_blend_width: default_blend_width(),
             seam_match_enabled: false,
             seam_match_reach: default_seam_match_reach(),
+            vertical_scale: default_vertical_scale(),
             panel_sections: PanelSections::default(),
             ai_model_path: None,
             ai_player_model_path: None,
@@ -330,6 +338,7 @@ mod tests {
         // Seam color match is opt-in, with a 20 degree reach ready.
         assert!(!s.seam_match_enabled);
         assert!((s.seam_match_reach - 20.0).abs() < 1e-6);
+        assert!((s.vertical_scale - 1.0).abs() < 1e-6);
         assert!(s.panel_sections.calibration && !s.panel_sections.image);
         // A settings file from before the sections keeps the defaults; a
         // partial entry fills in the rest.
