@@ -1112,7 +1112,7 @@ impl AppState {
         {
             let renderer = bridge.renderer();
             let (vw, vh) = bridge.viewport_size();
-            let aspect = vw as f32 / vh as f32;
+            let aspect = renderer.pipeline().view_aspect(vw as f32 / vh as f32);
             let rig_tilt = renderer.pipeline().viewport().rig_tilt;
             self.pose
                 .clamp_via_coverage(renderer.coverage(), aspect, rig_tilt);
@@ -1251,7 +1251,7 @@ impl AppState {
         };
         let renderer = bridge.renderer();
         let (vw, vh) = bridge.viewport_size();
-        let aspect = vw as f32 / vh as f32;
+        let aspect = renderer.pipeline().view_aspect(vw as f32 / vh as f32);
         let rig_tilt = renderer.pipeline().viewport().rig_tilt;
         self.pose
             .clamp_via_coverage(renderer.coverage(), aspect, rig_tilt);
@@ -5398,6 +5398,7 @@ fn planned_ui(app: &RecoApp) -> crate::export::PlannedUi {
         stabilize: app.get_export_stabilize(),
         goal_ahead: app.get_export_goal_ahead(),
         ball_margin_deg: app.get_export_ball_margin_deg(),
+        half_court: app.get_export_half_court(),
     }
 }
 
@@ -5415,6 +5416,7 @@ fn apply_planned_ui(app: &RecoApp, p: &crate::export::PlannedUi) {
     app.set_export_stabilize(p.stabilize);
     app.set_export_goal_ahead(p.goal_ahead);
     app.set_export_ball_margin_deg(p.ball_margin_deg.clamp(0.0, 15.0));
+    app.set_export_half_court(p.half_court);
 }
 
 /// Show the match's planned-camera framing next to the preview and in the

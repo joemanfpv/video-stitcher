@@ -193,6 +193,23 @@ impl StitchPipeline {
         &self.viewport
     }
 
+    /// The aspect ratio (width / height) of the view a frame of
+    /// `output_aspect` really shows, for pan clamps and camera planning.
+    ///
+    /// A picture height below 1 ([`Self::set_vertical_scale`]) widens
+    /// everything, so the frame shows a narrower slice of the scene: the
+    /// same as a narrower output at the same vertical FOV. Above 1 the
+    /// horizontal view is unchanged (only the vertical one narrows, which
+    /// leaves the pitch clamp safe), so this returns `output_aspect`.
+    pub fn view_aspect(&self, output_aspect: f32) -> f32 {
+        output_aspect * self.renderer.vertical_scale().min(1.0)
+    }
+
+    /// [`Self::view_aspect`] of the output viewport.
+    pub fn view_aspect_ratio(&self) -> f32 {
+        self.view_aspect(self.viewport.aspect_ratio())
+    }
+
     /// Input frame dimensions as `(width, height)`.
     pub fn source_info(&self) -> (u32, u32) {
         (self.input_width, self.input_height)

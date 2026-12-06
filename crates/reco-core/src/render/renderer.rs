@@ -839,6 +839,11 @@ impl Renderer {
         self.vertical_scale = scale;
     }
 
+    /// The picture's vertical scale (`1.0` = as projected).
+    pub fn vertical_scale(&self) -> f32 {
+        self.vertical_scale
+    }
+
     /// Enable 180-degree UV flip for the GPU zero-copy path.
     ///
     /// When set, the shader flips texture coordinates before sampling,

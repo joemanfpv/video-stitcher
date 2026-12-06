@@ -12,7 +12,13 @@
 //!   stayed in one place a long time counts against it
 //!   ([`still`](BallPathConfig::still_free_secs)), more so with no player
 //!   near (a spare ball by the line, an old ball after play resumed with
-//!   another).
+//!   another). A detection outside the field mask that stays put longer
+//!   than [`outside_still_max_secs`](BallPathConfig::outside_still_max_secs)
+//!   is never the ball: a spare ball by the bench, even with players
+//!   sitting next to it. Nor is one that never links to play: outside
+//!   detections only count when a ball in the field is seen close by
+//!   just before or after them (a ball held for an inbound, a high ball
+//!   over the mask's edge).
 //! - **Moves**: between two candidates up to
 //!   [`max_gap_secs`](BallPathConfig::max_gap_secs) apart the ball may
 //!   move at most [`max_speed_rad_s`](BallPathConfig::max_speed_rad_s)
@@ -76,6 +82,20 @@ pub struct BallPathConfig {
     pub still_player_rad: f32,
     /// Extra penalty factor for a still detection outside the field.
     pub still_outside_factor: f32,
+    /// A detection outside the field mask that stays in one place this
+    /// long (seconds) is left out of the path altogether. Long enough
+    /// for a held inbound or throw-in.
+    pub outside_still_max_secs: f64,
+    /// Longest gap in sightings (seconds) that still counts as the same
+    /// stillness outside the field mask: a spare ball is often seen only
+    /// now and then.
+    pub outside_still_gap_secs: f64,
+    /// An outside detection counts only if a ball inside the field is
+    /// seen this soon (seconds) before or after the outside sightings at
+    /// that place...
+    pub outside_link_secs: f64,
+    /// ...and within this distance of it, radians.
+    pub outside_link_rad: f32,
 }
 
 impl Default for BallPathConfig {
@@ -92,6 +112,10 @@ impl Default for BallPathConfig {
             still_cost_per_sec: 0.15,
             still_player_rad: 3.0_f32.to_radians(),
             still_outside_factor: 2.0,
+            outside_still_max_secs: 6.0,
+            outside_still_gap_secs: 5.0,
+            outside_link_secs: 1.0,
+            outside_link_rad: 15.0_f32.to_radians(),
         }
     }
 }
@@ -100,38 +124,63 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
-/// How long the place of candidate `c` at step `i` stays occupied: the
-/// span of the run of steps around `i` that have a candidate within the
-/// still radius, allowing gaps of up to a second.
-fn still_secs(steps: &[PathStep], i: usize, c: &PathCand, r: f32) -> f64 {
+/// The run of steps around `i` that have a candidate within `r` of
+/// candidate `c`, allowing gaps of up to `max_gap` seconds: the first
+/// and last step of the run.
+fn still_run(steps: &[PathStep], i: usize, c: &PathCand, r: f32, max_gap: f64) -> (usize, usize) {
     let at = |j: usize| {
         steps[j]
             .cands
             .iter()
             .any(|d| dist((d.yaw, d.pitch), (c.yaw, c.pitch)) <= r)
     };
-    let (mut first, mut last) = (steps[i].t, steps[i].t);
+    let (mut first, mut last) = (i, i);
     let mut j = i;
     while j > 0 {
         j -= 1;
-        if steps[j].t < first - 1.0 {
+        if steps[j].t < steps[first].t - max_gap {
             break;
         }
         if at(j) {
-            first = steps[j].t;
+            first = j;
         }
     }
     let mut j = i;
     while j + 1 < steps.len() {
         j += 1;
-        if steps[j].t > last + 1.0 {
+        if steps[j].t > steps[last].t + max_gap {
             break;
         }
         if at(j) {
-            last = steps[j].t;
+            last = j;
         }
     }
-    last - first
+    (first, last)
+}
+
+/// Whether a ball inside the field is seen within `secs` before step
+/// `first` or after step `last`, within `rad` of `c`.
+fn links_to_play(
+    steps: &[PathStep],
+    (first, last): (usize, usize),
+    c: &PathCand,
+    secs: f64,
+    rad: f32,
+) -> bool {
+    let near = |j: usize| {
+        steps[j]
+            .cands
+            .iter()
+            .any(|d| !d.outside && dist((d.yaw, d.pitch), (c.yaw, c.pitch)) <= rad)
+    };
+    let before = (0..first)
+        .rev()
+        .take_while(|&j| steps[j].t >= steps[first].t - secs)
+        .any(near);
+    let after = (last + 1..steps.len())
+        .take_while(|&j| steps[j].t <= steps[last].t + secs)
+        .any(near);
+    before || after
 }
 
 /// The ball path: for each step, the index of the chosen candidate or
@@ -148,7 +197,19 @@ pub fn choose_ball_path(steps: &[PathStep], cfg: &BallPathConfig) -> Vec<Option<
     let mut nodes: Vec<Node> = Vec::new();
     for (i, s) in steps.iter().enumerate() {
         for (k, c) in s.cands.iter().enumerate() {
-            let still = still_secs(steps, i, c, cfg.still_radius_rad);
+            let gap = if c.outside {
+                cfg.outside_still_gap_secs
+            } else {
+                1.0
+            };
+            let run = still_run(steps, i, c, cfg.still_radius_rad, gap);
+            let still = steps[run.1].t - steps[run.0].t;
+            if c.outside
+                && (still > cfg.outside_still_max_secs
+                    || !links_to_play(steps, run, c, cfg.outside_link_secs, cfg.outside_link_rad))
+            {
+                continue;
+            }
             let mut penalty =
                 (still - cfg.still_free_secs).max(0.0) as f32 * cfg.still_cost_per_sec;
             if penalty > 0.0 {
@@ -375,6 +436,80 @@ mod tests {
             let y = chosen_yaw(&s, &path, i).expect("path on the moving ball");
             assert!(y > 0.0, "step {i} still on the old ball: {y}");
         }
+    }
+
+    #[test]
+    fn a_spare_ball_by_the_bench_is_never_the_ball() {
+        // A spare ball outside the field sits still at 0 deg, seen only
+        // now and then (gaps over a second) with bench players next to
+        // it. The real ball is in play at 30 deg but often unseen.
+        let s: Vec<PathStep> = (0..600)
+            .map(|i| {
+                let mut cands = Vec::new();
+                if i % 20 < 12 {
+                    cands.push(PathCand {
+                        outside: true,
+                        ..cand(0.0, 0.6)
+                    });
+                }
+                if i % 60 < 10 {
+                    cands.push(cand(30.0 + (i % 7) as f32, 0.4));
+                }
+                PathStep {
+                    t: i as f64 * DT,
+                    cands,
+                    players: vec![(deg(0.5), 0.0), (deg(30.0), 0.0)],
+                }
+            })
+            .collect();
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        for i in 0..s.len() {
+            if let Some(y) = chosen_yaw(&s, &path, i) {
+                assert!(y > 20.0, "step {i} chose the spare ball");
+            }
+        }
+    }
+
+    #[test]
+    fn a_brief_outside_ball_away_from_play_is_never_the_ball() {
+        // Play is at 30 deg (ball seen now and then); a ball by the bench
+        // at -10 deg is seen for 2 s with no ball in play near it.
+        let s = steps(300, |i| {
+            let mut c = Vec::new();
+            if i % 40 < 5 {
+                c.push(cand(30.0, 0.4));
+            }
+            if (100..130).contains(&i) {
+                c.push(PathCand {
+                    outside: true,
+                    ..cand(-10.0, 0.7)
+                });
+            }
+            c
+        });
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        for i in 100..130 {
+            if let Some(y) = chosen_yaw(&s, &path, i) {
+                assert!(y > 20.0, "step {i} chose the bench ball");
+            }
+        }
+    }
+
+    #[test]
+    fn a_ball_held_outside_briefly_is_still_followed() {
+        // An inbound: the ball is held outside for 4 s, then comes in.
+        let s = steps(300, |i| {
+            if i < 60 {
+                vec![PathCand {
+                    outside: true,
+                    ..cand(-40.0, 0.6)
+                }]
+            } else {
+                vec![cand(-40.0 + (i - 60) as f32 * 0.3, 0.6)]
+            }
+        });
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        assert!(path[..60].iter().all(Option::is_some));
     }
 
     #[test]

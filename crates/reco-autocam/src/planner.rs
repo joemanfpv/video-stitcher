@@ -19,6 +19,10 @@
 //!   be in frame (weak).
 //! - **Goal ahead:** when the ball moves fast toward a goal near it, the
 //!   goal should come into view.
+//! - **Half-court views** (basketball, off by default): while play is on
+//!   one half, that half's end of the field should be in view, so the
+//!   camera rests on the half-court view and only follows the ball across
+//!   (see [`PlannerConfig::half_court_weight`]).
 //! - **Limits (hard):** zoom range, the panorama edges, maximum pan speed.
 //!
 //! Angles here are yaw in degrees; the zoom is the horizontal half-width
@@ -100,6 +104,16 @@ pub struct PlannerConfig {
     pub goal_near_deg: f64,
     /// How long the goal is kept in view after an attack is seen, seconds.
     pub goal_hold_secs: f64,
+    /// Half-court views: cost per degree per second of the end of the
+    /// half where play is (the ball, or the middle of the players while
+    /// the ball is lost) outside the frame. `0` turns it off. Weaker than
+    /// the ball rule, so in transition the ball leads; once play settles
+    /// the camera holds with that end at the frame edge. Needs the field
+    /// ends ([`PlanScene::goals_deg`]).
+    pub half_court_weight: f64,
+    /// How far past midcourt (degrees) play must go before the half-court
+    /// view switches sides, so play around the line doesn't flip it.
+    pub half_court_switch_deg: f64,
     /// Cost per degree per second of view half-width: higher = tighter
     /// shots, more moving. Used when no
     /// [`preferred_fov_deg`](Self::preferred_fov_deg) is set.
@@ -165,6 +179,8 @@ impl Default for PlannerConfig {
             goal_speed_deg_s: 8.0,
             goal_near_deg: 35.0,
             goal_hold_secs: 2.0,
+            half_court_weight: 0.0,
+            half_court_switch_deg: 8.0,
             tight_weight: 1.0,
             preferred_fov_deg: None,
             preferred_weight: 3.0,
@@ -237,6 +253,8 @@ impl PlannerConfig {
             ("goal_speed_deg_s", self.goal_speed_deg_s),
             ("goal_near_deg", self.goal_near_deg),
             ("goal_hold_secs", self.goal_hold_secs),
+            ("half_court_weight", self.half_court_weight),
+            ("half_court_switch_deg", self.half_court_switch_deg),
             ("tight_weight", self.tight_weight),
             ("preferred_weight", self.preferred_weight),
             ("still_weight", self.still_weight),
@@ -486,6 +504,9 @@ struct Grid {
     band: Vec<Option<(f64, f64)>>,
     /// Goal to keep in view per step.
     goal: Vec<Option<f64>>,
+    /// Field end of the half where play is, per step (half-court views):
+    /// its yaw and whether it is the high (right-edge) end.
+    half: Vec<Option<(f64, bool)>>,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -613,13 +634,58 @@ fn build_grid(
             }
         }
     }
+    let half = half_court_ends(&ball, &band, scene, cfg);
     Grid {
         ball,
         ball_w,
         gap_end,
         band,
         goal,
+        half,
     }
+}
+
+/// For half-court views: per step, the field end of the half where play
+/// is. Play is the ball where known (seen or bridged), else the middle of
+/// the player band; the side changes only once play is
+/// [`half_court_switch_deg`](PlannerConfig::half_court_switch_deg) past
+/// midcourt. `None` everywhere when the rule is off or the field ends
+/// are unknown, and before play is first located.
+fn half_court_ends(
+    ball: &[f64],
+    band: &[Option<(f64, f64)>],
+    scene: &PlanScene,
+    cfg: &PlannerConfig,
+) -> Vec<Option<(f64, bool)>> {
+    let n = ball.len();
+    let ends = match scene.goals_deg.as_slice() {
+        [a, b] if cfg.half_court_weight > 0.0 && a.is_finite() && b.is_finite() && a != b => {
+            (a.min(*b), a.max(*b))
+        }
+        _ => return vec![None; n],
+    };
+    let mid = (ends.0 + ends.1) * 0.5;
+    let mut side: Option<(f64, bool)> = None;
+    (0..n)
+        .map(|k| {
+            let play = if ball[k].is_finite() {
+                Some(ball[k])
+            } else {
+                band[k].map(|(lo, hi)| (lo + hi) * 0.5)
+            };
+            if let Some(p) = play {
+                let d = p - mid;
+                match side {
+                    None if d < 0.0 => side = Some((ends.0, false)),
+                    None => side = Some((ends.1, true)),
+                    Some(_) if d <= -cfg.half_court_switch_deg => side = Some((ends.0, false)),
+                    Some(_) if d >= cfg.half_court_switch_deg => side = Some((ends.1, true)),
+                    Some(_) => {}
+                }
+            }
+            side
+        })
+        .collect()
 }
 
 /// Forget ball sightings that stay put with no player near: runs of
@@ -718,6 +784,7 @@ fn plan_section(
     let grid = build_grid(samples, t0, n, scene, cfg);
     let bounds = bounds_for(scene, cfg);
     let goals = clamp_goals(&grid.goal, &bounds);
+    let halves = clamp_ends(&grid.half, &bounds);
 
     let window = ((cfg.window_secs / dt).round() as usize).max(8);
     let commit = ((cfg.commit_secs / dt).round() as usize).clamp(1, window);
@@ -729,7 +796,7 @@ fn plan_section(
         let k1 = (done + window).min(n);
         let pinned: Vec<(usize, f64, f64)> =
             (k0..done).map(|k| (k - k0, yaw[k], half[k])).collect();
-        let (wy, wh) = solve_window(&grid, &goals, k0, k1, &pinned, &bounds, cfg)?;
+        let (wy, wh) = solve_window(&grid, &goals, &halves, k0, k1, &pinned, &bounds, cfg)?;
         let upto = if k1 < n { (done + commit).min(n) } else { n };
         yaw[done..upto].copy_from_slice(&wy[done - k0..upto - k0]);
         half[done..upto].copy_from_slice(&wh[done - k0..upto - k0]);
@@ -805,7 +872,17 @@ impl RollingPlanner {
         let refs: Vec<&PlanSample> = samples.iter().collect();
         let grid = build_grid(&refs, t0, n, &self.scene, &self.cfg);
         let goals = clamp_goals(&grid.goal, &self.bounds);
-        let (yaw, half) = solve_window(&grid, &goals, 0, n, &pinned, &self.bounds, &self.cfg)?;
+        let halves = clamp_ends(&grid.half, &self.bounds);
+        let (yaw, half) = solve_window(
+            &grid,
+            &goals,
+            &halves,
+            0,
+            n,
+            &pinned,
+            &self.bounds,
+            &self.cfg,
+        )?;
         self.section = Some(PlanSection {
             start_secs: t0,
             step_secs: dt,
@@ -846,6 +923,14 @@ struct Bounds {
 fn clamp_goals(goal: &[Option<f64>], b: &Bounds) -> Vec<Option<f64>> {
     goal.iter()
         .map(|g| g.map(|g| g.clamp(b.lo + 0.5, b.hi - 0.5)))
+        .collect()
+}
+
+/// Half-court ends beyond the panorama are shown as far as the view can
+/// reach (see [`clamp_goals`]).
+fn clamp_ends(ends: &[Option<(f64, bool)>], b: &Bounds) -> Vec<Option<(f64, bool)>> {
+    ends.iter()
+        .map(|e| e.map(|(y, high)| (y.clamp(b.lo + 0.5, b.hi - 0.5), high)))
         .collect()
 }
 
@@ -904,9 +989,11 @@ impl Lp {
 
 /// Plan steps `k0..k1`, seeing only what is known before `k1`; `pinned`
 /// holds (local step, yaw, half-width) fixed for continuity.
+#[allow(clippy::too_many_arguments)]
 fn solve_window(
     g: &Grid,
     goals: &[Option<f64>],
+    halves: &[Option<(f64, bool)>],
     k0: usize,
     k1: usize,
     pinned: &[(usize, f64, f64)],
@@ -1011,6 +1098,15 @@ fn solve_window(
                 cover(&mut lp, k, None, Some(goal), cfg.goal_weight);
             } else {
                 cover(&mut lp, k, Some(goal), None, cfg.goal_weight);
+            }
+        }
+        if let Some((end, high)) = halves[gk] {
+            // The high end: at or inside the right (high) edge; the low
+            // end: at or inside the low edge.
+            if high {
+                cover(&mut lp, k, None, Some(end), cfg.half_court_weight);
+            } else {
+                cover(&mut lp, k, Some(end), None, cfg.half_court_weight);
             }
         }
     }
@@ -1301,6 +1397,95 @@ mod tests {
         // Never far wider than preferred while it can hold the play.
         let at_pref = half_width_from_fov(34.0, 16.0 / 9.0) * 2.0;
         assert!(pw.mean_width_deg <= at_pref + 1.0, "{pw:?} vs {at_pref}");
+    }
+
+    /// Field ends at -70 and 70 deg; half-court views on.
+    fn half_court() -> (PlanScene, PlannerConfig) {
+        let scene = PlanScene {
+            view_yaw_min_deg: -80.0,
+            view_yaw_max_deg: 80.0,
+            goals_deg: vec![-70.0, 70.0],
+            ..scene()
+        };
+        let cfg = PlannerConfig {
+            half_court_weight: 20.0,
+            goal_weight: 0.0,
+            ..cfg()
+        };
+        (scene, cfg)
+    }
+
+    #[test]
+    fn half_court_view_shows_the_end_where_play_is() {
+        // Play wanders around 30 deg (the high half): the camera rests
+        // with the high end (70 deg) at the right edge of the frame.
+        let (scene, cfg) = half_court();
+        let s = samples(20.0, |t| 30.0 + 5.0 * (t * 0.7).sin());
+        let plan = plan_camera(&s, &scene, &cfg).unwrap();
+        for t in [5.0, 10.0, 15.0] {
+            let (yaw, fov) = plan.at(100.0 + t).unwrap();
+            let half = half_width_from_fov(fov, scene.aspect);
+            assert!(
+                (yaw + half - 70.0).abs() < 1.5,
+                "t {t}: right edge {} not at the end",
+                yaw + half
+            );
+        }
+        // Without the rule the camera only keeps the ball in view.
+        let plain = PlannerConfig {
+            half_court_weight: 0.0,
+            ..cfg
+        };
+        let plan = plan_camera(&s, &scene, &plain).unwrap();
+        let (yaw, fov) = plan.at(110.0).unwrap();
+        assert!(yaw + half_width_from_fov(fov, scene.aspect) < 65.0);
+    }
+
+    #[test]
+    fn half_court_view_holds_while_the_ball_is_lost() {
+        // The ball is seen on the high half, then lost for 8 s while the
+        // players stay there: the view stays on the high half.
+        let (scene, cfg) = half_court();
+        let mut s = samples(20.0, |_| 35.0);
+        for smp in s.iter_mut().filter(|x| x.secs > 106.0 && x.secs < 114.0) {
+            smp.ball_yaw_deg = None;
+        }
+        let plan = plan_camera(&s, &scene, &cfg).unwrap();
+        for t in [8.0, 10.0, 13.0] {
+            let (yaw, fov) = plan.at(100.0 + t).unwrap();
+            let half = half_width_from_fov(fov, scene.aspect);
+            assert!((yaw + half - 70.0).abs() < 1.5, "t {t}: yaw {yaw}");
+        }
+    }
+
+    #[test]
+    fn half_court_view_switches_sides_with_play() {
+        // Play on the low half, a fast break to the high half at 10 s.
+        let (scene, cfg) = half_court();
+        let s = samples(25.0, |t| {
+            if t < 10.0 {
+                -35.0
+            } else {
+                -35.0 + ((t - 10.0) * 25.0).min(70.0)
+            }
+        });
+        let plan = plan_camera(&s, &scene, &cfg).unwrap();
+        let edge = |t: f64| {
+            let (yaw, fov) = plan.at(100.0 + t).unwrap();
+            let h = half_width_from_fov(fov, scene.aspect);
+            (yaw - h, yaw + h)
+        };
+        assert!(
+            (edge(7.0).0 + 70.0).abs() < 1.5,
+            "low half: {:?}",
+            edge(7.0)
+        );
+        assert!(
+            (edge(22.0).1 - 70.0).abs() < 1.5,
+            "high half: {:?}",
+            edge(22.0)
+        );
+        assert!(ball_in_view(&plan, &s) > 0.95);
     }
 
     #[test]

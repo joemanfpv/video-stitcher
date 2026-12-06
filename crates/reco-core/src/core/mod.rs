@@ -350,7 +350,7 @@ impl StitchCore {
             .fov_degrees
             .unwrap_or_else(|| self.pipeline.fov())
             .min(coverage.max_fov_degrees());
-        let aspect = self.pipeline.viewport().aspect_ratio();
+        let aspect = self.pipeline.view_aspect_ratio();
         let clamped = coverage.safe_clamp(pose.yaw, pose.pitch, fov, aspect, 0.0);
         let rig_tilt = self.pipeline.viewport().rig_tilt;
         ViewportPosition {

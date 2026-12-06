@@ -271,7 +271,7 @@ impl StitchSession {
         let calibration = self.core.pipeline().calibration();
         // director_position clamps to the coverage whenever there is one.
         let coverage = self.core.coverage();
-        let aspect = self.core.pipeline().viewport().aspect_ratio();
+        let aspect = self.core.pipeline().view_aspect_ratio();
         let dispatch_result = crate::detect::panner::dispatch(
             self.panner.as_mut(),
             self.player_tracker.as_mut(),

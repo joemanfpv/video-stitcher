@@ -59,6 +59,9 @@ pub struct PlannedUi {
     pub goal_ahead: bool,
     /// How far inside the frame edge the ball should stay, degrees.
     pub ball_margin_deg: f32,
+    /// Rest on the half-court view of the half where play is and only
+    /// follow the ball across (basketball). Needs a field mask.
+    pub half_court: bool,
 }
 
 impl Default for PlannedUi {
@@ -72,9 +75,16 @@ impl Default for PlannedUi {
             stabilize: true,
             goal_ahead: true,
             ball_margin_deg: 6.0,
+            half_court: false,
         }
     }
 }
+
+/// Planner weight of the half-court view rule when it is on: well above
+/// the players (1) and the goal-ahead rule (5), well below the ball (100),
+/// so the ball still leads in transition.
+#[cfg(feature = "autocam")]
+const HALF_COURT_WEIGHT: f64 = 20.0;
 
 /// Default framing when a match has none: vertical FOVs, degrees.
 pub const DEFAULT_TIGHTEST_FOV: f64 = 22.0;
@@ -137,6 +147,9 @@ impl PlannedUi {
         cfg.zoom_smooth_weights = cfg.smooth_weights;
         if !self.goal_ahead {
             cfg.goal_weight = 0.0;
+        }
+        if self.half_court {
+            cfg.half_court_weight = HALF_COURT_WEIGHT;
         }
         cfg
     }
@@ -1016,6 +1029,14 @@ mod tests {
         };
         let cfg = PlannedUi::default().planner_config(&framing, 20.0);
         assert_eq!(cfg.preferred_fov_deg, Some(30.0));
+        // Half-court views are off unless chosen.
+        assert_eq!(cfg.half_court_weight, 0.0);
+        let on = PlannedUi {
+            half_court: true,
+            ..Default::default()
+        };
+        let cfg = on.planner_config(&framing, 20.0);
+        assert!(cfg.half_court_weight > 0.0 && cfg.validate().is_ok());
         // Steadier = a higher moving cost.
         let steady = PlannedUi {
             steady: 1.0,

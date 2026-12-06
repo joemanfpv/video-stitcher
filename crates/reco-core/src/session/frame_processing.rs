@@ -33,7 +33,7 @@ impl StitchSession {
             let fov = pos
                 .fov_degrees
                 .unwrap_or_else(|| self.core.pipeline().fov());
-            let aspect = self.core.pipeline().viewport().aspect_ratio();
+            let aspect = self.core.pipeline().view_aspect_ratio();
             let rig_tilt = self.core.pipeline().viewport().rig_tilt;
             // Clamp in world space (rig_tilt=0 so coverage stays in
             // the panorama's native coordinate system).

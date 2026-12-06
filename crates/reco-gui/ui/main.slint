@@ -1054,6 +1054,8 @@ export component RecoApp inherits Window {
     in-out property <float> export-light-lookahead-secs: 10.0;
     in-out property <bool> export-stabilize: true;
     in-out property <bool> export-goal-ahead: true;
+    // Rest on half-court views (basketball).
+    in-out property <bool> export-half-court: false;
     in-out property <float> export-ball-margin-deg: 6.0;
     // Light-mode lookahead fit against system RAM (seconds).
     in-out property <float> light-lookahead-green-max: 0;
@@ -4123,6 +4125,20 @@ export component RecoApp inherits Window {
                                         checked <=> root.export-goal-ahead;
                                     }
                                     Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    CheckBox {
+                                        text: "Half-court views (basketball)";
+                                        checked <=> root.export-half-court;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.export-half-court: Text {
+                                    text: "Holds on the half where play is, with that basket at the frame edge, and follows the ball across. Uses the field mask's ends as the baskets.";
+                                    wrap: word-wrap;
+                                    font-size: 11px;
+                                    opacity: 0.7;
                                 }
                             }
                         }
