@@ -990,15 +990,23 @@ pub fn setup_autocam(
     {
         Some(cache) if tracking_mode != TrackingMode::Sweep => {
             let want = detections_cache::DetectionSettings::for_config(config, &cache.videos, fps)?;
-            let file = detections_cache::CacheFile::read(&cache.path).map_err(|e| {
+            let mut file = detections_cache::CacheFile::read(&cache.path).map_err(|e| {
                 format!("can't read saved detections {}: {e}", cache.path.display())
             })?;
-            if let Some(why) = file.header.settings.mismatch(&want) {
+            if let Some(why) = file.header.settings.replay_mismatch(&want) {
                 return Err(format!(
                     "saved detections {} don't fit this export: {why}",
                     cache.path.display()
                 )
                 .into());
+            }
+            let dropped = file.keep_confident(want.ball_confidence, want.player_confidence);
+            if dropped > 0 {
+                log::info!(
+                    "Autocam: {dropped} saved detections are below this export's confidence                      (ball {:.2}, players {:.2}) and left out",
+                    want.ball_confidence,
+                    want.player_confidence
+                );
             }
             log::info!(
                 "Autocam: replaying saved detections from {} ({} frames) - no models are run",

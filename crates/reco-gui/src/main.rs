@@ -5657,10 +5657,12 @@ fn refresh_detections_status(app: &RecoApp, s: &AppState) {
             }),
         ) else {
             app.set_export_detections_status("".into());
+            app.set_export_detections_warn(false);
             return;
         };
         if !ready || !ac.uses_saved_detections() {
             app.set_export_detections_status("".into());
+            app.set_export_detections_warn(false);
             return;
         }
         let (start, end) = export_range(app);
@@ -5679,6 +5681,7 @@ fn refresh_detections_status(app: &RecoApp, s: &AppState) {
         );
         let fps = s.playback.fps() as f32;
         let choice = crate::detections::choose(&config, &left, &right, fps, &ranges, ac.rerun_ai);
+        app.set_export_detections_warn(choice.warning);
         let text = if ac.planned.camera_mode == "two_pass" && ac.plan_mode().is_some() {
             let sway_missing = ac.planned.stabilize
                 && s.calibration.as_ref().is_none_or(|cal| {
@@ -7619,14 +7622,13 @@ fn review_inputs(app: &RecoApp, s: &AppState) -> Result<ReviewInputs, String> {
     }
     let mut config = crate::export::autocam_config(&ac, false, calibration.field_roi.as_ref());
     let fps = s.playback.fps() as f32;
-    let path = crate::detections::path_for(&left);
-    if !path.exists() {
+    let Some(path) = crate::detections::review_file(&config, &left, &right, fps) else {
         return Err(format!(
             "No saved detections yet ({} not found): export once with the planned camera \
              (two passes) to save them.",
-            path.display()
+            crate::detections::path_for(&left).display()
         ));
-    }
+    };
     config = config.with_detections(reco_autocam::detections_cache::DetectionCache {
         mode: reco_autocam::detections_cache::CacheMode::Replay,
         path,
@@ -8371,7 +8373,12 @@ fn register_queue_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         let Some(job) = snapshot_export(&mut s, &app, true) else {
             return;
         };
-        let note = None;
+        // What the export will do with saved detections, as the Export
+        // window says it: kept with the job when it sets some aside.
+        refresh_detections_status(&app, &s);
+        let note = app
+            .get_export_detections_warn()
+            .then(|| app.get_export_detections_status().to_string());
         let game = crate::export_queue::QueuedExport {
             id: 0,
             job: job.clone(),

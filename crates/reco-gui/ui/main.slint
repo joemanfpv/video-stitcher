@@ -1236,6 +1236,7 @@ export component RecoApp inherits Window {
     in-out property <bool> export-rerun-ai: false;
     in-out property <string> export-detections-status: "";
     /// The status warns: the export will set saved detections aside.
+    in-out property <bool> export-detections-warn: false;
     callback refresh-detections-status();
     changed export-save-detections => { root.refresh-detections-status(); }
     changed export-rerun-ai => { root.refresh-detections-status(); }
@@ -4685,7 +4686,7 @@ export component RecoApp inherits Window {
                         && root.export-camera-mode == "two_pass"
                         && root.export-detections-status != "": Text {
                         text: root.export-detections-status;
-                        color: #ccc;
+                        color: root.export-detections-warn ? #f0b050 : #ccc;
                         font-size: 11px;
                         wrap: word-wrap;
                     }
@@ -4713,7 +4714,7 @@ export component RecoApp inherits Window {
                         }
                         if root.export-save-detections && root.export-detections-status != "": Text {
                             text: root.export-detections-status;
-                            color: #ccc;
+                            color: root.export-detections-warn ? #f0b050 : #ccc;
                             font-size: 11px;
                             wrap: word-wrap;
                         }

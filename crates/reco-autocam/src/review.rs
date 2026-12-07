@@ -223,13 +223,20 @@ pub fn review(
         .detections
         .as_ref()
         .ok_or("no saved detections for this footage")?;
-    let file = CacheFile::read(&cache.path)
+    let mut file = CacheFile::read(&cache.path)
         .map_err(|e| format!("can't read saved detections {}: {e}", cache.path.display()))?;
     // Detections made with other settings are still worth reviewing (the
     // export that used them did what they say), but the next export would
-    // not use them.
+    // not use them. Ones saved at a lower confidence are reviewed as the
+    // export would replay them.
     let stale = match DetectionSettings::for_config(config, &cache.videos, fps) {
-        Ok(want) => file.header.settings.mismatch(&want),
+        Ok(want) => {
+            let why = file.header.settings.replay_mismatch(&want);
+            if why.is_none() {
+                file.keep_confident(want.ball_confidence, want.player_confidence);
+            }
+            why
+        }
         Err(e) => Some(format!("can't check the models: {e}")),
     };
 

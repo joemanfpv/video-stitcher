@@ -26,9 +26,14 @@
 //! `[class, confidence, center_x, center_y, width, height]` (normalized).
 //!
 //! A replay must use the same [`DetectionSettings`]: any difference (a
-//! retrained model file, another confidence, interval or field mask)
-//! would make the saved detections wrong for the new export, so it is
-//! refused with the reason.
+//! retrained model file, another interval or field mask) would make the
+//! saved detections wrong for the new export, so it is refused with the
+//! reason. The one exception is a higher confidence than the saved one:
+//! the saved detections hold everything above it, so a replay leaves out
+//! those below the new confidence ([`CacheFile::keep_confident`]).
+//!
+//! Recording with other settings never deletes saved detections: the old
+//! file is kept as a backup ([`backup_path`]), replacing an older backup.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufWriter, Write};
@@ -162,8 +167,24 @@ impl DetectionSettings {
         })
     }
 
-    /// Why detections made with `self` don't fit an export with `want`,
-    /// in words, or `None` when they do.
+    /// Why detections made with `self` can't be replayed in an export
+    /// with `want`, or `None` when they can: like [`Self::mismatch`], but
+    /// detections saved at a lower confidence fit too (the replay leaves
+    /// out those below `want`'s, see [`CacheFile::keep_confident`]).
+    pub fn replay_mismatch(&self, want: &Self) -> Option<String> {
+        let mut want = want.clone();
+        if self.ball_confidence <= want.ball_confidence
+            && self.player_confidence <= want.player_confidence
+        {
+            want.ball_confidence = self.ball_confidence;
+            want.player_confidence = self.player_confidence;
+        }
+        self.mismatch(&want)
+    }
+
+    /// Why detections made with `self` don't fit an export with `want`
+    /// exactly (as a recording must, to add to them), in words, or `None`
+    /// when they do.
     pub fn mismatch(&self, want: &Self) -> Option<String> {
         if self.videos != want.videos {
             return Some(format!(
@@ -198,8 +219,11 @@ impl DetectionSettings {
             || self.player_confidence != want.player_confidence
         {
             return Some(format!(
-                "made with other confidence settings (ball {:.2}, players {:.2})",
-                self.ball_confidence, self.player_confidence
+                "made with other confidence settings (ball {:.2}, players {:.2}; this export:                  ball {:.2}, players {:.2})",
+                self.ball_confidence,
+                self.player_confidence,
+                want.ball_confidence,
+                want.player_confidence
             ));
         }
         if self.detection_interval != want.detection_interval
@@ -221,6 +245,12 @@ impl DetectionSettings {
         }
         None
     }
+}
+
+/// Where a detections file is kept when an export with other settings
+/// replaces it: `<name>.prev.jsonl` beside it.
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("prev.jsonl")
 }
 
 fn file_name(p: &Path) -> String {
@@ -350,6 +380,28 @@ impl CacheFile {
             .map(|(&f, [l, r])| (f, [l.as_deref(), r.as_deref()]))
     }
 
+    /// Leave out detections below these confidences (ball classes by
+    /// `ball`, players by `player`), for replaying detections saved at a
+    /// lower confidence. Returns how many were left out.
+    pub fn keep_confident(&mut self, ball: f32, player: f32) -> usize {
+        let mut dropped = 0;
+        for cams in self.frames.values_mut() {
+            for dets in cams.iter_mut().flatten() {
+                let before = dets.len();
+                dets.retain(|d| {
+                    let min = if d.class_id == crate::class_roles::PLAYER_CLASS {
+                        player
+                    } else {
+                        ball
+                    };
+                    d.confidence >= min
+                });
+                dropped += before - dets.len();
+            }
+        }
+        dropped
+    }
+
     /// Whether every frame from `from` to `to` (source frames, inclusive)
     /// is within a covered range.
     pub fn covers(&self, from: u64, to: u64) -> bool {
@@ -415,7 +467,8 @@ pub struct Recorder {
 
 impl Recorder {
     /// Record `inner`'s output to `path`. An existing file with the same
-    /// settings is loaded and extended; any other file is replaced.
+    /// settings is loaded and extended; any other file is moved to
+    /// [`backup_path`] (replacing an older backup) and a new one started.
     pub fn new(
         inner: Box<dyn UnifiedDetector>,
         path: PathBuf,
@@ -431,11 +484,21 @@ impl Recorder {
                 old.frames
             }
             Ok(old) => {
+                let backup = backup_path(&path);
                 log::info!(
-                    "Detection cache: replacing {} ({})",
+                    "Detection cache: starting a new {} ({}); the old one ({} frames) is kept as {}",
                     path.display(),
-                    old.header.settings.mismatch(&settings).unwrap_or_default()
+                    old.header.settings.mismatch(&settings).unwrap_or_default(),
+                    old.frame_count(),
+                    backup.display()
                 );
+                if let Err(e) = std::fs::rename(&path, &backup) {
+                    log::error!(
+                        "Detection cache: could not keep {} as {}: {e}",
+                        path.display(),
+                        backup.display()
+                    );
+                }
                 Frames::new()
             }
             Err(_) => {
@@ -872,7 +935,86 @@ mod tests {
         let f = CacheFile::read(&path).unwrap();
         assert_eq!(f.header.settings.detection_interval, 3);
         assert_eq!(f.coverage(), vec![(300, 399)]);
+        // The old detections are kept as the backup.
+        let backup = backup_path(&path);
+        let old = CacheFile::read(&backup).unwrap();
+        assert_eq!(old.header.settings.detection_interval, 2);
+        assert_eq!(old.coverage(), vec![(0, 100)]);
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn backup_sits_beside_the_file() {
+        assert_eq!(
+            backup_path(Path::new("games/REC-1_detections.jsonl")),
+            PathBuf::from("games/REC-1_detections.prev.jsonl")
+        );
+    }
+
+    #[test]
+    fn a_higher_confidence_replays_lower_confidence_detections() {
+        let saved = settings(2);
+        let mut higher = saved.clone();
+        higher.ball_confidence = 0.25;
+        assert!(
+            saved.mismatch(&higher).is_some(),
+            "a recording can't add to it"
+        );
+        assert!(saved.replay_mismatch(&higher).is_none());
+        let mut lower = saved.clone();
+        lower.ball_confidence = 0.05;
+        assert!(
+            saved
+                .replay_mismatch(&lower)
+                .unwrap()
+                .contains("confidence")
+        );
+        // Higher ball confidence but lower player confidence: no.
+        let mut mixed = higher.clone();
+        mixed.player_confidence = 0.3;
+        assert!(saved.replay_mismatch(&mixed).is_some());
+    }
+
+    #[test]
+    fn keep_confident_leaves_out_weak_detections_by_role() {
+        let det = |class_id, confidence| Detection {
+            camera: CameraId::Left,
+            class_id,
+            confidence,
+            center_x: 0.5,
+            center_y: 0.5,
+            width: 0.01,
+            height: 0.01,
+        };
+        let mut frames = Frames::new();
+        frames.insert(
+            10,
+            [
+                Some(vec![
+                    det(crate::class_roles::BALL_CLASS, 0.2),
+                    det(crate::class_roles::BALL_CLASS, 0.3),
+                    det(crate::class_roles::BALL_OUTSIDE_CLASS, 0.1),
+                    det(crate::class_roles::PLAYER_CLASS, 0.3),
+                    det(crate::class_roles::PLAYER_CLASS, 0.5),
+                ]),
+                None,
+            ],
+        );
+        let mut file = CacheFile {
+            header: CacheHeader {
+                format: FORMAT.into(),
+                version: VERSION,
+                settings: settings(2),
+                class_names: vec![],
+                written: 0,
+            },
+            frames,
+        };
+        assert_eq!(file.keep_confident(0.25, 0.4), 3);
+        let (_, [left, _]) = file.frames().next().unwrap();
+        let kept: Vec<f32> = left.unwrap().iter().map(|d| d.confidence).collect();
+        assert_eq!(kept, vec![0.3, 0.5]);
     }
 
     #[test]
