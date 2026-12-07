@@ -43,6 +43,9 @@ pub struct PathCand {
     pub conf: f32,
     /// Outside the field mask (the continuation class).
     pub outside: bool,
+    /// Marked "not the ball" by the user: the index of the mark covering
+    /// it (see [`reject_tracks`]). Never on the path.
+    pub rejected: Option<usize>,
 }
 
 /// One detection step: its time, ball candidates and player positions.
@@ -186,6 +189,11 @@ fn links_to_play(
 /// How [`choose_ball_path`] sees one candidate before choosing the path.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Assessment {
+    /// Marked "not the ball" by the user.
+    Rejected {
+        /// The index of the mark covering it.
+        mark: usize,
+    },
     /// Outside the field mask and in one place longer than
     /// [`outside_still_max_secs`](BallPathConfig::outside_still_max_secs):
     /// never the ball.
@@ -211,6 +219,9 @@ pub enum Assessment {
 
 /// How [`choose_ball_path`] scores candidate `c` of step `i`.
 pub fn assess(steps: &[PathStep], i: usize, c: &PathCand, cfg: &BallPathConfig) -> Assessment {
+    if let Some(mark) = c.rejected {
+        return Assessment::Rejected { mark };
+    }
     let gap = if c.outside {
         cfg.outside_still_gap_secs
     } else {
@@ -365,6 +376,109 @@ pub fn choose_ball_path(steps: &[PathStep], cfg: &BallPathConfig) -> Vec<Option<
     out
 }
 
+/// A ball detection the user marked "not the ball": the camera image
+/// point (normalized `[0, 1]`) of a saved detection at a source time.
+/// It and its whole track are left out of the ball path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotBallMark {
+    /// Source time, seconds.
+    pub secs: f64,
+    /// The camera it was seen in.
+    pub camera: reco_core::detect::detector::CameraId,
+    /// Box centre in the camera image, normalized.
+    pub x: f32,
+    /// See `x`.
+    pub y: f32,
+}
+
+/// Longest gap (seconds) in sightings that still continues a rejected
+/// track: an object is often missed for a while.
+const TRACK_GAP_SECS: f64 = 5.0;
+/// How far a rejected track may move between sightings: a little
+/// jitter, plus a slow drift per second, capped so the track never
+/// jumps to the real ball flying past.
+const TRACK_SLACK_RAD: f32 = 1.5 * std::f32::consts::PI / 180.0;
+const TRACK_SPEED_RAD_S: f32 = 10.0 * std::f32::consts::PI / 180.0;
+const TRACK_MAX_RAD: f32 = 4.0 * std::f32::consts::PI / 180.0;
+/// How near (radians) a mark must be to a candidate to pick it.
+const MARK_PICK_RAD: f32 = 2.0 * std::f32::consts::PI / 180.0;
+/// How near in time (seconds) a mark must be to a step.
+const MARK_PICK_SECS: f64 = 0.25;
+
+/// Mark the candidates the user said are not the ball, each with its
+/// whole track: every candidate that continues it, before and after,
+/// staying put or drifting slowly (a spare ball, a ball in a stand, a
+/// bright shoe). `marks` are (seconds, panorama (yaw, pitch)) of a
+/// detection the user picked; a mark with no candidate near it at a step
+/// near its time (or a NaN position) is skipped. Candidates remember the (first) mark that
+/// covers them by its index in `marks`. Returns how many were marked.
+pub fn reject_tracks(steps: &mut [PathStep], marks: &[(f64, (f32, f32))]) -> usize {
+    let mut marked = 0;
+    for (m, &(secs, pos)) in marks.iter().enumerate() {
+        let i = steps.partition_point(|s| s.t < secs);
+        let seed = [i.checked_sub(1), Some(i)]
+            .into_iter()
+            .flatten()
+            .filter(|&j| j < steps.len() && (steps[j].t - secs).abs() <= MARK_PICK_SECS)
+            .flat_map(|j| {
+                steps[j]
+                    .cands
+                    .iter()
+                    .enumerate()
+                    .map(move |(k, c)| (j, k, dist((c.yaw, c.pitch), pos)))
+            })
+            .filter(|&(_, _, d)| d <= MARK_PICK_RAD)
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((i, k, _)) = seed else {
+            continue;
+        };
+        marked += reject_track(steps, i, k, m);
+    }
+    marked
+}
+
+/// Mark candidate `k` of step `i` and its track (see [`reject_tracks`]).
+fn reject_track(steps: &mut [PathStep], i: usize, k: usize, mark: usize) -> usize {
+    let mut marked = 0;
+    if steps[i].cands[k].rejected.is_none() {
+        steps[i].cands[k].rejected = Some(mark);
+        marked += 1;
+    }
+    let start = (steps[i].t, (steps[i].cands[k].yaw, steps[i].cands[k].pitch));
+    for forward in [true, false] {
+        let (mut t, mut pos) = start;
+        let order: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(i + 1..steps.len())
+        } else {
+            Box::new((0..i).rev())
+        };
+        for j in order {
+            let dt = (steps[j].t - t).abs();
+            if dt > TRACK_GAP_SECS {
+                break;
+            }
+            let reach = (TRACK_SLACK_RAD + TRACK_SPEED_RAD_S * dt as f32).min(TRACK_MAX_RAD);
+            let next = steps[j]
+                .cands
+                .iter()
+                .enumerate()
+                .map(|(k, c)| (k, dist((c.yaw, c.pitch), pos)))
+                .filter(|&(_, d)| d <= reach)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((k, _)) = next {
+                let c = &mut steps[j].cands[k];
+                if c.rejected.is_none() {
+                    c.rejected = Some(mark);
+                    marked += 1;
+                }
+                t = steps[j].t;
+                pos = (c.yaw, c.pitch);
+            }
+        }
+    }
+    marked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +495,7 @@ mod tests {
             pitch: 0.0,
             conf,
             outside: false,
+            rejected: None,
         }
     }
 
@@ -568,5 +683,53 @@ mod tests {
         let path = choose_ball_path(&s, &BallPathConfig::default());
         assert!(path[..100].iter().all(Option::is_some));
         assert!(path[190..].iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_marked_spare_ball_and_its_track_leave_the_path() {
+        // A strong spare ball sits (jittering) at -20 deg throughout; the
+        // real, weaker ball moves from 10 deg. Marked once, all of the
+        // spare ball is out.
+        let mut s = steps(300, |i| {
+            let mut c = vec![cand(-20.0 + (i % 3) as f32 * 0.05, 0.9)];
+            if i >= 30 {
+                c.push(cand(10.0 + (i - 30) as f32 * 0.05, 0.4));
+            }
+            c
+        });
+        let marked = reject_tracks(&mut s, &[(100.0 * DT, (deg(-20.0), 0.0))]);
+        assert_eq!(marked, 300, "the whole still track");
+        let path = choose_ball_path(&s, &BallPathConfig::default());
+        for i in 0..300 {
+            let y = chosen_yaw(&s, &path, i);
+            assert!(y.is_none_or(|y| y > 0.0), "step {i} chose {y:?}");
+        }
+        assert!(chosen_yaw(&s, &path, 200).is_some());
+    }
+
+    #[test]
+    fn a_rejected_track_does_not_jump_to_the_ball() {
+        // The real ball flies past the marked one: it stays on the path.
+        let mut s = steps(60, |i| {
+            vec![
+                cand(0.0, 0.6),
+                cand(-30.0 + i as f32 * 1.0, 0.6), // passes 0 at i = 30
+            ]
+        });
+        reject_tracks(&mut s, &[(0.0, (0.0, 0.0))]);
+        let moving_rejected = s.iter().filter(|st| st.cands[1].rejected.is_some()).count();
+        assert!(
+            moving_rejected <= 4,
+            "{moving_rejected} moving ball steps rejected"
+        );
+        assert!(s.iter().all(|st| st.cands[0].rejected == Some(0)));
+    }
+
+    #[test]
+    fn a_mark_with_nothing_near_does_nothing() {
+        let mut s = steps(10, |_| vec![cand(0.0, 0.6)]);
+        assert_eq!(reject_tracks(&mut s, &[(0.0, (deg(30.0), 0.0))]), 0);
+        assert_eq!(reject_tracks(&mut s, &[(5.0, (0.0, 0.0))]), 0);
+        assert_eq!(reject_tracks(&mut s, &[(0.0, (f32::NAN, f32::NAN))]), 0);
     }
 }

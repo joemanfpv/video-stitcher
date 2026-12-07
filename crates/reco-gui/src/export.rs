@@ -192,6 +192,8 @@ pub struct AutocamUiConfig {
     pub player_confidence: f32,
     /// Field masks for this match (empty: the calibration's mask).
     pub field_masks: Vec<reco_core::calibration::FieldRoiChange>,
+    /// Ball detections marked "not the ball" in this match.
+    pub not_ball: Vec<crate::edit_file::NotBallEntry>,
     /// Lookahead buffer depth in seconds (0 = off), standard camera.
     pub lookahead_secs: f64,
     /// Preset name used as the config base; visible knobs overlay it.
@@ -330,6 +332,11 @@ pub fn autocam_config(
     // The match's own masks (changing during the video) take
     // precedence over the calibration's single mask.
     config.sync_changes = ac.sync_changes.clone();
+    config.not_ball = ac
+        .not_ball
+        .iter()
+        .filter_map(crate::edit_file::NotBallEntry::mark)
+        .collect();
     config.with_field_roi_changes(ac.field_masks.clone())
 }
 

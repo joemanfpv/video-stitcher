@@ -56,6 +56,11 @@ pub enum BallFate {
     },
     /// Outside the field mask with no play near it.
     OutsideUnlinked,
+    /// Marked "not the ball" by the user (it or its track).
+    MarkedNotBall {
+        /// The index of the mark (in [`AutocamConfig::not_ball`]).
+        mark: usize,
+    },
     /// Considered, but the path went elsewhere (or nowhere) at this
     /// moment.
     NotChosen {
@@ -77,7 +82,7 @@ impl BallFate {
     pub fn still_secs(&self) -> f64 {
         match *self {
             Self::OutsideStill { still_secs } | Self::NotChosen { still_secs, .. } => still_secs,
-            Self::Chosen | Self::OutsideUnlinked => 0.0,
+            Self::Chosen | Self::OutsideUnlinked | Self::MarkedNotBall { .. } => 0.0,
         }
     }
 
@@ -89,6 +94,7 @@ impl BallFate {
                 "ignored: outside the field mask and still for {still_secs:.0} s (a spare ball)"
             ),
             Self::OutsideUnlinked => "ignored: outside the field mask with no play near it".into(),
+            Self::MarkedNotBall { .. } => "ignored: marked not the ball".into(),
             Self::NotChosen {
                 score,
                 still_secs,
@@ -228,7 +234,12 @@ pub fn review(
     };
 
     let raw = panorama_map(calibration);
-    let steps = hindsight_replay_steps(calibration, &file, config.sway_corrections.as_deref());
+    let steps = hindsight_replay_steps(
+        calibration,
+        &file,
+        config.sway_corrections.as_deref(),
+        &config.not_ball,
+    );
     let cfg = BallPathConfig::default();
     let path = choose_ball_path(&steps.steps, &cfg);
 
@@ -271,6 +282,7 @@ pub fn review(
                             BallFate::OutsideStill { still_secs }
                         }
                         Assessment::OutsideUnlinked => BallFate::OutsideUnlinked,
+                        Assessment::Rejected { mark } => BallFate::MarkedNotBall { mark },
                         Assessment::Scored {
                             score,
                             still_secs,
@@ -496,5 +508,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_not_the_ball_mark_moves_the_path_off_the_ball() {
+        let path =
+            std::env::temp_dir().join(format!("reco_review_mark_{}.jsonl", std::process::id()));
+        write_cache(&path);
+        let mut config = AutocamConfig::new("missing.onnx")
+            .with_tracking_mode(crate::TrackingMode::Field)
+            .with_planned_camera(
+                crate::planner::PlannerConfig::default(),
+                crate::planner::PlanMode::Full,
+            )
+            .with_detections(crate::detections_cache::DetectionCache {
+                mode: crate::detections_cache::CacheMode::Replay,
+                path: path.clone(),
+                videos: vec!["l.mp4".into(), "r.mp4".into()],
+            });
+        let before = review(&calibration(), &config, None, 16.0 / 9.0, 30.0).unwrap();
+        let st = before.step_near(15.0, 0.1).unwrap();
+        let ball = st
+            .balls
+            .iter()
+            .find(|b| b.fate == BallFate::Chosen)
+            .unwrap();
+        config.not_ball = vec![crate::hindsight::NotBallMark {
+            secs: st.secs,
+            camera: ball.detection.camera,
+            x: ball.detection.center_x,
+            y: ball.detection.center_y,
+        }];
+        let after = review(&calibration(), &config, None, 16.0 / 9.0, 30.0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let st = after.step_near(15.0, 0.1).unwrap();
+        let marked = st.balls.iter().find(|b| !b.outside).unwrap();
+        assert_eq!(marked.fate, BallFate::MarkedNotBall { mark: 0 });
+        assert!(st.balls.iter().all(|b| b.fate != BallFate::Chosen));
+        assert!(
+            after
+                .steps
+                .iter()
+                .flat_map(|s| &s.balls)
+                .all(|b| b.fate != BallFate::Chosen),
+            "the moving ball's whole track is out"
+        );
     }
 }

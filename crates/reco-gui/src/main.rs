@@ -351,6 +351,9 @@ struct AppState {
     /// Field masks for the loaded match, sorted by start time; saved in
     /// the edit file. Empty: the calibration's `field_roi` applies.
     field_masks: Vec<reco_core::calibration::FieldRoiChange>,
+    /// Ball detections marked "not the ball" in this match (saved in its
+    /// edit file).
+    not_ball: Vec<edit_file::NotBallEntry>,
     /// The planned camera's framing for the loaded match (saved in the
     /// edit file), set with the preview's "use this view as" buttons.
     camera_framing: edit_file::CameraFraming,
@@ -396,6 +399,9 @@ struct AppState {
     /// The review's boxes as last drawn, for hover tips.
     #[cfg(feature = "autocam")]
     review_boxes: Vec<review::OverlayBox>,
+    /// The ball picked in the review, to mark "not the ball" or unmark.
+    #[cfg(feature = "autocam")]
+    review_selected: Option<review::BallPick>,
     /// The review shows the planned camera's view.
     review_camera_view: bool,
     /// What the review changed, to restore on closing: the pose and the
@@ -627,6 +633,7 @@ impl AppState {
             roi_reload_pending: None,
             pending_reload: None,
             field_masks: Vec::new(),
+            not_ball: Vec::new(),
             camera_framing: edit_file::CameraFraming::default(),
             image_adjust: ImageAdjust::NEUTRAL,
             recording_sync: Vec::new(),
@@ -648,6 +655,8 @@ impl AppState {
             review_pending: ReviewSlot::default(),
             #[cfg(feature = "autocam")]
             review_boxes: Vec::new(),
+            #[cfg(feature = "autocam")]
+            review_selected: None,
             review_camera_view: false,
             review_restore: None,
         }
@@ -4785,7 +4794,13 @@ fn main() -> anyhow::Result<()> {
                     .join(", ")
             );
         }
-        let autocam = autocam_ui_config(&app, &s.field_masks, s.camera_framing, &s.recording_sync);
+        let autocam = autocam_ui_config(
+            &app,
+            &s.field_masks,
+            &s.not_ball,
+            s.camera_framing,
+            &s.recording_sync,
+        );
         let replay_enabled = app.get_export_replay_enabled();
         let events_enabled = app.get_export_events_enabled();
         let events_path = if events_enabled {
@@ -5746,6 +5761,7 @@ fn light_lookahead_ram_fit(width: u32, height: u32, fps: f64) -> (f32, f32) {
 fn autocam_ui_config(
     app: &RecoApp,
     field_masks: &[reco_core::calibration::FieldRoiChange],
+    not_ball: &[edit_file::NotBallEntry],
     camera_framing: edit_file::CameraFraming,
     recording_sync: &[edit_file::RecordingSync],
 ) -> crate::export::AutocamUiConfig {
@@ -5761,6 +5777,7 @@ fn autocam_ui_config(
         ball_confidence: app.get_export_ball_confidence(),
         player_confidence: app.get_export_player_confidence(),
         field_masks: field_masks.to_vec(),
+        not_ball: not_ball.to_vec(),
         lookahead_secs: app.get_export_lookahead_secs() as f64,
         preset: app.get_export_panner_preset().to_string(),
         framing: app.get_export_framing().to_string(),
@@ -5787,7 +5804,13 @@ fn autocam_ui_config(
 fn refresh_detections_status(app: &RecoApp, s: &AppState) {
     #[cfg(feature = "autocam")]
     {
-        let ac = autocam_ui_config(app, &s.field_masks, s.camera_framing, &s.recording_sync);
+        let ac = autocam_ui_config(
+            app,
+            &s.field_masks,
+            &s.not_ball,
+            s.camera_framing,
+            &s.recording_sync,
+        );
         let ready = ac.enabled && ac.tracking_mode != "sweep" && !ac.model_path.is_empty();
         let (Some(left), Some(right)) = (
             s.left_input.clone().or_else(|| {
@@ -5953,6 +5976,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
             })
             .collect(),
         field_masks: s.field_masks.clone(),
+        not_ball: s.not_ball.clone(),
         // Only the tilt is the match's; the views are export settings.
         camera_framing: edit_file::CameraFraming {
             pitch_deg: s.camera_framing.pitch_deg,
@@ -6056,6 +6080,7 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
     s.field_masks = file.field_masks.clone();
     s.field_masks
         .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    s.not_ball = file.not_ball.clone();
     sync_field_masks(s, app);
     // Views saved with a match before they moved to the export settings
     // seed the settings when none are set yet.
@@ -6864,6 +6889,7 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     sync_cuts(&app, &s.cuts.borrow());
                     // Masks and framing belong to the old footage too.
                     s.field_masks.clear();
+                    s.not_ball.clear();
                     sync_field_masks(&mut s, &app);
                     // The tilt was the old footage's; the views stay.
                     s.camera_framing.pitch_deg = None;
@@ -7742,7 +7768,13 @@ fn review_inputs(app: &RecoApp, s: &AppState) -> Result<ReviewInputs, String> {
         .as_ref()
         .map(|b| b.renderer().coverage().clone())
         .ok_or("The preview isn't ready yet.")?;
-    let ac = autocam_ui_config(app, &s.field_masks, s.camera_framing, &s.recording_sync);
+    let ac = autocam_ui_config(
+        app,
+        &s.field_masks,
+        &s.not_ball,
+        s.camera_framing,
+        &s.recording_sync,
+    );
     if !ac.enabled || ac.tracking_mode == "sweep" {
         return Err("Turn on the AI camera (field tracking) in the export settings.".into());
     }
@@ -7887,6 +7919,10 @@ fn sync_review_overlay(s: &mut AppState, app: &RecoApp) {
             h: b.h,
             kind: b.kind,
             alpha: b.alpha,
+            selected: matches!(
+                (&b.pick, &s.review_selected),
+                (Some(p), Some(sel)) if p.same(sel)
+            ),
         })
         .collect();
     app.set_review_boxes(slint::ModelRc::new(slint::VecModel::from(boxes)));
@@ -7909,6 +7945,7 @@ fn sync_review_overlay(s: &mut AppState, app: &RecoApp) {
 fn close_review(s: &mut AppState, app: &RecoApp) {
     s.review = None;
     s.review_boxes.clear();
+    select_review_ball(s, app, None);
     s.review_camera_view = false;
     if let Some((pose, constrained)) = s.review_restore.take() {
         s.use_constrained_look = constrained;
@@ -7930,6 +7967,76 @@ fn close_review(s: &mut AppState, app: &RecoApp) {
     app.set_review_boxes(slint::ModelRc::default());
 }
 
+/// Build the review on a worker thread from the current settings (the
+/// result arrives through `review-ready`), or say why it can't be.
+#[cfg(feature = "autocam")]
+fn start_review_build(s: &AppState, app: &RecoApp) {
+    let inputs = match review_inputs(app, s) {
+        Ok(i) => i,
+        Err(e) => {
+            app.set_review_status(e.into());
+            return;
+        }
+    };
+    app.set_review_busy(true);
+    app.set_review_status("Reading the saved detections and planning the camera...".into());
+    let slot = std::sync::Arc::clone(&s.review_pending);
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let result = reco_autocam::review::review(
+            &inputs.calibration,
+            &inputs.config,
+            Some(&inputs.coverage),
+            inputs.aspect,
+            inputs.fps,
+        )
+        .map(|r| review::ReviewData::new(r, &inputs.calibration, &inputs.masks));
+        log::info!(
+            "Camera review: built in {:.1} s",
+            t0.elapsed().as_secs_f64()
+        );
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                app.invoke_review_ready();
+            }
+        });
+    });
+}
+
+/// Pick a ball in the review (or none) and show what can be done with it.
+#[cfg(feature = "autocam")]
+fn select_review_ball(s: &mut AppState, app: &RecoApp, pick: Option<review::BallPick>) {
+    s.review_selected = pick;
+    let text = match &pick {
+        None => String::new(),
+        Some(p) if p.mark.is_some() => format!(
+            "Picked at {}: marked not the ball (with its whole track).",
+            format_clock(p.secs)
+        ),
+        Some(p) if p.chosen => format!(
+            "Picked at {}: the ball the camera follows.",
+            format_clock(p.secs)
+        ),
+        Some(p) => format!(
+            "Picked at {}: a ball the camera doesn't follow.",
+            format_clock(p.secs)
+        ),
+    };
+    app.set_review_selected(text.into());
+    app.set_review_selected_marked(pick.is_some_and(|p| p.mark.is_some()));
+}
+
+/// The marks changed: save them with the match and rebuild the review.
+#[cfg(feature = "autocam")]
+fn review_marks_changed(s: &mut AppState, app: &RecoApp) {
+    s.edit.dirty_since.set(Some(Instant::now()));
+    app.set_review_mark_count(s.not_ball.len() as i32);
+    select_review_ball(s, app, None);
+    start_review_build(s, app);
+}
+
 #[cfg(feature = "autocam")]
 fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
     let app_weak = app.as_weak();
@@ -7942,38 +8049,7 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         // The export settings live in the export panel: load the saved
         // ones if the Export window hasn't been opened yet.
         seed_export_panel(&mut s, &app);
-        let inputs = match review_inputs(&app, &s) {
-            Ok(i) => i,
-            Err(e) => {
-                app.set_review_status(e.into());
-                return;
-            }
-        };
-        app.set_review_busy(true);
-        app.set_review_status("Reading the saved detections and planning the camera...".into());
-        let slot = std::sync::Arc::clone(&s.review_pending);
-        let weak = app.as_weak();
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let result = reco_autocam::review::review(
-                &inputs.calibration,
-                &inputs.config,
-                Some(&inputs.coverage),
-                inputs.aspect,
-                inputs.fps,
-            )
-            .map(|r| review::ReviewData::new(r, &inputs.calibration, &inputs.masks));
-            log::info!(
-                "Camera review: built in {:.1} s",
-                t0.elapsed().as_secs_f64()
-            );
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    app.invoke_review_ready();
-                }
-            });
-        });
+        start_review_build(&s, &app);
     });
 
     let app_weak = app.as_weak();
@@ -8008,6 +8084,13 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
             (None, None) => "The saved detections are empty.".into(),
         };
         app.set_review_status(status.into());
+        app.set_review_mark_count(s.not_ball.len() as i32);
+        // Rebuilt after a correction: keep the view as it is.
+        if s.review.is_some() {
+            s.review = Some(data);
+            sync_review_overlay(&mut s, &app);
+            return;
+        }
         // The whole court needs a wide view: framing and the constrained
         // look pause while reviewing.
         if app.get_framing_mode() {
@@ -8070,6 +8153,63 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         let tip = review::hit(&s.review_boxes, x, y).unwrap_or("");
         if app.get_review_tip() != tip {
             app.set_review_tip(tip.into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_click(move |x, y| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let pick = review::pick(&s.review_boxes, x, y);
+        select_review_ball(&mut s, &app, pick);
+        sync_review_overlay(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_mark_not_ball(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(p) = s.review_selected.filter(|p| p.mark.is_none()) else {
+            return;
+        };
+        let mark = reco_autocam::hindsight::NotBallMark {
+            secs: p.secs,
+            camera: p.camera,
+            x: p.x,
+            y: p.y,
+        };
+        s.not_ball.push(edit_file::NotBallEntry::of(&mark));
+        log::info!(
+            "Camera review: marked not the ball at {:.2}s ({} marks)",
+            p.secs,
+            s.not_ball.len()
+        );
+        review_marks_changed(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_unmark(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(i) = s.review_selected.and_then(|p| p.mark) else {
+            return;
+        };
+        if i < s.not_ball.len() {
+            s.not_ball.remove(i);
+            log::info!(
+                "Camera review: removed a not-the-ball mark ({} left)",
+                s.not_ball.len()
+            );
+            review_marks_changed(&mut s, &app);
         }
     });
 

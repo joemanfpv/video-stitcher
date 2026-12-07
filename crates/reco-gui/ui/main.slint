@@ -640,6 +640,8 @@ export struct ReviewBox {
     h: float,
     kind: int,
     alpha: float,
+    // Picked to mark or unmark.
+    selected: bool,
 }
 
 export struct ScoreRow {
@@ -1477,6 +1479,11 @@ export component RecoApp inherits Window {
     in-out property <string> review-trail-path: "";
     in-out property <string> review-why: "";
     in-out property <string> review-tip: "";
+    // The picked ball, described (empty: none), and whether it is marked
+    // not the ball; the match's mark count.
+    in-out property <string> review-selected: "";
+    in-out property <bool> review-selected-marked: false;
+    in-out property <int> review-mark-count: 0;
     in-out property <string> review-tl-camera: "";
     in-out property <string> review-tl-edges: "";
     in-out property <string> review-tl-ball: "";
@@ -1494,6 +1501,10 @@ export component RecoApp inherits Window {
     callback review-hover(float, float);
     // Click on the timeline strip, 0..1 across it.
     callback review-seek(float);
+    // Click on the picture, normalized: pick the ball there (or none).
+    callback review-click(float, float);
+    callback review-mark-not-ball();
+    callback review-unmark();
     changed preview-frame => { if (root.review-mode) { root.review-refresh(); } }
     callback cancel-sync();
     callback set-recording-sync(int, int);
@@ -2635,6 +2646,15 @@ export component RecoApp inherits Window {
                             border-width: b.kind == 0 ? 3px : (b.kind == 3 ? 1px : 2px);
                             border-color: b.kind == 0 ? #c8ff00 : b.kind == 1 ? #ff9a1f : b.kind == 2 ? #9a9a9a : #4aa8ff;
                             background: b.kind == 0 ? #c8ff0030 : transparent;
+                            if b.selected: Rectangle {
+                                x: -4px;
+                                y: -4px;
+                                width: parent.width + 8px;
+                                height: parent.height + 8px;
+                                border-width: 2px;
+                                border-color: #ffffff;
+                                border-radius: 2px;
+                            }
                         }
                         if root.review-trail-path != "": Path {
                             width: 100%;
@@ -2694,12 +2714,24 @@ export component RecoApp inherits Window {
                     enabled: root.files-loaded;
                     property <length> last-x: 0px;
                     property <length> last-y: 0px;
+                    property <length> down-x: 0px;
+                    property <length> down-y: 0px;
 
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down) {
                             root.refocus();
                             self.last-x = self.mouse-x;
                             self.last-y = self.mouse-y;
+                            self.down-x = self.mouse-x;
+                            self.down-y = self.mouse-y;
+                        }
+                        // A click (not a drag) in the review picks a ball.
+                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.review-mode
+                            && abs(self.mouse-x - self.down-x) < 4px && abs(self.mouse-y - self.down-y) < 4px) {
+                            root.review-click(
+                                (self.mouse-x - preview-box.x - preview-box.pic-x) / max(1px, preview-box.pic-w),
+                                (self.mouse-y - preview-box.y - preview-box.pic-y) / max(1px, preview-box.pic-h),
+                            );
                         }
                         if (e.kind == PointerEventKind.move && root.review-mode && !self.pressed) {
                             root.review-hover(
@@ -2868,6 +2900,36 @@ export component RecoApp inherits Window {
                             color: #dddddd;
                             font-size: 11px;
                             wrap: word-wrap;
+                        }
+                        if root.review-selected != "": HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: root.review-selected;
+                                color: #ffffff;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            if !root.review-selected-marked: Button {
+                                text: "Not the ball";
+                                enabled: !root.review-busy;
+                                clicked => { root.review-mark-not-ball(); }
+                            }
+                            if root.review-selected-marked: Button {
+                                text: "It is the ball";
+                                enabled: !root.review-busy;
+                                clicked => { root.review-unmark(); }
+                            }
+                            Button {
+                                text: "x";
+                                clicked => { root.review-click(-1, -1); }
+                            }
+                        }
+                        if root.review-selected == "": Text {
+                            text: "Click a ball box to correct it." + (root.review-mark-count > 0 ? " " + root.review-mark-count + " ball(s) marked not the ball in this match." : "");
+                            color: #999999;
+                            font-size: 11px;
                         }
                         HorizontalLayout {
                             spacing: 6px;

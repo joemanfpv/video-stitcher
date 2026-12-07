@@ -133,6 +133,34 @@ impl ReviewData {
     }
 }
 
+/// A ball detection picked in the review, as a "not the ball" mark
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BallPick {
+    /// The saved step's source time, seconds.
+    pub secs: f64,
+    /// The camera it was seen in.
+    pub camera: reco_core::detect::detector::CameraId,
+    /// Box centre in the camera image, normalized.
+    pub x: f32,
+    /// See `x`.
+    pub y: f32,
+    /// The mark covering it, if it is marked not the ball.
+    pub mark: Option<usize>,
+    /// The camera follows it.
+    pub chosen: bool,
+}
+
+impl BallPick {
+    /// The same detection as `other` (marks aside).
+    pub fn same(&self, other: &BallPick) -> bool {
+        self.camera == other.camera
+            && (self.secs - other.secs).abs() < 1e-6
+            && (self.x - other.x).abs() < 1e-6
+            && (self.y - other.y).abs() < 1e-6
+    }
+}
+
 /// One box to draw, in normalized picture coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayBox {
@@ -150,6 +178,8 @@ pub struct OverlayBox {
     pub alpha: f32,
     /// What it is and what became of it.
     pub tip: String,
+    /// For a ball: which detection it is, to mark.
+    pub pick: Option<BallPick>,
 }
 
 /// Everything drawn over the picture for one frame.
@@ -258,6 +288,7 @@ pub fn overlay(
                     kind: KIND_PLAYER,
                     alpha: 1.0,
                     tip: format!("Player ({:.0}%)", p.confidence * 100.0),
+                    pick: None,
                 });
             }
         }
@@ -283,6 +314,17 @@ pub fn overlay(
                         b.detection.confidence * 100.0,
                         b.fate.reason()
                     ),
+                    pick: Some(BallPick {
+                        secs: step.secs,
+                        camera: b.detection.camera,
+                        x: b.detection.center_x,
+                        y: b.detection.center_y,
+                        mark: match b.fate {
+                            BallFate::MarkedNotBall { mark } => Some(mark),
+                            _ => None,
+                        },
+                        chosen: b.fate == BallFate::Chosen,
+                    }),
                 });
             }
         }
@@ -346,6 +388,19 @@ pub fn hit(boxes: &[OverlayBox], x: f32, y: f32) -> Option<&str> {
             x >= b.x - SLACK && x <= b.x + b.w + SLACK && y >= b.y - SLACK && y <= b.y + b.h + SLACK
         })
         .map(|b| b.tip.as_str())
+}
+
+/// The ball under (`x`, `y`) (normalized), the topmost first.
+pub fn pick(boxes: &[OverlayBox], x: f32, y: f32) -> Option<BallPick> {
+    const SLACK: f32 = 0.006;
+    boxes
+        .iter()
+        .rev()
+        .filter(|b| b.pick.is_some())
+        .find(|b| {
+            x >= b.x - SLACK && x <= b.x + b.w + SLACK && y >= b.y - SLACK && y <= b.y + b.h + SLACK
+        })
+        .and_then(|b| b.pick)
 }
 
 /// Shapes for the timeline strip (`100 * aspect` x 100 box: time
@@ -625,11 +680,25 @@ mod tests {
             kind,
             alpha: 1.0,
             tip: tip.into(),
+            pick: (kind != KIND_PLAYER).then_some(BallPick {
+                secs: 1.0,
+                camera: reco_core::detect::detector::CameraId::Left,
+                x,
+                y: 0.5,
+                mark: None,
+                chosen: kind == KIND_CHOSEN,
+            }),
         };
         let boxes = vec![b(0.40, KIND_PLAYER, "player"), b(0.45, KIND_CHOSEN, "ball")];
         assert_eq!(hit(&boxes, 0.47, 0.45), Some("ball"));
         assert_eq!(hit(&boxes, 0.41, 0.45), Some("player"));
         assert_eq!(hit(&boxes, 0.9, 0.9), None);
+        // Only balls can be picked.
+        assert_eq!(pick(&boxes, 0.47, 0.45).map(|p| p.x), Some(0.45));
+        assert_eq!(pick(&boxes, 0.41, 0.45), None);
+        let p = pick(&boxes, 0.47, 0.45).unwrap();
+        assert!(p.same(&BallPick { mark: Some(3), ..p }));
+        assert!(!p.same(&BallPick { x: 0.5, ..p }));
     }
 
     #[test]

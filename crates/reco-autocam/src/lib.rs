@@ -207,6 +207,11 @@ pub struct AutocamConfig {
     /// [`reco_core::sync`]); empty for one offset over the whole match.
     /// Saved detections record it: the right camera's frames move with it.
     pub sync_changes: Vec<(u64, i64)>,
+    /// Ball detections the user marked "not the ball". With saved
+    /// detections replayed in hindsight (the full planned camera, or
+    /// [`ball_hindsight`](Self::ball_hindsight)) each one and its track
+    /// are left out of the ball path.
+    pub not_ball: Vec<hindsight::NotBallMark>,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -269,6 +274,7 @@ impl AutocamConfig {
             planned_camera_mode: planner::PlanMode::Full,
             sway_corrections: None,
             sync_changes: Vec::new(),
+            not_ball: Vec::new(),
         }
     }
 
@@ -673,6 +679,7 @@ fn hindsight_replay(
     calibration: &reco_core::calibration::MatchCalibration,
     file: detections_cache::CacheFile,
     sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
+    not_ball: &[hindsight::NotBallMark],
 ) -> (
     detections_cache::Replay,
     detections_cache::BallSteps,
@@ -685,7 +692,7 @@ fn hindsight_replay(
         );
     }
     let t0 = std::time::Instant::now();
-    let steps = hindsight_replay_steps(calibration, &file, sway);
+    let steps = hindsight_replay_steps(calibration, &file, sway, not_ball);
     let path = hindsight::choose_ball_path(&steps.steps, &hindsight::BallPathConfig::default());
     let on_path = path.iter().filter(|p| p.is_some()).count();
     let cands: usize = steps.steps.iter().map(|s| s.cands.len()).sum();
@@ -705,11 +712,13 @@ fn hindsight_replay(
 }
 
 /// The saved detections laid out as hindsight steps in panorama angles,
-/// with the tripod sway (when given) taken out.
+/// with the tripod sway (when given) taken out and the `not_ball` marks'
+/// tracks marked rejected.
 fn hindsight_replay_steps(
     calibration: &reco_core::calibration::MatchCalibration,
     file: &detections_cache::CacheFile,
     sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
+    not_ball: &[hindsight::NotBallMark],
 ) -> detections_cache::BallSteps {
     let base = panorama_map(calibration);
     let unsway = reco_core::stabilize::Unsway::from_calibration(calibration);
@@ -719,7 +728,35 @@ fn hindsight_replay_steps(
             None => (yaw, pitch),
         })
     };
-    file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS)
+    let mut steps = file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS);
+    if !not_ball.is_empty() {
+        // Each mark in the step's own (sway-corrected) angles; one that
+        // can't be placed stays (as nowhere) to keep the marks' indices.
+        let nowhere = (f32::NAN, f32::NAN);
+        let marks: Vec<(f64, (f32, f32))> = not_ball
+            .iter()
+            .map(|m| {
+                let i = steps.steps.partition_point(|s| s.t < m.secs);
+                let j = [i.checked_sub(1), Some(i)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&j| j < steps.steps.len())
+                    .min_by(|&a, &b| {
+                        (steps.steps[a].t - m.secs)
+                            .abs()
+                            .total_cmp(&(steps.steps[b].t - m.secs).abs())
+                    });
+                let pos = j.and_then(|j| map(steps.origin[j].0, m.camera, m.x, m.y));
+                (m.secs, pos.unwrap_or(nowhere))
+            })
+            .collect();
+        let n = hindsight::reject_tracks(&mut steps.steps, &marks);
+        log::info!(
+            "Autocam: {} \"not the ball\" marks leave out {n} ball detections",
+            not_ball.len()
+        );
+    }
+    steps
 }
 
 /// Map a camera point (normalized) to panorama (yaw, pitch) radians with
@@ -974,8 +1011,12 @@ pub fn setup_autocam(
                 .filter(|_| config.planned_camera_mode == planner::PlanMode::Full);
             let replay = if let Some(planner) = full_plan {
                 let calibration = target.pipeline().calibration().clone();
-                let (replay, steps, path) =
-                    hindsight_replay(&calibration, file, config.sway_corrections.as_deref());
+                let (replay, steps, path) = hindsight_replay(
+                    &calibration,
+                    file,
+                    config.sway_corrections.as_deref(),
+                    &config.not_ball,
+                );
                 plan = Some(plan_inputs(&calibration, config, planner, &steps, &path));
                 replay
             } else if config.ball_hindsight {
@@ -983,6 +1024,7 @@ pub fn setup_autocam(
                     target.pipeline().calibration(),
                     file,
                     config.sway_corrections.as_deref(),
+                    &config.not_ball,
                 )
                 .0
             } else {

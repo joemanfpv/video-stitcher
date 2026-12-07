@@ -188,6 +188,61 @@ pub struct EditFile {
     /// unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageEntry>,
+    /// Ball detections marked "not the ball" (see
+    /// [`reco_autocam::hindsight::NotBallMark`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_ball: Vec<NotBallEntry>,
+}
+
+/// A "not the ball" mark as saved: a saved ball detection's source time,
+/// camera (`"left"` or `"right"`) and box centre in that camera's image
+/// (normalized).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotBallEntry {
+    /// Source time, seconds.
+    pub secs: f64,
+    /// `"left"` or `"right"`.
+    pub camera: String,
+    /// Box centre, normalized.
+    pub x: f32,
+    /// See `x`.
+    pub y: f32,
+}
+
+#[cfg(feature = "autocam")]
+impl NotBallEntry {
+    /// The entry for `mark`.
+    pub fn of(mark: &reco_autocam::hindsight::NotBallMark) -> Self {
+        use reco_core::detect::detector::CameraId;
+        Self {
+            secs: mark.secs,
+            camera: match mark.camera {
+                CameraId::Left => "left",
+                CameraId::Right => "right",
+            }
+            .into(),
+            x: mark.x,
+            y: mark.y,
+        }
+    }
+
+    /// The mark, or `None` for an unknown camera or a non-finite value.
+    pub fn mark(&self) -> Option<reco_autocam::hindsight::NotBallMark> {
+        use reco_core::detect::detector::CameraId;
+        let camera = match self.camera.as_str() {
+            "left" => CameraId::Left,
+            "right" => CameraId::Right,
+            _ => return None,
+        };
+        (self.secs.is_finite() && self.x.is_finite() && self.y.is_finite()).then_some(
+            reco_autocam::hindsight::NotBallMark {
+                secs: self.secs,
+                camera,
+                x: self.x,
+                y: self.y,
+            },
+        )
+    }
 }
 
 /// A match's image adjustment as saved (see the module docs).
@@ -611,6 +666,12 @@ mod tests {
             recording_sync: Vec::new(),
             game_log: None,
             image: None,
+            not_ball: vec![NotBallEntry {
+                secs: 12.5,
+                camera: "right".into(),
+                x: 0.25,
+                y: 0.75,
+            }],
             duration_secs: 100.0,
             start_secs: 5.0,
             end_secs: 95.0,

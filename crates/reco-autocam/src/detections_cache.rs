@@ -594,6 +594,7 @@ impl CacheFile {
                             pitch,
                             conf: d.confidence,
                             outside: d.class_id == outside,
+                            rejected: None,
                         });
                         from.push((ci, k));
                     } else if d.class_id == player {
