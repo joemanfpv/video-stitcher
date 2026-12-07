@@ -27,6 +27,8 @@ mod playback;
 mod preview;
 mod profiles;
 mod recording_sync;
+#[cfg(feature = "autocam")]
+mod review;
 mod scoreboard;
 mod settings;
 mod telemetry_client;
@@ -383,7 +385,27 @@ struct AppState {
     shown_mask: Option<usize>,
     toasts: ToastManager,
     telemetry: Option<telemetry_client::TelemetryClient>,
+    /// Render (yaw, pitch) of the last preview frame, for overlays.
+    last_render_pose: Option<(f32, f32)>,
+    /// The AI camera review, while open.
+    #[cfg(feature = "autocam")]
+    review: Option<review::ReviewData>,
+    /// The review being built in the background.
+    #[cfg(feature = "autocam")]
+    review_pending: ReviewSlot,
+    /// The review's boxes as last drawn, for hover tips.
+    #[cfg(feature = "autocam")]
+    review_boxes: Vec<review::OverlayBox>,
+    /// The review shows the planned camera's view.
+    review_camera_view: bool,
+    /// What the review changed, to restore on closing: the pose and the
+    /// constrained look.
+    review_restore: Option<(ViewportPosition, bool)>,
 }
+
+/// A review built on a worker thread, waiting for the UI to take it.
+#[cfg(feature = "autocam")]
+type ReviewSlot = std::sync::Arc<std::sync::Mutex<Option<Result<review::ReviewData, String>>>>;
 
 /// Runtime AI capability summary.
 ///
@@ -619,6 +641,15 @@ impl AppState {
             shown_mask: None,
             toasts: ToastManager::default(),
             telemetry: None,
+            last_render_pose: None,
+            #[cfg(feature = "autocam")]
+            review: None,
+            #[cfg(feature = "autocam")]
+            review_pending: ReviewSlot::default(),
+            #[cfg(feature = "autocam")]
+            review_boxes: Vec::new(),
+            review_camera_view: false,
+            review_restore: None,
         }
     }
 
@@ -1030,7 +1061,24 @@ impl AppState {
         }
 
         let rig_tilt = bridge.renderer().pipeline().viewport().rig_tilt;
-        let pose = self.pose.render_pose(rig_tilt);
+        let mut pose = self.pose.render_pose(rig_tilt);
+        // Reviewing through the planned camera: render what the export
+        // rendered (its pose and zoom) at the playhead.
+        #[cfg(feature = "autocam")]
+        if let Some(cam) = self.review_camera_pose() {
+            let bridge = self.bridge.as_mut()?;
+            let (yaw, pitch) = bridge
+                .renderer()
+                .pipeline()
+                .render_pose_for(cam.yaw, cam.pitch);
+            if let Some(fov) = cam.fov_degrees {
+                bridge.renderer_mut().pipeline_mut().set_fov(fov);
+            }
+            pose.yaw = yaw;
+            pose.pitch = pitch;
+        }
+        self.last_render_pose = Some((pose.yaw, pose.pitch));
+        let bridge = self.bridge.as_ref()?;
 
         let recording = self.is_recording();
         if recording {
@@ -1294,6 +1342,16 @@ impl AppState {
         self.bridge
             .as_ref()
             .map(|b| b.renderer().coverage().max_fov_degrees())
+    }
+
+    /// The planned camera's pose at the playhead while the review shows
+    /// the camera's view: world yaw, pitch and FOV.
+    #[cfg(feature = "autocam")]
+    fn review_camera_pose(&self) -> Option<ViewportPosition> {
+        if !self.review_camera_view {
+            return None;
+        }
+        self.review.as_ref()?.review.camera_at(playhead_secs(self))
     }
 
     /// Seek by a relative number of seconds (positive = forward).
@@ -3147,6 +3205,8 @@ fn main() -> anyhow::Result<()> {
     let edit_dirty = Rc::clone(&state.borrow().edit.dirty_since);
     register_cut_callbacks(&app, &cuts_rc, &edit_dirty);
     register_scoreboard_callbacks(&app, &state);
+    #[cfg(feature = "autocam")]
+    register_review_callbacks(&app, &state);
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
     app.on_framing_tilt_changed(move || {
@@ -3899,63 +3959,7 @@ fn main() -> anyhow::Result<()> {
     app.on_open_export_dialog(move || {
         let mut s = state_ref.borrow_mut();
         if let Some(app) = app_weak.upgrade() {
-            // Fill the panel from the saved settings once a session; later
-            // opens keep it as the user left it.
-            if !s.export_panel_seeded {
-                // Seed from persisted user defaults first (codec, quality,
-                // model path) so the dialog reflects the user's last
-                // choices across sessions...
-                app.set_export_codec(s.user_settings.default_codec.clone().into());
-                app.set_export_quality(s.user_settings.default_quality.clone().into());
-                if let Some(model_path) = s.user_settings.ai_model_path.as_ref() {
-                    app.set_export_model_path(model_path.to_string_lossy().to_string().into());
-                }
-                app.set_export_player_model_path(
-                    s.user_settings
-                        .ai_player_model_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                        .into(),
-                );
-                app.set_export_ball_crop_model_path(
-                    s.user_settings
-                        .ai_ball_crop_model_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                        .into(),
-                );
-                app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
-                apply_planned_ui(&app, &s.user_settings.planned);
-                app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
-                let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
-                let ball_mode_conf = s.user_settings.ai_ball_mode_confidence.clamp(0.05, 0.95);
-                app.set_export_ball_confidence_field(field_conf);
-                app.set_export_ball_confidence_ball(ball_mode_conf);
-                app.set_export_ball_confidence(if app.get_export_tracking_mode() == "ball" {
-                    ball_mode_conf
-                } else {
-                    field_conf
-                });
-                app.set_export_player_confidence(
-                    s.user_settings.ai_player_confidence.clamp(0.05, 0.95),
-                );
-                // The panel as last used, then the chosen profile to
-                // compare against.
-                if let Some(last) = s.user_settings.last_export.clone() {
-                    let views = last.apply(&app);
-                    views.set_in(&mut s.camera_framing);
-                }
-                s.profile_base = s
-                    .user_settings
-                    .export_profile
-                    .as_deref()
-                    .and_then(|n| profiles::load(n).ok());
-                sync_profiles(&s, &app);
-                sync_framing(&s, &app);
-                s.export_panel_seeded = true;
-            }
+            seed_export_panel(&mut s, &app);
             let clip_secs = if s.playback.fps() > 0.0 {
                 s.playback.total_frames().unwrap_or(0) as f32 / s.playback.fps() as f32
             } else {
@@ -7640,5 +7644,449 @@ fn register_scoreboard_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         };
         entry.scoreboard = scoreboard::ScoreEdits::default();
         scoreboard_changed(&mut s, &app);
+    });
+}
+
+/// What a camera review is built from, gathered on the UI thread.
+#[cfg(feature = "autocam")]
+struct ReviewInputs {
+    calibration: MatchCalibration,
+    config: reco_autocam::AutocamConfig,
+    coverage: reco_core::projection::CoverageBoundary,
+    aspect: f32,
+    fps: f32,
+    masks: Vec<reco_core::calibration::FieldRoiChange>,
+}
+
+/// Fill the export panel from the saved settings, once a session; later
+/// calls keep it as the user left it. The panel holds the export (and
+/// AI camera) settings that other tools, such as the camera review, read.
+fn seed_export_panel(s: &mut AppState, app: &RecoApp) {
+    if s.export_panel_seeded {
+        return;
+    }
+    // Seed from persisted user defaults first (codec, quality,
+    // model path) so the dialog reflects the user's last
+    // choices across sessions...
+    app.set_export_codec(s.user_settings.default_codec.clone().into());
+    app.set_export_quality(s.user_settings.default_quality.clone().into());
+    if let Some(model_path) = s.user_settings.ai_model_path.as_ref() {
+        app.set_export_model_path(model_path.to_string_lossy().to_string().into());
+    }
+    app.set_export_player_model_path(
+        s.user_settings
+            .ai_player_model_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    app.set_export_ball_crop_model_path(
+        s.user_settings
+            .ai_ball_crop_model_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    app.set_export_detection_interval(s.user_settings.ai_ball_interval.max(1) as i32);
+    apply_planned_ui(app, &s.user_settings.planned);
+    app.set_export_player_every(s.user_settings.ai_player_every.max(1) as i32);
+    let field_conf = s.user_settings.ai_ball_confidence.clamp(0.05, 0.95);
+    let ball_mode_conf = s.user_settings.ai_ball_mode_confidence.clamp(0.05, 0.95);
+    app.set_export_ball_confidence_field(field_conf);
+    app.set_export_ball_confidence_ball(ball_mode_conf);
+    app.set_export_ball_confidence(if app.get_export_tracking_mode() == "ball" {
+        ball_mode_conf
+    } else {
+        field_conf
+    });
+    app.set_export_player_confidence(s.user_settings.ai_player_confidence.clamp(0.05, 0.95));
+    // The panel as last used, then the chosen profile to
+    // compare against.
+    if let Some(last) = s.user_settings.last_export.clone() {
+        let views = last.apply(app);
+        views.set_in(&mut s.camera_framing);
+    }
+    s.profile_base = s
+        .user_settings
+        .export_profile
+        .as_deref()
+        .and_then(|n| profiles::load(n).ok());
+    sync_profiles(s, app);
+    sync_framing(s, app);
+    s.export_panel_seeded = true;
+}
+
+/// The review's inputs from the current match and export settings, or
+/// why there is nothing to review.
+#[cfg(feature = "autocam")]
+fn review_inputs(app: &RecoApp, s: &AppState) -> Result<ReviewInputs, String> {
+    let calibration = s.calibration.clone().ok_or("Load a match first.")?;
+    let (Some(left), Some(right)) = (
+        s.left_input.clone().or_else(|| {
+            s.left_path
+                .clone()
+                .map(reco_io::stitch_job::InputPath::Single)
+        }),
+        s.right_input.clone().or_else(|| {
+            s.right_path
+                .clone()
+                .map(reco_io::stitch_job::InputPath::Single)
+        }),
+    ) else {
+        return Err("Load a match first.".into());
+    };
+    let coverage = s
+        .bridge
+        .as_ref()
+        .map(|b| b.renderer().coverage().clone())
+        .ok_or("The preview isn't ready yet.")?;
+    let ac = autocam_ui_config(app, &s.field_masks, s.camera_framing, &s.recording_sync);
+    if !ac.enabled || ac.tracking_mode == "sweep" {
+        return Err("Turn on the AI camera (field tracking) in the export settings.".into());
+    }
+    if ac.plan_mode() != Some(reco_autocam::planner::PlanMode::Full) {
+        return Err(
+            "The review shows the planned camera: set the export's camera to \
+                    \"planned, two passes\"."
+                .into(),
+        );
+    }
+    let mut config = crate::export::autocam_config(&ac, false, calibration.field_roi.as_ref());
+    let fps = s.playback.fps() as f32;
+    let path = crate::detections::path_for(&left);
+    if !path.exists() {
+        return Err(format!(
+            "No saved detections yet ({} not found): export once with the planned camera \
+             (two passes) to save them.",
+            path.display()
+        ));
+    }
+    config = config.with_detections(reco_autocam::detections_cache::DetectionCache {
+        mode: reco_autocam::detections_cache::CacheMode::Replay,
+        path,
+        videos: vec![
+            left.first_path().to_path_buf(),
+            right.first_path().to_path_buf(),
+        ],
+    });
+    if ac.planned.stabilize {
+        let (stab, _) =
+            crate::export::stabilizer_setup(&left, &right, &calibration, &ac, f64::from(fps));
+        config.sway_corrections = crate::export::sway_file_covering(
+            &left,
+            &right,
+            &calibration,
+            &ac,
+            &[],
+            f64::from(fps),
+        )
+        .map(|f| std::sync::Arc::new(f.corrections(&stab)));
+    }
+    let masks = if s.field_masks.is_empty() {
+        calibration
+            .field_roi
+            .clone()
+            .map(|roi| {
+                vec![reco_core::calibration::FieldRoiChange {
+                    start_secs: 0.0,
+                    roi,
+                }]
+            })
+            .unwrap_or_default()
+    } else {
+        s.field_masks.clone()
+    };
+    let (w, h) = (
+        app.get_export_width().max(1),
+        app.get_export_height().max(1),
+    );
+    Ok(ReviewInputs {
+        calibration,
+        config,
+        coverage,
+        aspect: w as f32 / h as f32,
+        fps,
+        masks,
+    })
+}
+
+/// Show the whole court: centred on the planned panorama, wide enough to
+/// see it all, tilted as the planned camera holds it.
+#[cfg(feature = "autocam")]
+fn review_wide_view(s: &mut AppState) {
+    let Some(data) = s.review.as_ref() else {
+        return;
+    };
+    let scene = &data.review.scene;
+    let (lo, hi) = (scene.view_yaw_min_deg, scene.view_yaw_max_deg);
+    let (lo, hi) = if hi > lo && hi - lo < 300.0 {
+        (lo, hi)
+    } else {
+        (-60.0, 60.0)
+    };
+    let yaw = ((lo + hi) * 0.5).to_radians() as f32;
+    let aspect = s.bridge.as_ref().map_or(16.0 / 9.0, |b| {
+        let (w, h) = b.viewport_size();
+        w as f64 / h.max(1) as f64
+    });
+    let fov = reco_autocam::planner::fov_from_half_width((hi - lo) * 0.5 + 4.0, aspect)
+        .clamp(30.0, f64::from(FOV_MAX)) as f32;
+    let rig_tilt = s
+        .bridge
+        .as_ref()
+        .map_or(0.0, |b| b.renderer().pipeline().viewport().rig_tilt);
+    let pitch = data.review.level_pitch_rad + (yaw.cos() * rig_tilt.tan()).atan();
+    let mut t = IntentTranslator::new(&mut s.pose);
+    t.dispatch(ControlIntent::Pose(PoseIntent::SetYawRad(yaw)));
+    t.dispatch(ControlIntent::Pose(PoseIntent::SetPitchRad(pitch)));
+    t.dispatch(ControlIntent::Pose(PoseIntent::SetFovDeg(fov)));
+    s.preview_dirty = true;
+}
+
+/// Redraw the review's overlay, timeline and summary for the frame on
+/// screen.
+#[cfg(feature = "autocam")]
+fn sync_review_overlay(s: &mut AppState, app: &RecoApp) {
+    let secs = playhead_secs(s);
+    let (Some(data), Some(bridge), Some((ry, rp))) =
+        (s.review.as_ref(), s.bridge.as_ref(), s.last_render_pose)
+    else {
+        return;
+    };
+    let pipeline = bridge.renderer().pipeline();
+    let (vw, vh) = bridge.viewport_size();
+    let aspect = vw as f32 / vh.max(1) as f32;
+    let (ew, eh) = (
+        app.get_export_width().max(1),
+        app.get_export_height().max(1),
+    );
+    let border = data
+        .review
+        .camera_at(secs)
+        .and_then(|c| Some((c, c.fov_degrees?)))
+        .map(|(c, fov)| pipeline.view_border(c.yaw, c.pitch, fov, ew as f32 / eh as f32, 8))
+        .unwrap_or_default();
+    let ov = review::overlay(
+        data,
+        secs,
+        |yaw, pitch| pipeline.project_to_view(ry, rp, aspect, yaw, pitch),
+        &border,
+        app.get_review_pic_aspect(),
+    );
+    let tl = review::timeline(data, secs, f64::from(app.get_review_tl_aspect()));
+    let why = review::why(data, secs);
+    let boxes: Vec<ReviewBox> = ov
+        .boxes
+        .iter()
+        .map(|b| ReviewBox {
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            kind: b.kind,
+            alpha: b.alpha,
+        })
+        .collect();
+    app.set_review_boxes(slint::ModelRc::new(slint::VecModel::from(boxes)));
+    app.set_review_frame_path(ov.frame.into());
+    app.set_review_mask_path(ov.mask.into());
+    app.set_review_trail_path(ov.trail.into());
+    app.set_review_why(why.into());
+    app.set_review_tl_camera(tl.camera.into());
+    app.set_review_tl_edges(tl.frame_edges.into());
+    app.set_review_tl_ball(tl.ball.into());
+    app.set_review_tl_players(tl.players.into());
+    app.set_review_tl_lost(tl.lost.into());
+    app.set_review_tl_from(format_clock(tl.from.max(0.0)).into());
+    app.set_review_tl_to(format_clock(tl.to).into());
+    s.review_boxes = ov.boxes;
+}
+
+/// Leave the review: forget it and put the view back.
+#[cfg(feature = "autocam")]
+fn close_review(s: &mut AppState, app: &RecoApp) {
+    s.review = None;
+    s.review_boxes.clear();
+    s.review_camera_view = false;
+    if let Some((pose, constrained)) = s.review_restore.take() {
+        s.use_constrained_look = constrained;
+        let mut t = IntentTranslator::new(&mut s.pose);
+        t.dispatch(ControlIntent::Pose(PoseIntent::SetYawRad(pose.yaw)));
+        t.dispatch(ControlIntent::Pose(PoseIntent::SetPitchRad(pose.pitch)));
+        if let Some(fov) = pose.fov_degrees {
+            t.dispatch(ControlIntent::Pose(PoseIntent::SetFovDeg(fov)));
+            if let Some(bridge) = s.bridge.as_mut() {
+                bridge.renderer_mut().pipeline_mut().set_fov(fov);
+            }
+        }
+        s.clamp_targets();
+    }
+    s.preview_dirty = true;
+    app.set_review_mode(false);
+    app.set_review_camera_view(false);
+    app.set_review_tip("".into());
+    app.set_review_boxes(slint::ModelRc::default());
+}
+
+#[cfg(feature = "autocam")]
+fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_open(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        // The export settings live in the export panel: load the saved
+        // ones if the Export window hasn't been opened yet.
+        seed_export_panel(&mut s, &app);
+        let inputs = match review_inputs(&app, &s) {
+            Ok(i) => i,
+            Err(e) => {
+                app.set_review_status(e.into());
+                return;
+            }
+        };
+        app.set_review_busy(true);
+        app.set_review_status("Reading the saved detections and planning the camera...".into());
+        let slot = std::sync::Arc::clone(&s.review_pending);
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let result = reco_autocam::review::review(
+                &inputs.calibration,
+                &inputs.config,
+                Some(&inputs.coverage),
+                inputs.aspect,
+                inputs.fps,
+            )
+            .map(|r| review::ReviewData::new(r, &inputs.calibration, &inputs.masks));
+            log::info!(
+                "Camera review: built in {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.invoke_review_ready();
+                }
+            });
+        });
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_ready(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let result = s
+            .review_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        app.set_review_busy(false);
+        let data = match result {
+            Some(Ok(d)) => d,
+            Some(Err(e)) => {
+                app.set_review_status(format!("Can't review: {e}").into());
+                return;
+            }
+            None => return,
+        };
+        let steps = data.review.steps.len();
+        let status = match (data.review.span(), &data.review.plan_error) {
+            (_, Some(e)) => format!("Detections loaded, but no camera plan: {e}"),
+            (Some((a, b)), None) => format!(
+                "{steps} saved detection steps, {} to {}. Hover a box for why it was or wasn't followed.",
+                format_clock(a),
+                format_clock(b)
+            ),
+            (None, None) => "The saved detections are empty.".into(),
+        };
+        app.set_review_status(status.into());
+        // The whole court needs a wide view: framing and the constrained
+        // look pause while reviewing.
+        if app.get_framing_mode() {
+            app.set_framing_mode(false);
+        }
+        if s.review_restore.is_none() {
+            s.review_restore = Some((s.pose.target_pose(), s.use_constrained_look));
+        }
+        s.use_constrained_look = false;
+        s.review = Some(data);
+        s.review_camera_view = false;
+        app.set_review_camera_view(false);
+        app.set_review_mode(true);
+        review_wide_view(&mut s);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_close(move || {
+        if let Some(app) = app_weak.upgrade() {
+            close_review(&mut state_ref.borrow_mut(), &app);
+            app.set_review_status("".into());
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_refresh(move || {
+        if let Some(app) = app_weak.upgrade() {
+            sync_review_overlay(&mut state_ref.borrow_mut(), &app);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_view_changed(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        s.review_camera_view = app.get_review_camera_view();
+        if !s.review_camera_view {
+            // Back to the pose control's zoom.
+            if let (Some(fov), Some(bridge)) =
+                (s.pose.current_pose().fov_degrees, s.bridge.as_mut())
+            {
+                bridge.renderer_mut().pipeline_mut().set_fov(fov);
+            }
+        }
+        s.preview_dirty = true;
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_hover(move |x, y| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let s = state_ref.borrow();
+        let tip = review::hit(&s.review_boxes, x, y).unwrap_or("");
+        if app.get_review_tip() != tip {
+            app.set_review_tip(tip.into());
+        }
+    });
+
+    let state_ref = Rc::clone(state);
+    app.on_review_seek(move |f| {
+        let mut s = state_ref.borrow_mut();
+        let secs = playhead_secs(&s) + (f64::from(f) - 0.5) * 2.0 * review::TIMELINE_HALF_SECS;
+        let fps = s.playback.fps();
+        let total = s.playback.total_frames().unwrap_or(0);
+        if fps <= 0.0 || total == 0 {
+            return;
+        }
+        let fraction = ((secs.max(0.0) * fps) / total as f64).clamp(0.0, 1.0) as f32;
+        // Backdated so the timer seeks on its next tick.
+        s.pending_seek = Some((
+            fraction,
+            Instant::now() - Duration::from_millis(SEEK_DEBOUNCE_MS),
+        ));
     });
 }

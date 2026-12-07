@@ -24,16 +24,19 @@ use crate::planner::{
 
 /// What the renderer allows at the held level pitch: the panorama's yaw
 /// range near each edge (at the pitch the renderer will use there for
-/// the tightest and widest shots) and the widest zoom.
-fn plan_scene(
-    ctx: &PanContext<'_>,
+/// the tightest and widest shots) and the widest zoom. `coverage` is the
+/// renderer's (none: the whole circle, the configured widest zoom) and
+/// `aspect` the output's width / height.
+pub fn plan_scene(
+    coverage: Option<&reco_core::projection::CoverageBoundary>,
+    aspect: f32,
     level: &RigLevel,
     level_pitch_rad: f32,
     config: &PlannerConfig,
     goals_deg: &[f64],
 ) -> PlanScene {
-    let aspect = f64::from(ctx.aspect.max(0.01));
-    let Some(cov) = ctx.coverage else {
+    let aspect = f64::from(aspect.max(0.01));
+    let Some(cov) = coverage else {
         return PlanScene {
             view_yaw_min_deg: -180.0,
             view_yaw_max_deg: 180.0,
@@ -79,7 +82,12 @@ fn plan_scene(
 }
 
 /// The pose for planned (yaw, FOV) at the held level pitch.
-fn pose(level: &RigLevel, level_pitch_rad: f32, yaw_deg: f64, fov_deg: f64) -> ViewportPosition {
+pub fn pose(
+    level: &RigLevel,
+    level_pitch_rad: f32,
+    yaw_deg: f64,
+    fov_deg: f64,
+) -> ViewportPosition {
     let yaw = yaw_deg.to_radians() as f32;
     ViewportPosition {
         yaw,
@@ -141,7 +149,8 @@ impl PlannedPanner {
         }
         let level = self.level(ctx);
         let scene = plan_scene(
-            ctx,
+            ctx.coverage,
+            ctx.aspect,
             &level,
             self.level_pitch_rad,
             &self.config,
@@ -338,7 +347,14 @@ impl Panner for LivePlannedPanner {
             return ctx.previous_position;
         };
         if self.planner.is_none() {
-            let scene = plan_scene(ctx, &level, level_pitch, &self.config, &self.goals_deg);
+            let scene = plan_scene(
+                ctx.coverage,
+                ctx.aspect,
+                &level,
+                level_pitch,
+                &self.config,
+                &self.goals_deg,
+            );
             match RollingPlanner::new(scene, self.config.clone()) {
                 Ok(p) => self.planner = Some(p),
                 Err(e) => {

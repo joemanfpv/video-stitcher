@@ -630,6 +630,18 @@ export struct GameLogRow {
 }
 
 // One score event in the Edit scores window.
+// One detection box drawn by the camera review, in normalized picture
+// coordinates. kind: 0 followed ball, 1 other ball candidate, 2 ignored
+// ball, 3 player.
+export struct ReviewBox {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    kind: int,
+    alpha: float,
+}
+
 export struct ScoreRow {
     // Where it lands on the timeline ("not in the videos" when nowhere).
     time: string,
@@ -1447,6 +1459,42 @@ export component RecoApp inherits Window {
     callback sb-add(int, int);
     callback sb-reset();
     changed current-frame => { root.sb-refresh(); }
+
+    // ── AI camera review (detections and the planned camera) ──
+    in-out property <bool> review-mode: false;
+    in-out property <bool> review-busy: false;
+    // Through the planned camera instead of the whole court.
+    in-out property <bool> review-camera-view: false;
+    in-out property <string> review-status: "";
+    in-out property <[ReviewBox]> review-boxes: [];
+    in-out property <string> review-frame-path: "";
+    in-out property <string> review-mask-path: "";
+    // Shapes of the overlay picture and the timeline strip (width /
+    // height): the review's paths are drawn in boxes of these shapes so
+    // Slint's aspect-keeping path fit stretches them onto the element.
+    out property <float> review-pic-aspect: root.preview-frame.width / max(1, root.preview-frame.height);
+    in-out property <float> review-tl-aspect: 10;
+    in-out property <string> review-trail-path: "";
+    in-out property <string> review-why: "";
+    in-out property <string> review-tip: "";
+    in-out property <string> review-tl-camera: "";
+    in-out property <string> review-tl-edges: "";
+    in-out property <string> review-tl-ball: "";
+    in-out property <string> review-tl-players: "";
+    in-out property <string> review-tl-lost: "";
+    in-out property <string> review-tl-from: "";
+    in-out property <string> review-tl-to: "";
+    callback review-open();
+    // The review built in the background is ready to take.
+    callback review-ready();
+    callback review-close();
+    callback review-refresh();
+    callback review-view-changed();
+    // Pointer over the picture, normalized.
+    callback review-hover(float, float);
+    // Click on the timeline strip, 0..1 across it.
+    callback review-seek(float);
+    changed preview-frame => { if (root.review-mode) { root.review-refresh(); } }
     callback cancel-sync();
     callback set-recording-sync(int, int);
     callback clear-recording-sync();
@@ -2403,6 +2451,44 @@ export component RecoApp inherits Window {
                             }
                         }
 
+                        if root.files-loaded: Rectangle { height: 1px; background: root.border-subtle; }
+                        if root.files-loaded: VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "AI camera review";
+                                color: root.text-primary;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "See the saved AI detections and the planned camera over the whole court, to find out why the camera moved.";
+                                color: #999;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
+                                    text: root.review-busy ? "Building…" : root.review-mode ? "Close review" : "Review the camera";
+                                    enabled: !root.review-busy && !root.export-in-progress;
+                                    clicked => {
+                                        if (root.review-mode) { root.review-close(); } else { root.review-open(); }
+                                    }
+                                }
+                                if root.review-mode: CheckBox {
+                                    text: "Camera view";
+                                    checked <=> root.review-camera-view;
+                                    toggled => { root.review-view-changed(); }
+                                }
+                            }
+                            if root.review-status != "": Text {
+                                text: root.review-status;
+                                color: #e6c36a;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
                         Rectangle { height: 1px; background: root.border-subtle; }
 
                         Button {
@@ -2473,6 +2559,13 @@ export component RecoApp inherits Window {
                     height: fit-h;
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
+                    // Where the picture sits in the box (the image is
+                    // fitted, so it can be letterboxed).
+                    property <float> pic-aspect: root.preview-frame.width / max(1, root.preview-frame.height);
+                    out property <length> pic-w: min(self.width, self.height * pic-aspect);
+                    out property <length> pic-h: self.pic-w / pic-aspect;
+                    out property <length> pic-x: (self.width - self.pic-w) / 2;
+                    out property <length> pic-y: (self.height - self.pic-h) / 2;
 
                     if root.files-loaded: Image {
                         source: root.preview-frame;
@@ -2516,6 +2609,57 @@ export component RecoApp inherits Window {
                         image-fit: fill;
                     }
 
+                    // AI camera review: field mask, detections, the
+                    // followed ball's trail and the exported frame.
+                    if root.files-loaded && root.review-mode && !root.export-in-progress: Rectangle {
+                        x: preview-box.pic-x;
+                        y: preview-box.pic-y;
+                        width: preview-box.pic-w;
+                        height: preview-box.pic-h;
+                        clip: true;
+                        if root.review-mask-path != "": Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-width: 1000 * root.review-pic-aspect;
+                            viewbox-height: 1000;
+                            commands: root.review-mask-path;
+                            stroke: #40e0ff;
+                            stroke-width: 1.5px;
+                        }
+                        for b in root.review-boxes: Rectangle {
+                            x: b.x * parent.width;
+                            y: b.y * parent.height;
+                            width: b.w * parent.width;
+                            height: b.h * parent.height;
+                            opacity: b.alpha;
+                            border-width: b.kind == 0 ? 3px : (b.kind == 3 ? 1px : 2px);
+                            border-color: b.kind == 0 ? #c8ff00 : b.kind == 1 ? #ff9a1f : b.kind == 2 ? #9a9a9a : #4aa8ff;
+                            background: b.kind == 0 ? #c8ff0030 : transparent;
+                        }
+                        if root.review-trail-path != "": Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-width: 1000 * root.review-pic-aspect;
+                            viewbox-height: 1000;
+                            commands: root.review-trail-path;
+                            stroke: #c8ff00a0;
+                            stroke-width: 2px;
+                        }
+                        if root.review-frame-path != "" && !root.review-camera-view: Path {
+                            width: 100%;
+                            height: 100%;
+                            viewbox-width: 1000 * root.review-pic-aspect;
+                            viewbox-height: 1000;
+                            commands: root.review-frame-path;
+                            stroke: #ffd400;
+                            stroke-width: 2.5px;
+                        }
+                        if root.review-camera-view: Rectangle {
+                            border-width: 2px;
+                            border-color: #ffd400;
+                        }
+                    }
+
                     // Preview is released during export to free VRAM; show
                     // that it is intentionally paused, not frozen/broken.
                     if root.files-loaded && root.export-in-progress: Rectangle {
@@ -2556,6 +2700,12 @@ export component RecoApp inherits Window {
                             root.refocus();
                             self.last-x = self.mouse-x;
                             self.last-y = self.mouse-y;
+                        }
+                        if (e.kind == PointerEventKind.move && root.review-mode && !self.pressed) {
+                            root.review-hover(
+                                (self.mouse-x - preview-box.x - preview-box.pic-x) / max(1px, preview-box.pic-w),
+                                (self.mouse-y - preview-box.y - preview-box.pic-y) / max(1px, preview-box.pic-h),
+                            );
                         }
                     }
 
@@ -2686,6 +2836,116 @@ export component RecoApp inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+
+                // AI camera review: tip, why, and the timeline strip.
+                if root.review-mode && root.files-loaded && !root.export-in-progress: Rectangle {
+                    width: min(parent.width - 24px, 980px);
+                    height: review-bar.preferred-height + 16px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - 12px;
+                    background: #000000d0;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: #ffffff30;
+                    TouchArea { }
+                    review-bar := VerticalLayout {
+                        x: 8px;
+                        y: 8px;
+                        width: parent.width - 16px;
+                        spacing: 5px;
+                        if root.review-tip != "": Text {
+                            text: root.review-tip;
+                            color: #ffffff;
+                            font-size: 12px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: root.review-why;
+                            color: #dddddd;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                width: 34px;
+                                Text { text: "left"; color: #888; font-size: 9px; vertical-stretch: 1; }
+                                Text { text: "right"; color: #888; font-size: 9px; }
+                            }
+                            Rectangle {
+                                height: 64px;
+                                horizontal-stretch: 1;
+                                background: #ffffff0c;
+                                border-radius: 3px;
+                                clip: true;
+                                init => {
+                                    root.review-tl-aspect = self.width / max(1px, self.height);
+                                }
+                                changed width => {
+                                    root.review-tl-aspect = self.width / max(1px, self.height);
+                                    root.review-refresh();
+                                }
+                                if root.review-tl-lost != "": Path {
+                                    width: 100%; height: 100%;
+                                    viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
+                                    commands: root.review-tl-lost;
+                                    fill: #ff404030;
+                                }
+                                if root.review-tl-players != "": Path {
+                                    width: 100%; height: 100%;
+                                    viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
+                                    commands: root.review-tl-players;
+                                    stroke: #4aa8ff70;
+                                    stroke-width: 1px;
+                                }
+                                if root.review-tl-edges != "": Path {
+                                    width: 100%; height: 100%;
+                                    viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
+                                    commands: root.review-tl-edges;
+                                    stroke: #ffd40070;
+                                    stroke-width: 1px;
+                                }
+                                if root.review-tl-camera != "": Path {
+                                    width: 100%; height: 100%;
+                                    viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
+                                    commands: root.review-tl-camera;
+                                    stroke: #ffd400;
+                                    stroke-width: 2px;
+                                }
+                                if root.review-tl-ball != "": Path {
+                                    width: 100%; height: 100%;
+                                    viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
+                                    commands: root.review-tl-ball;
+                                    stroke: #c8ff00;
+                                    stroke-width: 3px;
+                                }
+                                // The playhead.
+                                Rectangle {
+                                    x: parent.width / 2;
+                                    width: 1px;
+                                    background: #ffffff90;
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.review-seek(self.mouse-x / max(1px, self.width)); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            Text { width: 40px; }
+                            Text { text: root.review-tl-from; color: #888; font-size: 10px; }
+                            Text {
+                                text: "camera (yellow), its frame edges, ball (green), players (blue), ball lost (red); click to jump";
+                                color: #888;
+                                font-size: 10px;
+                                horizontal-stretch: 1;
+                                horizontal-alignment: center;
+                            }
+                            Text { text: root.review-tl-to; color: #888; font-size: 10px; }
                         }
                     }
                 }

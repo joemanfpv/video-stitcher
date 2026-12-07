@@ -183,6 +183,70 @@ fn links_to_play(
     before || after
 }
 
+/// How [`choose_ball_path`] sees one candidate before choosing the path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Assessment {
+    /// Outside the field mask and in one place longer than
+    /// [`outside_still_max_secs`](BallPathConfig::outside_still_max_secs):
+    /// never the ball.
+    OutsideStill {
+        /// How long it stayed in one place, seconds.
+        still_secs: f64,
+    },
+    /// Outside the field mask with no ball in the field seen near it just
+    /// before or after: never the ball.
+    OutsideUnlinked,
+    /// A candidate the path may use, with what it adds to a path.
+    Scored {
+        /// Confidence above the offset, less the stillness penalty.
+        score: f32,
+        /// How long it stayed in one place, seconds.
+        still_secs: f64,
+        /// The stillness penalty taken off the score.
+        still_penalty: f32,
+        /// A player was near it (halving the penalty).
+        player_near: bool,
+    },
+}
+
+/// How [`choose_ball_path`] scores candidate `c` of step `i`.
+pub fn assess(steps: &[PathStep], i: usize, c: &PathCand, cfg: &BallPathConfig) -> Assessment {
+    let gap = if c.outside {
+        cfg.outside_still_gap_secs
+    } else {
+        1.0
+    };
+    let run = still_run(steps, i, c, cfg.still_radius_rad, gap);
+    let still = steps[run.1].t - steps[run.0].t;
+    if c.outside {
+        if still > cfg.outside_still_max_secs {
+            return Assessment::OutsideStill { still_secs: still };
+        }
+        if !links_to_play(steps, run, c, cfg.outside_link_secs, cfg.outside_link_rad) {
+            return Assessment::OutsideUnlinked;
+        }
+    }
+    let player_near = steps[i]
+        .players
+        .iter()
+        .any(|&p| dist(p, (c.yaw, c.pitch)) <= cfg.still_player_rad);
+    let mut penalty = (still - cfg.still_free_secs).max(0.0) as f32 * cfg.still_cost_per_sec;
+    if penalty > 0.0 {
+        if player_near {
+            penalty *= 0.5;
+        }
+        if c.outside {
+            penalty *= cfg.still_outside_factor;
+        }
+    }
+    Assessment::Scored {
+        score: c.conf - cfg.conf_offset - penalty,
+        still_secs: still,
+        still_penalty: penalty,
+        player_near,
+    }
+}
+
 /// The ball path: for each step, the index of the chosen candidate or
 /// `None`. See the [module docs](self).
 pub fn choose_ball_path(steps: &[PathStep], cfg: &BallPathConfig) -> Vec<Option<usize>> {
@@ -197,39 +261,15 @@ pub fn choose_ball_path(steps: &[PathStep], cfg: &BallPathConfig) -> Vec<Option<
     let mut nodes: Vec<Node> = Vec::new();
     for (i, s) in steps.iter().enumerate() {
         for (k, c) in s.cands.iter().enumerate() {
-            let gap = if c.outside {
-                cfg.outside_still_gap_secs
-            } else {
-                1.0
-            };
-            let run = still_run(steps, i, c, cfg.still_radius_rad, gap);
-            let still = steps[run.1].t - steps[run.0].t;
-            if c.outside
-                && (still > cfg.outside_still_max_secs
-                    || !links_to_play(steps, run, c, cfg.outside_link_secs, cfg.outside_link_rad))
-            {
+            let Assessment::Scored { score, .. } = assess(steps, i, c, cfg) else {
                 continue;
-            }
-            let mut penalty =
-                (still - cfg.still_free_secs).max(0.0) as f32 * cfg.still_cost_per_sec;
-            if penalty > 0.0 {
-                let near = s
-                    .players
-                    .iter()
-                    .any(|&p| dist(p, (c.yaw, c.pitch)) <= cfg.still_player_rad);
-                if near {
-                    penalty *= 0.5;
-                }
-                if c.outside {
-                    penalty *= cfg.still_outside_factor;
-                }
-            }
+            };
             nodes.push(Node {
                 step: i,
                 cand: k,
                 t: s.t,
                 pos: (c.yaw, c.pitch),
-                score: c.conf - cfg.conf_offset - penalty,
+                score,
             });
         }
     }

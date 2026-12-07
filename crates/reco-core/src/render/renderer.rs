@@ -1375,6 +1375,99 @@ pub(crate) fn level_axes(
     (base_forward, world_up)
 }
 
+/// Where the panorama direction (`yaw`, `pitch`, radians, as
+/// [`camera_to_panorama`](crate::projection::camera_to_panorama) gives
+/// it) appears in a view rendered with `viewport` at `aspect`
+/// (width / height) and `vertical_scale`: normalized output coordinates
+/// (x right, y down, `[0, 1]` on screen; outside that off screen), or
+/// `None` behind the view.
+pub(crate) fn project_direction(
+    scene: &SceneGeometry,
+    viewport: &ResolvedViewport,
+    aspect: f32,
+    vertical_scale: f32,
+    yaw: f32,
+    pitch: f32,
+) -> Option<(f32, f32)> {
+    let projection = vertical_scale_matrix(vertical_scale)
+        * Perspective3::new(
+            aspect,
+            viewport.config.fov_degrees.to_radians(),
+            NEAR_PLANE,
+            FAR_PLANE,
+        )
+        .to_homogeneous();
+    let view = view_matrix(
+        &scene.camera_position,
+        viewport.position.yaw,
+        viewport.position.pitch,
+        viewport.config.rig_tilt,
+        viewport.config.rig_roll,
+    ) * sway_compensation(&scene.camera_position, viewport.frame_rotation);
+    let cam = crate::projection::VirtualCamera::new(&scene.camera_position);
+    let point = Point3::from(cam.eye + cam.yaw_pitch_to_direction(yaw, pitch));
+    let clip = projection * view * point.to_homogeneous();
+    if clip.w <= 1e-6 {
+        return None;
+    }
+    let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+    Some(((x + 1.0) * 0.5, (1.0 - y) * 0.5))
+}
+
+/// The panorama directions (yaw, pitch, radians) along the border of a
+/// view rendered with `viewport` at `aspect` and `vertical_scale`,
+/// clockwise from the top-left corner, `per_edge` points per edge.
+pub(crate) fn view_border(
+    scene: &SceneGeometry,
+    viewport: &ResolvedViewport,
+    aspect: f32,
+    vertical_scale: f32,
+    per_edge: usize,
+) -> Vec<(f32, f32)> {
+    let projection = vertical_scale_matrix(vertical_scale)
+        * Perspective3::new(
+            aspect,
+            viewport.config.fov_degrees.to_radians(),
+            NEAR_PLANE,
+            FAR_PLANE,
+        )
+        .to_homogeneous();
+    let view = view_matrix(
+        &scene.camera_position,
+        viewport.position.yaw,
+        viewport.position.pitch,
+        viewport.config.rig_tilt,
+        viewport.config.rig_roll,
+    ) * sway_compensation(&scene.camera_position, viewport.frame_rotation);
+    let (Some(inv_projection), Some(inv_view)) = (projection.try_inverse(), view.try_inverse())
+    else {
+        return Vec::new();
+    };
+    let cam = crate::projection::VirtualCamera::new(&scene.camera_position);
+    let n = per_edge.max(1);
+    let corners = [(-1.0_f32, 1.0_f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+    let mut out = Vec::with_capacity(4 * n);
+    for e in 0..4 {
+        let (a, b) = (corners[e], corners[(e + 1) % 4]);
+        for k in 0..n {
+            let f = k as f32 / n as f32;
+            let (x, y) = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+            // The ray in camera space, then turned into the world (a
+            // direction: no translation).
+            let p = inv_projection * nalgebra::Vector4::new(x, y, 0.5, 1.0);
+            if p.w.abs() < 1e-12 {
+                continue;
+            }
+            let ray = nalgebra::Vector4::new(p.x / p.w, p.y / p.w, p.z / p.w, 0.0);
+            let w = inv_view * ray;
+            let dir = nalgebra::Vector3::new(w.x, w.y, w.z).normalize();
+            let a = cam.direction_to_yaw_pitch(&dir);
+            out.push((a.yaw, a.pitch));
+        }
+    }
+    out
+}
+
 fn view_matrix(
     position: &[f32; 3],
     yaw: f32,
@@ -1589,6 +1682,103 @@ mod tests {
         // Point at Z = 1 (OpenGL far) should map to Z = 1 (wgpu far)
         let p = m * nalgebra::Vector4::new(0.0, 0.0, 1.0, 1.0);
         assert!((p.z - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn view_border_projects_onto_the_frame_edge() {
+        let scene = SceneGeometry::from_layout_with_aspect(
+            &crate::calibration::PlaneLayout {
+                camera_axis_offset: 0.24,
+                intersect: 0.54,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+            },
+            16.0 / 9.0,
+        );
+        let viewport = ResolvedViewport {
+            config: crate::render::viewport::ViewportConfig {
+                fov_degrees: 40.0,
+                rig_tilt: 0.1,
+                rig_roll: 0.03,
+                ..Default::default()
+            },
+            position: crate::detect::director::ViewportPosition {
+                yaw: -0.4,
+                pitch: -0.15,
+                fov_degrees: None,
+            },
+            frame_rotation: [0.0; 3],
+        };
+        let border = view_border(&scene, &viewport, 2.0, 1.0, 4);
+        assert_eq!(border.len(), 16);
+        for &(yaw, pitch) in &border {
+            let (x, y) = project_direction(&scene, &viewport, 2.0, 1.0, yaw, pitch).unwrap();
+            let edge = x
+                .abs()
+                .min((x - 1.0).abs())
+                .min(y.abs())
+                .min((y - 1.0).abs());
+            assert!(edge < 1e-3, "({x}, {y}) is not on the frame edge");
+        }
+        // Top-left first, then clockwise along the top.
+        let (x0, y0) =
+            project_direction(&scene, &viewport, 2.0, 1.0, border[0].0, border[0].1).unwrap();
+        assert!(x0 < 1e-3 && y0 < 1e-3, "({x0}, {y0})");
+    }
+
+    #[test]
+    fn project_direction_puts_the_view_centre_mid_screen() {
+        let scene = SceneGeometry::from_layout_with_aspect(
+            &crate::calibration::PlaneLayout {
+                camera_axis_offset: 0.24,
+                intersect: 0.54,
+                x_ty: 0.0,
+                x_rz: 0.0,
+                z_rx: 0.0,
+                x_rx: 0.0,
+                z_rz: 0.0,
+            },
+            16.0 / 9.0,
+        );
+        let viewport = |yaw: f32, pitch: f32, tilt: f32| ResolvedViewport {
+            config: crate::render::viewport::ViewportConfig {
+                fov_degrees: 60.0,
+                rig_tilt: tilt,
+                ..Default::default()
+            },
+            position: crate::detect::director::ViewportPosition {
+                yaw,
+                pitch,
+                fov_degrees: None,
+            },
+            frame_rotation: [0.0; 3],
+        };
+        // Untilted: the view direction lands in the middle; a point to
+        // the left (higher yaw) lands left of it.
+        let v = viewport(0.3, -0.2, 0.0);
+        let (x, y) = project_direction(&scene, &v, 16.0 / 9.0, 1.0, 0.3, -0.2).unwrap();
+        assert!((x - 0.5).abs() < 1e-4 && (y - 0.5).abs() < 1e-4, "{x} {y}");
+        let (xl, _) = project_direction(&scene, &v, 16.0 / 9.0, 1.0, 0.4, -0.2).unwrap();
+        let (_, yu) = project_direction(&scene, &v, 16.0 / 9.0, 1.0, 0.3, -0.1).unwrap();
+        assert!(yu < 0.5, "higher pitch is higher on screen: {yu}");
+        assert!(xl < 0.48, "higher yaw is further left: {xl}");
+        // Behind the view.
+        assert!(project_direction(&scene, &v, 16.0 / 9.0, 1.0, 0.3 + 3.1, 0.2).is_none());
+        // Tilted rig: whatever the view looks along lands mid-screen.
+        let v = viewport(0.5, -0.1, 0.15);
+        let view = view_matrix(&scene.camera_position, 0.5, -0.1, 0.15, 0.0);
+        let ahead = view.try_inverse().unwrap() * nalgebra::Vector4::new(0.0, 0.0, -1.0, 1.0);
+        let cam = crate::projection::VirtualCamera::new(&scene.camera_position);
+        let dir = (nalgebra::Vector3::new(ahead.x, ahead.y, ahead.z) - cam.eye).normalize();
+        let world = cam.direction_to_yaw_pitch(&dir);
+        let p = project_direction(&scene, &v, 16.0 / 9.0, 1.0, world.yaw, world.pitch).unwrap();
+        assert!(
+            (p.0 - 0.5).abs() < 1e-3 && (p.1 - 0.5).abs() < 1e-3,
+            "{p:?}"
+        );
     }
 
     #[test]

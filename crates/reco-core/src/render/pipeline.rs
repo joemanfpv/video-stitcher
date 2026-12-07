@@ -597,6 +597,91 @@ impl StitchPipeline {
         Ok(())
     }
 
+    /// The render pose (yaw, pitch for [`Self::render_to_target`] and
+    /// friends) that looks along the panorama direction (`world_yaw`,
+    /// `world_pitch`, radians), with this pipeline's rig tilt and roll:
+    /// what a stitch session renders for a panner's pose.
+    pub fn render_pose_for(&self, world_yaw: f32, world_pitch: f32) -> (f32, f32) {
+        let cam = crate::projection::VirtualCamera::new(&self.scene.camera_position);
+        crate::lens::rig_correction::world_to_render_pose(
+            &cam,
+            world_yaw,
+            world_pitch,
+            self.viewport.rig_tilt,
+            self.viewport.rig_roll,
+        )
+    }
+
+    /// The border of the frame a stitch session renders for a panner
+    /// pose looking along (`world_yaw`, `world_pitch`, radians) with
+    /// vertical FOV `fov_degrees`, in an image of width / height
+    /// `aspect`: panorama directions (yaw, pitch, radians) clockwise from
+    /// the top-left corner, `per_edge` points per edge. With
+    /// [`Self::project_to_view`] this outlines an export's frame on a
+    /// wider preview.
+    pub fn view_border(
+        &self,
+        world_yaw: f32,
+        world_pitch: f32,
+        fov_degrees: f32,
+        aspect: f32,
+        per_edge: usize,
+    ) -> Vec<(f32, f32)> {
+        let (yaw, pitch) = self.render_pose_for(world_yaw, world_pitch);
+        let mut config = self.viewport.clone();
+        config.fov_degrees = fov_degrees;
+        let viewport = ResolvedViewport {
+            config,
+            frame_rotation: [0.0; 3],
+            position: ViewportPosition {
+                yaw,
+                pitch,
+                fov_degrees: None,
+            },
+        };
+        super::renderer::view_border(
+            &self.scene,
+            &viewport,
+            aspect,
+            self.renderer.vertical_scale(),
+            per_edge,
+        )
+    }
+
+    /// Where the panorama direction (`yaw`, `pitch`, radians, as
+    /// [`camera_to_panorama`](crate::projection::camera_to_panorama)
+    /// gives it) appears in an image of width / height `aspect` rendered
+    /// at (`view_yaw`, `view_pitch`) with this pipeline's viewport:
+    /// normalized coordinates (x right, y down; `[0, 1]` is on screen),
+    /// or `None` behind the view. For drawing overlays (detections, a
+    /// frame outline) over a preview.
+    pub fn project_to_view(
+        &self,
+        view_yaw: f32,
+        view_pitch: f32,
+        aspect: f32,
+        yaw: f32,
+        pitch: f32,
+    ) -> Option<(f32, f32)> {
+        let viewport = ResolvedViewport {
+            config: self.viewport.clone(),
+            frame_rotation: self.frame_rotation,
+            position: ViewportPosition {
+                yaw: view_yaw,
+                pitch: view_pitch,
+                fov_degrees: None,
+            },
+        };
+        super::renderer::project_direction(
+            &self.scene,
+            &viewport,
+            aspect,
+            self.renderer.vertical_scale(),
+            yaw,
+            pitch,
+        )
+    }
+
     /// Render a frame to the internal render target without CPU readback.
     ///
     /// Uploads YUV planes and returns the render `CommandBuffer` without

@@ -55,6 +55,7 @@ pub mod detections_cache;
 pub mod hindsight;
 pub mod panners;
 pub mod planner;
+pub mod review;
 mod roi_filter;
 mod static_spots;
 pub mod trackers;
@@ -669,7 +670,7 @@ fn with_crop_tracking(
 /// target's calibration, the best ball path is found, and only the ball
 /// on it is reported.
 fn hindsight_replay(
-    target: &impl reco_core::detect::DetectionTarget,
+    calibration: &reco_core::calibration::MatchCalibration,
     file: detections_cache::CacheFile,
     sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
 ) -> (
@@ -677,14 +678,6 @@ fn hindsight_replay(
     detections_cache::BallSteps,
     Vec<Option<usize>>,
 ) {
-    let base = panorama_map(target);
-    let unsway = reco_core::stabilize::Unsway::from_calibration(target.pipeline().calibration());
-    let map = |f: u64, cam, x, y| {
-        base(cam, x, y).map(|(yaw, pitch)| match sway.and_then(|m| m.get(&f)) {
-            Some(c) => unsway.apply(yaw, pitch, *c),
-            None => (yaw, pitch),
-        })
-    };
     if let Some(m) = sway {
         log::info!(
             "Autocam: saved detections corrected for tripod sway ({} frames of sway)",
@@ -692,7 +685,7 @@ fn hindsight_replay(
         );
     }
     let t0 = std::time::Instant::now();
-    let steps = file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS);
+    let steps = hindsight_replay_steps(calibration, &file, sway);
     let path = hindsight::choose_ball_path(&steps.steps, &hindsight::BallPathConfig::default());
     let on_path = path.iter().filter(|p| p.is_some()).count();
     let cands: usize = steps.steps.iter().map(|s| s.cands.len()).sum();
@@ -711,12 +704,30 @@ fn hindsight_replay(
     (replay, steps, path)
 }
 
+/// The saved detections laid out as hindsight steps in panorama angles,
+/// with the tripod sway (when given) taken out.
+fn hindsight_replay_steps(
+    calibration: &reco_core::calibration::MatchCalibration,
+    file: &detections_cache::CacheFile,
+    sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
+) -> detections_cache::BallSteps {
+    let base = panorama_map(calibration);
+    let unsway = reco_core::stabilize::Unsway::from_calibration(calibration);
+    let map = |f: u64, cam, x, y| {
+        base(cam, x, y).map(|(yaw, pitch)| match sway.and_then(|m| m.get(&f)) {
+            Some(c) => unsway.apply(yaw, pitch, *c),
+            None => (yaw, pitch),
+        })
+    };
+    file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS)
+}
+
 /// Map a camera point (normalized) to panorama (yaw, pitch) radians with
 /// the target's calibration.
 fn panorama_map(
-    target: &impl reco_core::detect::DetectionTarget,
-) -> impl Fn(CameraId, f32, f32) -> Option<(f32, f32)> {
-    let calibration = target.pipeline().calibration().clone();
+    calibration: &reco_core::calibration::MatchCalibration,
+) -> impl Fn(CameraId, f32, f32) -> Option<(f32, f32)> + use<> {
+    let calibration = calibration.clone();
     let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
     let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
         &calibration.layout,
@@ -740,15 +751,13 @@ struct PlanInputs {
 /// goals come from the field mask's ends, the level pitch from the config
 /// or the players' median height against the horizon.
 fn plan_inputs(
-    target: &impl reco_core::detect::DetectionTarget,
+    calibration: &reco_core::calibration::MatchCalibration,
     config: &AutocamConfig,
     planner: &planner::PlannerConfig,
     steps: &detections_cache::BallSteps,
     path: &[Option<usize>],
 ) -> PlanInputs {
-    let level = reco_core::lens::rig_correction::RigLevel::from_calibration(
-        target.pipeline().calibration(),
-    );
+    let level = reco_core::lens::rig_correction::RigLevel::from_calibration(calibration);
     let mut pitches = Vec::new();
     let samples = steps
         .steps
@@ -790,7 +799,7 @@ fn plan_inputs(
             0.0
         }
     };
-    let goals_deg = field_end_yaws(target, config);
+    let goals_deg = field_end_yaws(calibration, config);
     match goals_deg.as_slice() {
         [a, b] => log::info!("Planned camera: field ends (goals) at {a:.0} and {b:.0} deg"),
         _ => log::info!("Planned camera: no field mask, so no goal-ahead framing"),
@@ -805,13 +814,13 @@ fn plan_inputs(
 /// The yaws (degrees) of the field's two ends: the outermost corners of
 /// the first field mask, mapped into the panorama. Empty without a mask.
 fn field_end_yaws(
-    target: &impl reco_core::detect::DetectionTarget,
+    calibration: &reco_core::calibration::MatchCalibration,
     config: &AutocamConfig,
 ) -> Vec<f64> {
     let Some(change) = field_mask_schedule(config).into_iter().next() else {
         return Vec::new();
     };
-    let map = panorama_map(target);
+    let map = panorama_map(calibration);
     let yaws: Vec<f64> = [
         (CameraId::Left, &change.roi.left),
         (CameraId::Right, &change.roi.right),
@@ -964,12 +973,18 @@ pub fn setup_autocam(
                 .as_ref()
                 .filter(|_| config.planned_camera_mode == planner::PlanMode::Full);
             let replay = if let Some(planner) = full_plan {
+                let calibration = target.pipeline().calibration().clone();
                 let (replay, steps, path) =
-                    hindsight_replay(target, file, config.sway_corrections.as_deref());
-                plan = Some(plan_inputs(target, config, planner, &steps, &path));
+                    hindsight_replay(&calibration, file, config.sway_corrections.as_deref());
+                plan = Some(plan_inputs(&calibration, config, planner, &steps, &path));
                 replay
             } else if config.ball_hindsight {
-                hindsight_replay(target, file, config.sway_corrections.as_deref()).0
+                hindsight_replay(
+                    target.pipeline().calibration(),
+                    file,
+                    config.sway_corrections.as_deref(),
+                )
+                .0
             } else {
                 detections_cache::Replay::new(file)
             };
@@ -1214,7 +1229,7 @@ pub fn setup_autocam(
                 if let (Some(planner), planner::PlanMode::Light) =
                     (&config.planned_camera, config.planned_camera_mode)
                 {
-                    let goals = field_end_yaws(target, config);
+                    let goals = field_end_yaws(target.pipeline().calibration(), config);
                     log::info!(
                         "Tracking mode: planned camera, light (re-planned every {:.1} s over \
                          the lookahead; goals {})",

@@ -342,6 +342,14 @@ impl CacheFile {
         out
     }
 
+    /// The saved detections in frame order: the source frame and, per
+    /// camera (left, right), what was saved for it.
+    pub fn frames(&self) -> impl Iterator<Item = (u64, [Option<&[Detection]>; 2])> + '_ {
+        self.frames
+            .iter()
+            .map(|(&f, [l, r])| (f, [l.as_deref(), r.as_deref()]))
+    }
+
     /// Whether every frame from `from` to `to` (source frames, inclusive)
     /// is within a covered range.
     pub fn covers(&self, from: u64, to: u64) -> bool {
