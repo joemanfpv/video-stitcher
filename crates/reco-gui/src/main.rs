@@ -21,6 +21,7 @@ mod cuts;
 mod detections;
 mod edit_file;
 mod export;
+mod export_queue;
 mod field_masks;
 mod game_log;
 mod playback;
@@ -302,6 +303,14 @@ struct AppState {
     export_thread: Option<std::thread::JoinHandle<()>>,
     /// Receives export completion notifications from the worker.
     export_rx: Option<std::sync::mpsc::Receiver<ExportOutcome>>,
+    /// Exports queued to run later (saved with the GUI settings).
+    export_queue: crate::export_queue::ExportQueue,
+    /// The queue is running: each finished export starts the next.
+    queue_running: bool,
+    /// The queued export running now.
+    queue_current: Option<u64>,
+    /// Stop the queue once the running export ends.
+    queue_stop: bool,
     /// Original PlaneLayout values — what auto-calibrate produced. Live
     /// calibration sliders edit relative to this so Reset restores.
     cal_baseline_layout: Option<reco_core::calibration::PlaneLayout>,
@@ -611,6 +620,10 @@ impl AppState {
             export_last_progress_at: Arc::new(Mutex::new(None)),
             export_thread: None,
             export_rx: None,
+            export_queue: crate::export_queue::ExportQueue::load(),
+            queue_running: false,
+            queue_current: None,
+            queue_stop: false,
             cal_baseline_layout: None,
             user_settings: {
                 let mut s = crate::settings::GuiSettings::load();
@@ -3214,6 +3227,7 @@ fn main() -> anyhow::Result<()> {
     let edit_dirty = Rc::clone(&state.borrow().edit.dirty_since);
     register_cut_callbacks(&app, &cuts_rc, &edit_dirty);
     register_scoreboard_callbacks(&app, &state);
+    register_queue_callbacks(&app, &state);
     #[cfg(feature = "autocam")]
     register_review_callbacks(&app, &state);
     let app_weak = app.as_weak();
@@ -4655,7 +4669,7 @@ fn main() -> anyhow::Result<()> {
                 try_init_and_update(&state_ref, &app_weak);
                 app.set_cal_dirty(false);
                 app.set_lens_dirty(false);
-                app.invoke_start_export();
+                start_or_queue_after_cal_choice(&app);
                 return;
             }
             _ => return, // cancel
@@ -4672,7 +4686,7 @@ fn main() -> anyhow::Result<()> {
                 app.set_lens_dirty(false);
                 s.cal_export_ok = true;
                 drop(s);
-                app.invoke_start_export();
+                start_or_queue_after_cal_choice(&app);
             }
             Some((_, Err(e))) => {
                 log::error!("Save calibration: {e}");
@@ -4688,215 +4702,14 @@ fn main() -> anyhow::Result<()> {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        let output_str = app.get_export_output_path().to_string();
-        if output_str.is_empty() {
-            log::warn!("Export: no output path set, ignoring");
-            return;
-        }
-        log::info!("Export requested: output={output_str}");
         let mut s = state_ref.borrow_mut();
         if s.export_thread.is_some() {
             log::warn!("Export already running, ignoring start request");
             return;
         }
-        // Unsaved calibration changes: ask first (export-cal-choice).
-        if !std::mem::take(&mut s.cal_export_ok) {
-            let changes = s.calibration_changes();
-            if !changes.is_empty() {
-                log::info!("Export: calibration has unsaved changes ({}); asking", changes.join(", "));
-                app.set_export_cal_changes(changes.join(", ").into());
-                return;
-            }
+        if let Some(job) = snapshot_export(&mut s, &app, false) {
+            launch_export(&mut s, &app, job);
         }
-        app.set_export_cal_changes("".into());
-        let output_path = PathBuf::from(&output_str);
-        if let Some(parent) = output_path.parent() {
-            if !parent.exists() {
-                log::warn!("Export: output directory does not exist: {}", parent.display());
-                app.set_export_error_text(
-                    format!("Output directory does not exist: {}", parent.display()).into(),
-                );
-                return;
-            }
-            if parent
-                .metadata()
-                .is_ok_and(|m| m.permissions().readonly())
-            {
-                log::warn!(
-                    "Export: output directory has read-only attribute: {} (may be normal on Windows)",
-                    parent.display()
-                );
-            }
-        }
-        let (Some(left_path), Some(right_path), Some(cal)) = (
-            s.left_path.clone(),
-            s.right_path.clone(),
-            s.effective_calibration(),
-        ) else {
-            log::error!("Cannot start export without left/right/calibration");
-            return;
-        };
-        log_export_calibration(&cal, s.calibration_path.as_deref());
-        let left = s
-            .left_input
-            .clone()
-            .unwrap_or(reco_io::stitch_job::InputPath::Single(left_path));
-        let right = s
-            .right_input
-            .clone()
-            .unwrap_or(reco_io::stitch_job::InputPath::Single(right_path));
-
-        // Snapshot all export settings. Slint properties must not be
-        // read from the worker thread — only the UI thread owns them.
-        let output = PathBuf::from(output_str);
-        let width = app.get_export_width() as u32;
-        let height = app.get_export_height() as u32;
-        let codec_str = app.get_export_codec().to_string();
-        let quality_str = app.get_export_quality().to_string();
-        let blend = app.get_blend_width();
-        let seam_match = s.seam_match_config();
-        let image_adjust = s.image_adjust();
-        let vertical_scale = s.vertical_scale();
-        let scoreboard = s
-            .game_log
-            .clone()
-            .filter(|_| s.user_settings.show_scoreboard)
-            .map(|entry| (s.user_settings.scoreboard.sanitized(), entry));
-        let (start_secs, end_secs) = export_range(&app);
-        log::info!(
-            "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
-            if app.get_export_test_range() { " (test range)" } else { "" }
-        );
-        // With cuts, export the start/end window minus the cuts as
-        // keep-segments instead of the plain window.
-        let keep_segments = {
-            let cuts = s.cuts.borrow();
-            if cuts.is_empty() {
-                None
-            } else {
-                Some(cuts.keep_ranges(start_secs, end_secs))
-            }
-        };
-        if let Some(ref segments) = keep_segments {
-            if segments.is_empty() {
-                app.set_export_error_text(
-                    "Nothing to export: the cuts cover the whole range.".into(),
-                );
-                return;
-            }
-            log::info!(
-                "Export keep segments ({} cut(s)): {}",
-                s.cuts.borrow().len(),
-                segments
-                    .iter()
-                    .map(|(a, b)| format!("{a:.2}-{b:.2}s"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-        let autocam = autocam_ui_config(
-            &app,
-            &s.field_masks,
-            &s.not_ball,
-            s.camera_framing,
-            &s.recording_sync,
-        );
-        let replay_enabled = app.get_export_replay_enabled();
-        let events_enabled = app.get_export_events_enabled();
-        let events_path = if events_enabled {
-            Some(output_path.with_extension("events.jsonl"))
-        } else {
-            None
-        };
-
-        // Persist the user's codec / quality / blend choices as the
-        // defaults for next session. Model path is saved in the
-        // on_pick_export_model callback so it sticks even if the user
-        // never actually hits Start. Save is best-effort.
-        s.user_settings.default_codec = codec_str.clone();
-        s.user_settings.default_quality = quality_str.clone();
-        s.user_settings.default_blend_width = blend;
-        s.user_settings.ai_ball_interval = autocam.detection_interval;
-        s.user_settings.ai_player_every = app.get_export_player_every().max(1) as u32;
-        // The slider holds the current mode's ball confidence; the other
-        // mode's is kept aside.
-        if autocam.tracking_mode == "ball" {
-            s.user_settings.ai_ball_mode_confidence = autocam.ball_confidence;
-            s.user_settings.ai_ball_confidence = app.get_export_ball_confidence_field();
-        } else {
-            s.user_settings.ai_ball_confidence = autocam.ball_confidence;
-            s.user_settings.ai_ball_mode_confidence = app.get_export_ball_confidence_ball();
-        }
-        s.user_settings.ai_player_confidence = autocam.player_confidence;
-        s.user_settings.planned = autocam.planned.clone();
-        s.user_settings.last_export = Some(profiles::ExportProfile::capture(
-            &app,
-            profiles::ViewFovs::of(&s.camera_framing),
-        ));
-        s.user_settings.save();
-
-        // Reset cancel flag, start a fresh channel for completion.
-        s.export_interrupted.store(false, Ordering::Relaxed);
-        let interrupted = Arc::clone(&s.export_interrupted);
-        let (tx, rx) = std::sync::mpsc::channel();
-        s.export_rx = Some(rx);
-
-        // Don't seed the timestamp - wait for the first real progress update.
-        // Seeding with now() would trigger "Finalizing" if the first frame
-        // takes > 1.5s (common on slow GPUs or large videos).
-        *s.export_last_progress_at.lock().unwrap() = None;
-        let last_progress_at = Arc::clone(&s.export_last_progress_at);
-
-        // Pause preview playback to avoid GPU contention with the
-        // export pipeline. Preview rendering is also gated by
-        // is_exporting() in vsync_render_tick.
-        s.playback.pause();
-        app.set_playing(false);
-
-        // Release the preview pipeline so its VRAM is free for the export;
-        // rebuilt on completion. run_export uses its own source.
-        log::info!("Releasing preview GPU pipeline to free VRAM for export");
-        s.reset_pipeline();
-
-        app.set_export_error_text("".into());
-        app.set_export_in_progress(true);
-        app.set_export_progress(0.0);
-        app.set_export_frames_done(0);
-        app.set_export_frames_total(0);
-        app.set_export_status_text("Initializing…".into());
-        app.set_export_dialog_open(false);
-
-        let app_weak_bg = app_weak.clone();
-        let output_for_thread = output.clone();
-        let handle = std::thread::spawn(move || {
-            let outcome = crate::export::run_export(
-                left,
-                right,
-                cal,
-                output_for_thread,
-                None, // stream URL (Phase 6 GUI wiring)
-                replay_enabled,
-                events_path,
-                width,
-                height,
-                codec_str,
-                quality_str,
-                blend,
-                seam_match,
-                image_adjust,
-                vertical_scale,
-                scoreboard,
-                start_secs,
-                end_secs,
-                keep_segments,
-                autocam,
-                app_weak_bg,
-                &interrupted,
-                last_progress_at,
-            );
-            let _ = tx.send(outcome);
-        });
-        s.export_thread = Some(handle);
     });
 
     let state_ref = Rc::clone(&state);
@@ -5189,9 +5002,23 @@ fn main() -> anyhow::Result<()> {
                 if let Some(h) = s.export_thread.take() {
                     let _ = h.join();
                 }
+                // A queued export: record how it went.
+                if let Some(id) = s.queue_current.take() {
+                    let status = crate::export_queue::JobStatus::of(&outcome);
+                    log::info!("Export queue: job {id} {}", status.key());
+                    if let Some(j) = s.export_queue.get_mut(id) {
+                        j.status = status;
+                    }
+                    s.export_queue.save();
+                }
+                let queue_goes_on =
+                    s.queue_running && !s.queue_stop && s.export_queue.waiting() > 0;
                 // Rebuild the preview from the in-memory calibration, on any
-                // outcome.
-                if let Some(cal) = s.calibration.clone() {
+                // outcome (not between queued exports: the next one would
+                // release it again).
+                if !queue_goes_on
+                    && let Some(cal) = s.calibration.clone()
+                {
                     match s.init_with_calibration(cal) {
                         Ok(_) => {
                             s.preview_dirty = true;
@@ -5337,6 +5164,11 @@ fn main() -> anyhow::Result<()> {
                                 );
                             }
                         }
+                    }
+                    // A running queue goes on with the next export (or
+                    // finishes).
+                    if s.queue_running {
+                        run_next_queued(&mut s, &app);
                     }
                 }
                 return;
@@ -8229,4 +8061,411 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
             Instant::now() - Duration::from_millis(SEEK_DEBOUNCE_MS),
         ));
     });
+}
+
+/// Check the export window's settings and copy them into an export job
+/// (for Start Export, or for the queue when `for_queue`). On a problem
+/// the export window says what's wrong and nothing is returned; unsaved
+/// calibration changes ask first (`export-cal-changes`), and the answer
+/// starts or queues again.
+fn snapshot_export(
+    s: &mut AppState,
+    app: &RecoApp,
+    for_queue: bool,
+) -> Option<crate::export::ExportJob> {
+    let output_str = app.get_export_output_path().to_string();
+    if output_str.is_empty() {
+        log::warn!("Export: no output path set, ignoring");
+        return None;
+    }
+    log::info!("Export requested: output={output_str}");
+    // Unsaved calibration changes: ask first (export-cal-choice).
+    if !std::mem::take(&mut s.cal_export_ok) {
+        let changes = s.calibration_changes();
+        if !changes.is_empty() {
+            log::info!(
+                "Export: calibration has unsaved changes ({}); asking",
+                changes.join(", ")
+            );
+            app.set_export_cal_changes(changes.join(", ").into());
+            app.set_export_cal_for_queue(for_queue);
+            return None;
+        }
+    }
+    app.set_export_cal_changes("".into());
+    let output_path = PathBuf::from(&output_str);
+    if let Some(parent) = output_path.parent() {
+        if !parent.exists() {
+            log::warn!(
+                "Export: output directory does not exist: {}",
+                parent.display()
+            );
+            app.set_export_error_text(
+                format!("Output directory does not exist: {}", parent.display()).into(),
+            );
+            return None;
+        }
+        if parent.metadata().is_ok_and(|m| m.permissions().readonly()) {
+            log::warn!(
+                "Export: output directory has read-only attribute: {} (may be normal on Windows)",
+                parent.display()
+            );
+        }
+    }
+    let (Some(left_path), Some(right_path), Some(cal)) = (
+        s.left_path.clone(),
+        s.right_path.clone(),
+        s.effective_calibration(),
+    ) else {
+        log::error!("Cannot start export without left/right/calibration");
+        return None;
+    };
+    log_export_calibration(&cal, s.calibration_path.as_deref());
+    let left = s
+        .left_input
+        .clone()
+        .unwrap_or(reco_io::stitch_job::InputPath::Single(left_path));
+    let right = s
+        .right_input
+        .clone()
+        .unwrap_or(reco_io::stitch_job::InputPath::Single(right_path));
+
+    // Snapshot all export settings. Slint properties must not be
+    // read from the worker thread — only the UI thread owns them.
+    let output = PathBuf::from(output_str);
+    let width = app.get_export_width() as u32;
+    let height = app.get_export_height() as u32;
+    let codec_str = app.get_export_codec().to_string();
+    let quality_str = app.get_export_quality().to_string();
+    let blend = app.get_blend_width();
+    let seam_match = s.seam_match_config();
+    let image_adjust = s.image_adjust();
+    let vertical_scale = s.vertical_scale();
+    let scoreboard = s
+        .game_log
+        .clone()
+        .filter(|_| s.user_settings.show_scoreboard)
+        .map(|entry| (s.user_settings.scoreboard.sanitized(), entry));
+    let (start_secs, end_secs) = export_range(app);
+    log::info!(
+        "Export range: start={start_secs:.1}s, end={end_secs:.1}s{}",
+        if app.get_export_test_range() {
+            " (test range)"
+        } else {
+            ""
+        }
+    );
+    // With cuts, export the start/end window minus the cuts as
+    // keep-segments instead of the plain window.
+    let keep_segments = {
+        let cuts = s.cuts.borrow();
+        if cuts.is_empty() {
+            None
+        } else {
+            Some(cuts.keep_ranges(start_secs, end_secs))
+        }
+    };
+    if let Some(ref segments) = keep_segments {
+        if segments.is_empty() {
+            app.set_export_error_text("Nothing to export: the cuts cover the whole range.".into());
+            return None;
+        }
+        log::info!(
+            "Export keep segments ({} cut(s)): {}",
+            s.cuts.borrow().len(),
+            segments
+                .iter()
+                .map(|(a, b)| format!("{a:.2}-{b:.2}s"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let autocam = autocam_ui_config(
+        app,
+        &s.field_masks,
+        &s.not_ball,
+        s.camera_framing,
+        &s.recording_sync,
+    );
+    let replay_enabled = app.get_export_replay_enabled();
+    let events_enabled = app.get_export_events_enabled();
+    let events_path = if events_enabled {
+        Some(output_path.with_extension("events.jsonl"))
+    } else {
+        None
+    };
+
+    // Persist the user's codec / quality / blend choices as the
+    // defaults for next session. Model path is saved in the
+    // on_pick_export_model callback so it sticks even if the user
+    // never actually hits Start. Save is best-effort.
+    s.user_settings.default_codec = codec_str.clone();
+    s.user_settings.default_quality = quality_str.clone();
+    s.user_settings.default_blend_width = blend;
+    s.user_settings.ai_ball_interval = autocam.detection_interval;
+    s.user_settings.ai_player_every = app.get_export_player_every().max(1) as u32;
+    // The slider holds the current mode's ball confidence; the other
+    // mode's is kept aside.
+    if autocam.tracking_mode == "ball" {
+        s.user_settings.ai_ball_mode_confidence = autocam.ball_confidence;
+        s.user_settings.ai_ball_confidence = app.get_export_ball_confidence_field();
+    } else {
+        s.user_settings.ai_ball_confidence = autocam.ball_confidence;
+        s.user_settings.ai_ball_mode_confidence = app.get_export_ball_confidence_ball();
+    }
+    s.user_settings.ai_player_confidence = autocam.player_confidence;
+    s.user_settings.planned = autocam.planned.clone();
+    s.user_settings.last_export = Some(profiles::ExportProfile::capture(
+        app,
+        profiles::ViewFovs::of(&s.camera_framing),
+    ));
+    s.user_settings.save();
+
+    Some(crate::export::ExportJob {
+        left,
+        right,
+        cal,
+        output,
+        replay_enabled,
+        events_path,
+        width,
+        height,
+        codec_str,
+        quality_str,
+        blend,
+        seam_match,
+        image_adjust,
+        vertical_scale,
+        scoreboard,
+        start_secs,
+        end_secs,
+        keep_segments,
+        autocam,
+    })
+}
+
+/// Run an export job on a worker thread; the UI shows its progress and
+/// the frame tick picks up the outcome (`export_rx`).
+fn launch_export(s: &mut AppState, app: &RecoApp, job: crate::export::ExportJob) {
+    // Reset cancel flag, start a fresh channel for completion.
+    s.export_interrupted.store(false, Ordering::Relaxed);
+    let interrupted = Arc::clone(&s.export_interrupted);
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.export_rx = Some(rx);
+
+    // Don't seed the timestamp - wait for the first real progress update.
+    // Seeding with now() would trigger "Finalizing" if the first frame
+    // takes > 1.5s (common on slow GPUs or large videos).
+    *s.export_last_progress_at.lock().unwrap() = None;
+    let last_progress_at = Arc::clone(&s.export_last_progress_at);
+
+    // Pause preview playback to avoid GPU contention with the
+    // export pipeline. Preview rendering is also gated by
+    // is_exporting() in vsync_render_tick.
+    s.playback.pause();
+    app.set_playing(false);
+
+    // Release the preview pipeline so its VRAM is free for the export;
+    // rebuilt on completion. run_export uses its own source.
+    log::info!("Releasing preview GPU pipeline to free VRAM for export");
+    s.reset_pipeline();
+
+    app.set_export_error_text("".into());
+    app.set_export_in_progress(true);
+    app.set_export_progress(0.0);
+    app.set_export_frames_done(0);
+    app.set_export_frames_total(0);
+    app.set_export_status_text("Initializing…".into());
+    app.set_export_dialog_open(false);
+
+    let app_weak_bg = app.as_weak();
+    let handle = std::thread::spawn(move || {
+        let outcome = crate::export::run_export(job, app_weak_bg, &interrupted, last_progress_at);
+        let _ = tx.send(outcome);
+    });
+    s.export_thread = Some(handle);
+}
+
+/// After the unsaved-calibration question: carry on with what was asked,
+/// Start Export or Add to Queue.
+fn start_or_queue_after_cal_choice(app: &RecoApp) {
+    if app.get_export_cal_for_queue() {
+        app.invoke_queue_export();
+    } else {
+        app.invoke_start_export();
+    }
+}
+
+/// Show the queue in the UI: its rows, counts and running state.
+fn sync_queue_ui(s: &AppState, app: &RecoApp) {
+    let rows: Vec<QueueRow> = s
+        .export_queue
+        .jobs
+        .iter()
+        .map(|j| QueueRow {
+            id: j.id as i32,
+            game: j.game().into(),
+            detail: j.detail().into(),
+            status: j.status_text().into(),
+            state: j.status.key().into(),
+            note: j.note.clone().unwrap_or_default().into(),
+        })
+        .collect();
+    app.set_queue_rows(Rc::new(slint::VecModel::from(rows)).into());
+    app.set_queue_count(s.export_queue.jobs.len() as i32);
+    app.set_queue_waiting(s.export_queue.waiting() as i32);
+    app.set_queue_running(s.queue_running);
+    app.set_queue_stopping(s.queue_stop);
+}
+
+/// Start the next waiting export of a running queue, or finish the queue
+/// when none is left (or it was stopped).
+fn run_next_queued(s: &mut AppState, app: &RecoApp) {
+    let next = if s.queue_stop {
+        None
+    } else {
+        s.export_queue
+            .next_waiting()
+            .map(|j| (j.id, j.job.clone(), j.game()))
+    };
+    let Some((id, job, game)) = next else {
+        let stopped = std::mem::take(&mut s.queue_stop);
+        s.queue_running = false;
+        s.queue_current = None;
+        app.set_queue_label("".into());
+        let summary = s.export_queue.summary();
+        let title = if stopped {
+            "Export queue stopped"
+        } else {
+            "Export queue finished"
+        };
+        log::info!("{title}: {summary}");
+        app.set_status_text(format!("{title}: {summary}").into());
+        s.toasts
+            .push_with_ttl(Severity::Info, title, summary, Duration::from_secs(30));
+        crate::toast::sync_to_ui(&s.toasts, app);
+        sync_queue_ui(s, app);
+        return;
+    };
+    let (pos, count) = s.export_queue.position(id);
+    log::info!("Export queue: starting {game} ({pos} of {count})");
+    if let Some(j) = s.export_queue.get_mut(id) {
+        j.status = crate::export_queue::JobStatus::Running;
+    }
+    s.export_queue.save();
+    s.queue_current = Some(id);
+    app.set_queue_label(format!("{game} ({pos} of {count}) - ").into());
+    sync_queue_ui(s, app);
+    launch_export(s, app, job);
+}
+
+/// The export queue's callbacks: add, remove, clear, start and stop.
+fn register_queue_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_queue_export(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(job) = snapshot_export(&mut s, &app, true) else {
+            return;
+        };
+        let note = None;
+        let game = crate::export_queue::QueuedExport {
+            id: 0,
+            job: job.clone(),
+            status: crate::export_queue::JobStatus::Waiting,
+            note: None,
+        }
+        .game();
+        match s.export_queue.push(job, note) {
+            Ok(_) => {
+                s.export_queue.save();
+                log::info!("Export queued: {game}");
+                app.set_export_error_text("".into());
+                app.set_export_dialog_open(false);
+                let waiting = s.export_queue.waiting();
+                app.set_status_text(
+                    format!(
+                        "Queued {game} ({waiting} waiting). Open the next game, or start the queue."
+                    )
+                    .into(),
+                );
+                sync_queue_ui(&s, &app);
+            }
+            Err(e) => app.set_export_error_text(e.into()),
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_queue_remove(move |id| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        if s.export_queue.remove(id as u64) {
+            s.export_queue.save();
+        }
+        sync_queue_ui(&s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_queue_clear_finished(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        s.export_queue.clear_finished();
+        s.export_queue.save();
+        sync_queue_ui(&s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_queue_start(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        if s.export_thread.is_some() || s.queue_running {
+            log::warn!("Export queue: an export is already running");
+            return;
+        }
+        if s.export_queue.waiting() == 0 {
+            return;
+        }
+        s.queue_running = true;
+        s.queue_stop = false;
+        app.set_queue_dialog_open(false);
+        run_next_queued(&mut s, &app);
+    });
+
+    // Stop: cancel the running export and run no more. Skip: cancel the
+    // running export and go on with the next.
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_queue_cancel(move |stop| {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        if !s.queue_running {
+            return;
+        }
+        log::info!(
+            "Export queue: {}",
+            if stop { "stop" } else { "skip this export" }
+        );
+        if stop {
+            s.queue_stop = true;
+        }
+        s.export_interrupted.store(true, Ordering::Relaxed);
+        sync_queue_ui(&s, &app);
+    });
+
+    let s = state.borrow();
+    sync_queue_ui(&s, app);
 }

@@ -121,7 +121,7 @@ enum CalibrationSource {
 }
 
 /// Input video file path(s), supporting chained/segmented recordings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum InputPath {
     /// A single video file.
     Single(PathBuf),

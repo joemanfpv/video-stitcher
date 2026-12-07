@@ -48,7 +48,7 @@ const MIN_CHROMA: f32 = 0.01;
 const SMOOTH_ROWS: usize = 2;
 
 /// Seam color matching settings.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SeamMatchConfig {
     /// How far from the seam, in degrees of yaw, the correction reaches
     /// before it has faded out. Must be positive and finite.

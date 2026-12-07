@@ -16,7 +16,7 @@
 /// Brightness, contrast and saturation for the whole stitched picture.
 ///
 /// [`ImageAdjust::NEUTRAL`] leaves the picture untouched.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ImageAdjust {
     /// Added to luma, in full-scale units: `0.0` = unchanged, `0.1` =
     /// 10% of full white brighter. Valid range `-0.5..=0.5`.

@@ -624,6 +624,18 @@ component SectionHeader inherits Rectangle {
 // wrapping ceremony. `id` is an opaque Rust-side counter used as the
 // dismissal handle; UI code doesn't interpret it.
 // One recording's camera sync in the Auto sync list.
+/// One export in the export queue.
+export struct QueueRow {
+    id: int,
+    game: string,
+    detail: string,
+    status: string,
+    /// waiting, running, done, failed or cancelled.
+    state: string,
+    /// A warning from when it was queued, or empty.
+    note: string,
+}
+
 export struct GameLogRow {
     text: string,
     warn: bool,
@@ -1223,6 +1235,7 @@ export component RecoApp inherits Window {
     in-out property <bool> export-save-detections: true;
     in-out property <bool> export-rerun-ai: false;
     in-out property <string> export-detections-status: "";
+    /// The status warns: the export will set saved detections aside.
     callback refresh-detections-status();
     changed export-save-detections => { root.refresh-detections-status(); }
     changed export-rerun-ai => { root.refresh-detections-status(); }
@@ -1291,6 +1304,24 @@ export component RecoApp inherits Window {
 
     // Keyboard shortcut help modal.
     in-out property <bool> shortcuts-dialog-open: false;
+    // ── Export queue ──
+    in-out property <bool> queue-dialog-open: false;
+    in property <[QueueRow]> queue-rows;
+    in property <int> queue-count: 0;
+    in property <int> queue-waiting: 0;
+    in property <bool> queue-running: false;
+    in property <bool> queue-stopping: false;
+    /// "REC-0012 (3 of 6) - " while a queued export runs.
+    in property <string> queue-label: "";
+    /// The unsaved-calibration question came from Add to Queue.
+    in-out property <bool> export-cal-for-queue: false;
+    callback queue-export();
+    callback queue-remove(int);
+    callback queue-clear-finished();
+    callback queue-start();
+    /// Cancel the running queued export: true stops the queue, false
+    /// skips to the next export.
+    callback queue-cancel(bool);
 
     // Preferences dialog state.
     in-out property <bool> prefs-dialog-open: false;
@@ -1737,6 +1768,11 @@ export component RecoApp inherits Window {
 
                 Button { text: "?"; clicked => { root.shortcuts-dialog-open = true; } }
                 Button { text: "⚙"; clicked => { root.open-prefs-dialog(); } }
+
+                if root.queue-count > 0: Button {
+                    text: root.queue-running ? "Queue (running)" : "Queue (" + root.queue-waiting + ")";
+                    clicked => { root.queue-dialog-open = true; }
+                }
 
                 Button {
                     text: "Export…";
@@ -3444,7 +3480,7 @@ export component RecoApp inherits Window {
                 }
 
                 if root.export-in-progress: Text {
-                    text: "Exporting: " + root.export-status-text;
+                    text: "Exporting: " + root.queue-label + root.export-status-text;
                     color: #8f8;
                     font-size: 11px;
                     vertical-alignment: center;
@@ -3457,9 +3493,20 @@ export component RecoApp inherits Window {
                     horizontal-stretch: 1;
                 }
 
-                if root.export-in-progress: Button {
+                if root.export-in-progress && !root.queue-running: Button {
                     text: "Cancel";
                     clicked => { root.cancel-export(); }
+                }
+
+                if root.export-in-progress && root.queue-running && !root.queue-stopping: Button {
+                    text: "Skip this game";
+                    clicked => { root.queue-cancel(false); }
+                }
+
+                if root.export-in-progress && root.queue-running: Button {
+                    text: root.queue-stopping ? "Stopping…" : "Stop queue";
+                    enabled: !root.queue-stopping;
+                    clicked => { root.queue-cancel(true); }
                 }
 
                 if !root.export-in-progress && root.last-output-path != "": Button {
@@ -3823,6 +3870,123 @@ export component RecoApp inherits Window {
         }
 
         // ── Keyboard shortcuts dialog (modal) ──
+        // ── Export queue (modal) ──
+        if root.queue-dialog-open: Rectangle {
+            background: root.bg-scrim;
+            TouchArea { clicked => { root.queue-dialog-open = false; } }
+
+            Rectangle {
+                width: min(parent.width - 60px, 760px);
+                height: min(parent.height - 60px, 560px);
+                background: root.bg-surface;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: root.border-mid;
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Export queue";
+                        color: root.text-heading;
+                        font-size: 16px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: "Exports run one after another. Add a game with Add to Queue in the Export window, then open the next game.";
+                        color: #888;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    Rectangle { height: 1px; background: root.border-subtle; }
+
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 6px;
+                            for row in root.queue-rows: Rectangle {
+                                background: row.state == "running" ? #1d2a1d : #ffffff08;
+                                border-radius: 6px;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: row.game;
+                                            color: root.text-heading;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: row.detail;
+                                            color: #999;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                        if row.note != "" && row.state == "waiting": Text {
+                                            text: row.note;
+                                            color: #f0b050;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: row.status;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                            color: row.state == "done" ? #7c7
+                                                : row.state == "failed" ? #e06060
+                                                : row.state == "running" ? #8f8
+                                                : row.state == "cancelled" ? #c9a040
+                                                : #aaa;
+                                        }
+                                    }
+                                    Button {
+                                        text: "Remove";
+                                        enabled: row.state != "running";
+                                        clicked => { root.queue-remove(row.id); }
+                                    }
+                                }
+                            }
+                            if root.queue-count == 0: Text {
+                                text: "The queue is empty.";
+                                color: #777;
+                                font-size: 12px;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Clear finished";
+                            enabled: root.queue-count > root.queue-waiting + (root.queue-running ? 1 : 0);
+                            clicked => { root.queue-clear-finished(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        if root.queue-running: Button {
+                            text: root.queue-stopping ? "Stopping…" : "Stop queue";
+                            enabled: !root.queue-stopping;
+                            clicked => { root.queue-cancel(true); }
+                        }
+                        Button {
+                            text: "Close";
+                            clicked => { root.queue-dialog-open = false; }
+                        }
+                        if !root.queue-running: Button {
+                            text: root.queue-waiting == 1 ? "Start queue (1 export)" : "Start queue (" + root.queue-waiting + " exports)";
+                            primary: true;
+                            enabled: root.queue-waiting > 0 && !root.export-in-progress;
+                            clicked => { root.queue-start(); }
+                        }
+                    }
+                }
+            }
+        }
+
         if root.shortcuts-dialog-open: Rectangle {
             background: root.bg-scrim;
             TouchArea {
@@ -5142,9 +5306,9 @@ export component RecoApp inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Button { text: "Save and export"; primary: true; clicked => { root.export-cal-choice("save"); } }
-                            Button { text: "Save as new file and export"; clicked => { root.export-cal-choice("save_as"); } }
-                            Button { text: "Revert to saved and export"; clicked => { root.export-cal-choice("revert"); } }
+                            Button { text: root.export-cal-for-queue ? "Save and queue" : "Save and export"; primary: true; clicked => { root.export-cal-choice("save"); } }
+                            Button { text: root.export-cal-for-queue ? "Save as new file and queue" : "Save as new file and export"; clicked => { root.export-cal-choice("save_as"); } }
+                            Button { text: root.export-cal-for-queue ? "Revert to saved and queue" : "Revert to saved and export"; clicked => { root.export-cal-choice("revert"); } }
                             Button { text: "Cancel"; clicked => { root.export-cal-choice("cancel"); } }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -5169,6 +5333,13 @@ export component RecoApp inherits Window {
                     Button {
                         text: "Cancel";
                         clicked => { root.export-dialog-open = false; root.export-error-text = ""; }
+                    }
+
+                    Button {
+                        text: "Add to Queue";
+                        enabled: root.export-output-path != ""
+                            && !(root.export-autocam-enabled && root.export-model-path == "");
+                        clicked => { root.queue-export(); }
                     }
 
                     Button {

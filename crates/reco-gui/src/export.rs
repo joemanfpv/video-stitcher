@@ -168,7 +168,7 @@ impl PlannedUi {
 /// fields are only snapshotted and never read, so dead-code is allowed for
 /// that configuration alone.
 #[cfg_attr(not(feature = "autocam"), allow(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutocamUiConfig {
     /// Master toggle for the AI tracking pipeline.
     pub enabled: bool,
@@ -236,6 +236,42 @@ pub struct AutocamUiConfig {
 }
 
 impl AutocamUiConfig {
+    /// AI off, everything else at plain values (tests).
+    #[cfg(test)]
+    pub fn test_default() -> Self {
+        Self {
+            enabled: false,
+            model_path: String::new(),
+            tracking_mode: "field".into(),
+            detection_interval: 1,
+            player_model_path: String::new(),
+            ball_crop_model_path: String::new(),
+            player_interval: 1,
+            ball_confidence: 0.3,
+            player_confidence: 0.3,
+            field_masks: Vec::new(),
+            not_ball: Vec::new(),
+            lookahead_secs: 0.0,
+            preset: String::new(),
+            framing: "action".into(),
+            lock_pitch: false,
+            cluster_mode: "density".into(),
+            cluster_bandwidth_rad: 0.1,
+            dead_zone_rad: 0.0,
+            ball_weight: 0.5,
+            ball_reach_rad: 0.3,
+            max_pan_speed_rad_per_sec: 0.5,
+            fov_tight: 40.0,
+            fov_wide: 80.0,
+            fov_default: 60.0,
+            save_detections: false,
+            rerun_ai: false,
+            planned: PlannedUi::default(),
+            camera_framing: CameraFraming::default(),
+            sync_changes: Vec::new(),
+        }
+    }
+
     /// The planned camera mode in effect: only with field tracking and a
     /// model; `None` for the standard camera.
     #[cfg(feature = "autocam")]
@@ -432,43 +468,89 @@ struct ExportParams<'a> {
     last_progress_at: Arc<Mutex<Option<Instant>>>,
 }
 
-/// Run an export on the worker thread (one or two passes, see the module
-/// docs).
-#[allow(clippy::too_many_arguments)]
-pub fn run_export(
-    left: reco_io::stitch_job::InputPath,
-    right: reco_io::stitch_job::InputPath,
-    cal: MatchCalibration,
-    output: PathBuf,
-    stream_url: Option<String>,
-    replay_enabled: bool,
-    events_path: Option<PathBuf>,
-    width: u32,
-    height: u32,
-    codec_str: String,
-    quality_str: String,
-    blend: f32,
-    seam_match: Option<reco_core::render::seam_match::SeamMatchConfig>,
-    image_adjust: reco_core::render::image_adjust::ImageAdjust,
-    vertical_scale: f32,
-    scoreboard: Option<(
+/// One export's settings, copied from the window when it is started or
+/// queued: everything [`run_export`] needs, so a queued export runs as it
+/// was set up even after the window moves on to another match.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportJob {
+    /// Left camera input.
+    pub left: reco_io::stitch_job::InputPath,
+    /// Right camera input.
+    pub right: reco_io::stitch_job::InputPath,
+    /// The calibration as shown in the preview.
+    pub cal: MatchCalibration,
+    /// Output video file.
+    pub output: PathBuf,
+    /// Write instant-replay clips.
+    pub replay_enabled: bool,
+    /// Event log file, when enabled.
+    pub events_path: Option<PathBuf>,
+    /// Output width, pixels.
+    pub width: u32,
+    /// Output height, pixels.
+    pub height: u32,
+    /// Codec name as the export panel shows it.
+    pub codec_str: String,
+    /// Quality name as the export panel shows it.
+    pub quality_str: String,
+    /// Seam blend width.
+    pub blend: f32,
+    /// Seam color matching, when on.
+    pub seam_match: Option<reco_core::render::seam_match::SeamMatchConfig>,
+    /// Brightness, contrast and saturation.
+    pub image_adjust: reco_core::render::image_adjust::ImageAdjust,
+    /// Picture height correction.
+    pub vertical_scale: f32,
+    /// Scoreboard overlay style and game log, when shown.
+    pub scoreboard: Option<(
         crate::scoreboard::ScoreboardStyle,
         crate::game_log::GameLogEntry,
     )>,
-    start_secs: f32,
-    end_secs: f32,
-    keep_segments: Option<Vec<(f32, f32)>>,
-    autocam: AutocamUiConfig,
+    /// Export window start, source seconds.
+    pub start_secs: f32,
+    /// Export window end, source seconds.
+    pub end_secs: f32,
+    /// The window minus the cuts, when there are cuts.
+    pub keep_segments: Option<Vec<(f32, f32)>>,
+    /// AI camera settings.
+    pub autocam: AutocamUiConfig,
+}
+
+/// Run an export on the worker thread (one or two passes, see the module
+/// docs).
+pub fn run_export(
+    job: ExportJob,
     app_weak: slint::Weak<RecoApp>,
     interrupted: &AtomicBool,
     last_progress_at: Arc<Mutex<Option<Instant>>>,
 ) -> ExportOutcome {
+    let ExportJob {
+        left,
+        right,
+        cal,
+        output,
+        replay_enabled,
+        events_path,
+        width,
+        height,
+        codec_str,
+        quality_str,
+        blend,
+        seam_match,
+        image_adjust,
+        vertical_scale,
+        scoreboard,
+        start_secs,
+        end_secs,
+        keep_segments,
+        autocam,
+    } = job;
     let params = ExportParams {
         left,
         right,
         cal,
         output,
-        stream_url,
+        stream_url: None, // stream URL (Phase 6 GUI wiring)
         replay_enabled,
         events_path,
         width,
