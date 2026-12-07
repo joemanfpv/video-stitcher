@@ -192,6 +192,28 @@ pub struct EditFile {
     /// [`reco_autocam::hindsight::NotBallMark`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_ball: Vec<NotBallEntry>,
+    /// Camera review moments checked and found right (see
+    /// [`CheckedMoment`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_moments: Vec<CheckedMoment>,
+}
+
+/// A camera review moment (the camera away from most players) checked
+/// and found right: its source time span, seconds. A moment found again
+/// after the plan changes counts as checked when it overlaps this span.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CheckedMoment {
+    /// Start, seconds.
+    pub start: f64,
+    /// End, seconds.
+    pub end: f64,
+}
+
+impl CheckedMoment {
+    /// Whether the span `start..=end` overlaps this one.
+    pub fn covers(&self, start: f64, end: f64) -> bool {
+        start <= self.end && end >= self.start
+    }
 }
 
 /// A "not the ball" mark as saved: a saved ball detection's source time,
@@ -671,6 +693,10 @@ mod tests {
                 camera: "right".into(),
                 x: 0.25,
                 y: 0.75,
+            }],
+            checked_moments: vec![CheckedMoment {
+                start: 30.0,
+                end: 34.5,
             }],
             duration_secs: 100.0,
             start_secs: 5.0,

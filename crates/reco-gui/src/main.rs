@@ -363,6 +363,9 @@ struct AppState {
     /// Ball detections marked "not the ball" in this match (saved in its
     /// edit file).
     not_ball: Vec<edit_file::NotBallEntry>,
+    /// Camera review moments checked and found right in this match
+    /// (saved in its edit file).
+    checked_moments: Vec<edit_file::CheckedMoment>,
     /// The planned camera's framing for the loaded match (saved in the
     /// edit file), set with the preview's "use this view as" buttons.
     camera_framing: edit_file::CameraFraming,
@@ -647,6 +650,7 @@ impl AppState {
             pending_reload: None,
             field_masks: Vec::new(),
             not_ball: Vec::new(),
+            checked_moments: Vec::new(),
             camera_framing: edit_file::CameraFraming::default(),
             image_adjust: ImageAdjust::NEUTRAL,
             recording_sync: Vec::new(),
@@ -5812,6 +5816,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
             .collect(),
         field_masks: s.field_masks.clone(),
         not_ball: s.not_ball.clone(),
+        checked_moments: s.checked_moments.clone(),
         // Only the tilt is the match's; the views are export settings.
         camera_framing: edit_file::CameraFraming {
             pitch_deg: s.camera_framing.pitch_deg,
@@ -5916,6 +5921,7 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
     s.field_masks
         .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     s.not_ball = file.not_ball.clone();
+    s.checked_moments = file.checked_moments.clone();
     sync_field_masks(s, app);
     // Views saved with a match before they moved to the export settings
     // seed the settings when none are set yet.
@@ -6725,6 +6731,7 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     // Masks and framing belong to the old footage too.
                     s.field_masks.clear();
                     s.not_ball.clear();
+                    s.checked_moments.clear();
                     sync_field_masks(&mut s, &app);
                     // The tilt was the old footage's; the views stay.
                     s.camera_framing.pitch_deg = None;
@@ -7769,9 +7776,99 @@ fn sync_review_overlay(s: &mut AppState, app: &RecoApp) {
     app.set_review_tl_ball(tl.ball.into());
     app.set_review_tl_players(tl.players.into());
     app.set_review_tl_lost(tl.lost.into());
+    app.set_review_tl_away(tl.away.into());
     app.set_review_tl_from(format_clock(tl.from.max(0.0)).into());
     app.set_review_tl_to(format_clock(tl.to).into());
     s.review_boxes = ov.boxes;
+    sync_review_moment_text(s, app, secs);
+}
+
+/// Whether a review moment was checked and found right.
+#[cfg(feature = "autocam")]
+fn moment_checked(s: &AppState, m: &reco_autocam::review::OffPlay) -> bool {
+    s.checked_moments
+        .iter()
+        .any(|c| c.covers(m.start_secs, m.end_secs))
+}
+
+/// The review bar's line on the moment at `secs` (camera away from most
+/// players), or how many there are to check.
+#[cfg(feature = "autocam")]
+fn sync_review_moment_text(s: &AppState, app: &RecoApp, secs: f64) {
+    let Some(data) = s.review.as_ref() else {
+        return;
+    };
+    let ms = &data.moments;
+    let left = ms.iter().filter(|m| !moment_checked(s, m)).count();
+    let here = review::moment_at(ms, secs);
+    let text = match here {
+        Some(i) => format!(
+            "Moment {} of {} at {}: {}.",
+            i + 1,
+            ms.len(),
+            format_clock(ms[i].start_secs),
+            review::describe_moment(&ms[i])
+        ),
+        None if ms.is_empty() => {
+            "No moments found where the camera left most of the players.".to_string()
+        }
+        None => {
+            let checked = ms.len() - left;
+            format!(
+                "{left} moment{} to check where the camera left most of the players{}.",
+                if left == 1 { "" } else { "s" },
+                if checked > 0 {
+                    format!(" ({checked} looked right)")
+                } else {
+                    String::new()
+                }
+            )
+        }
+    };
+    let on = here.is_some();
+    let checked = here.is_some_and(|i| moment_checked(s, &ms[i]));
+    if app.get_review_moment_text() != text.as_str() {
+        app.set_review_moment_text(text.into());
+    }
+    app.set_review_moment_on(on);
+    app.set_review_moment_checked(checked);
+    app.set_review_moments_left(left as i32);
+}
+
+/// Put the review's moments on the main timeline (orange; checked ones
+/// green), or clear them when there is no review.
+#[cfg(feature = "autocam")]
+fn sync_review_moments(s: &AppState, app: &RecoApp) {
+    let spans: Vec<MomentSpan> = s
+        .review
+        .as_ref()
+        .map(|d| {
+            d.moments
+                .iter()
+                .map(|m| MomentSpan {
+                    start: m.start_secs as f32,
+                    end: m.end_secs as f32,
+                    checked: moment_checked(s, m),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    app.set_review_moment_spans(slint::ModelRc::new(slint::VecModel::from(spans)));
+}
+
+/// Seek the preview to `secs` (on the next timer tick).
+fn seek_to_secs(s: &mut AppState, secs: f64) {
+    let fps = s.playback.fps();
+    let total = s.playback.total_frames().unwrap_or(0);
+    if fps <= 0.0 || total == 0 {
+        return;
+    }
+    let fraction = ((secs.max(0.0) * fps) / total as f64).clamp(0.0, 1.0) as f32;
+    // Backdated so the timer seeks on its next tick.
+    s.pending_seek = Some((
+        fraction,
+        Instant::now() - Duration::from_millis(SEEK_DEBOUNCE_MS),
+    ));
 }
 
 /// Leave the review: forget it and put the view back.
@@ -7799,6 +7896,7 @@ fn close_review(s: &mut AppState, app: &RecoApp) {
     app.set_review_camera_view(false);
     app.set_review_tip("".into());
     app.set_review_boxes(slint::ModelRc::default());
+    sync_review_moments(s, app);
 }
 
 /// Build the review on a worker thread from the current settings (the
@@ -7919,9 +8017,14 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         };
         app.set_review_status(status.into());
         app.set_review_mark_count(s.not_ball.len() as i32);
+        log::info!(
+            "Camera review: {} moments with the camera away from most players",
+            data.moments.len()
+        );
         // Rebuilt after a correction: keep the view as it is.
         if s.review.is_some() {
             s.review = Some(data);
+            sync_review_moments(&s, &app);
             sync_review_overlay(&mut s, &app);
             return;
         }
@@ -7935,6 +8038,7 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         }
         s.use_constrained_look = false;
         s.review = Some(data);
+        sync_review_moments(&s, &app);
         s.review_camera_view = false;
         app.set_review_camera_view(false);
         app.set_review_mode(true);
@@ -8051,17 +8155,68 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
     app.on_review_seek(move |f| {
         let mut s = state_ref.borrow_mut();
         let secs = playhead_secs(&s) + (f64::from(f) - 0.5) * 2.0 * review::TIMELINE_HALF_SECS;
-        let fps = s.playback.fps();
-        let total = s.playback.total_frames().unwrap_or(0);
-        if fps <= 0.0 || total == 0 {
+        seek_to_secs(&mut s, secs);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_moment_jump(move |forward| {
+        let Some(app) = app_weak.upgrade() else {
             return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let secs = playhead_secs(&s);
+        let Some(data) = s.review.as_ref() else {
+            return;
+        };
+        let target = review::step_moment(&data.moments, secs, forward, |m| moment_checked(&s, m))
+            .map(|i| data.moments[i].start_secs - review::MOMENT_LEAD_SECS);
+        match target {
+            Some(t) => seek_to_secs(&mut s, t),
+            None => app.set_status_text(
+                if forward {
+                    "No more moments to check after this one."
+                } else {
+                    "No moments to check before this one."
+                }
+                .into(),
+            ),
         }
-        let fraction = ((secs.max(0.0) * fps) / total as f64).clamp(0.0, 1.0) as f32;
-        // Backdated so the timer seeks on its next tick.
-        s.pending_seek = Some((
-            fraction,
-            Instant::now() - Duration::from_millis(SEEK_DEBOUNCE_MS),
-        ));
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_moment_looks_right(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let secs = playhead_secs(&s);
+        let Some(m) = s
+            .review
+            .as_ref()
+            .and_then(|d| review::moment_at(&d.moments, secs).map(|i| d.moments[i].clone()))
+        else {
+            return;
+        };
+        let before = s.checked_moments.len();
+        s.checked_moments
+            .retain(|c| !c.covers(m.start_secs, m.end_secs));
+        if s.checked_moments.len() == before {
+            s.checked_moments.push(edit_file::CheckedMoment {
+                start: m.start_secs,
+                end: m.end_secs,
+            });
+            log::info!("Camera review: moment at {:.1}s looks right", m.start_secs);
+        } else {
+            log::info!(
+                "Camera review: moment at {:.1}s back to check",
+                m.start_secs
+            );
+        }
+        s.edit.dirty_since.set(Some(Instant::now()));
+        sync_review_moments(&s, &app);
+        sync_review_moment_text(&s, &app, secs);
     });
 }
 

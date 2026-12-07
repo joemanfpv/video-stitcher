@@ -25,6 +25,14 @@ export struct CutRange {
     end: float,
 }
 
+/// A camera review moment to check (the camera away from most players),
+/// in seconds; `checked` once it was found right.
+export struct MomentSpan {
+    start: float,
+    end: float,
+    checked: bool,
+}
+
 /// Small flat text button for the zoom controls. `tip` is shown in a
 /// tooltip above the button after a short hover (also when disabled, so
 /// the user can find out what a greyed-out button is for).
@@ -167,6 +175,8 @@ export component Timeline inherits Rectangle {
     in property <int> active-mask: -1;
     /// Right-click on a flag: remove that mask.
     callback mask-remove(int);
+    /// Camera review moments to check (orange; checked ones green).
+    in property <[MomentSpan]> moments;
 
     // ── View state ──
     // Raw values; `vs` / `vspan` are the clamped values everything uses.
@@ -455,6 +465,11 @@ export component Timeline inherits Rectangle {
                     width: 1px;
                     background: #5aa0ff;
                 }
+                for m in root.moments: Rectangle {
+                    x: m.start / max(0.001, root.duration-secs) * parent.width;
+                    width: max(2px, (m.end - m.start) / max(0.001, root.duration-secs) * parent.width);
+                    background: m.checked ? #50b05090 : #ff9020;
+                }
                 if root.zoomed: Rectangle {
                     x: root.vs / root.duration-secs * parent.width;
                     width: max(4px, root.vspan / root.duration-secs * parent.width);
@@ -530,6 +545,17 @@ export component Timeline inherits Rectangle {
                     x: clamp(root.x-of(root.out-secs), 0px, track.width);
                     width: track.width - self.x;
                     background: #000000a0;
+                }
+
+                // Camera review moments to check: an orange band under
+                // the ruler (green once checked).
+                for m in root.moments: Rectangle {
+                    x: root.x-of(m.start) - 1px;
+                    width: max(3px, root.x-of(m.end) - root.x-of(m.start) + 2px);
+                    y: 8px;
+                    height: 8px;
+                    border-radius: 2px;
+                    background: m.checked ? #50b05080 : #ff9020d0;
                 }
 
                 // Cuts (dropped from the export)

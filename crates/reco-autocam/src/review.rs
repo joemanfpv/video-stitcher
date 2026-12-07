@@ -197,6 +197,155 @@ impl Review {
     pub fn span(&self) -> Option<(f64, f64)> {
         Some((self.steps.first()?.secs, self.steps.last()?.secs))
     }
+
+    /// The stretches when the planned camera left most players out of
+    /// its frame (see [`off_play_moments`]); none without a plan.
+    pub fn off_play(&self, cfg: &OffPlayConfig) -> Vec<OffPlay> {
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let aspect = self.scene.aspect;
+        off_play_moments(
+            &self.samples,
+            |secs| {
+                let (yaw, fov) = plan.at(secs)?;
+                let half = crate::planner::half_width_from_fov(fov, aspect);
+                Some((yaw - half, yaw + half))
+            },
+            cfg,
+        )
+    }
+}
+
+/// When the camera counts as away from the play, for
+/// [`off_play_moments`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OffPlayConfig {
+    /// Moments with fewer players detected are not judged (a break, a
+    /// sparse detection).
+    pub min_players: usize,
+    /// A moment is away from the play when the share of players inside
+    /// the frame is below this (0..1).
+    pub max_share_in_view: f64,
+    /// Away moments this close (seconds) join into one stretch.
+    pub join_secs: f64,
+    /// Stretches shorter than this (seconds) are left out: a quick pan
+    /// across is not a mistake.
+    pub min_secs: f64,
+}
+
+impl Default for OffPlayConfig {
+    fn default() -> Self {
+        Self {
+            min_players: 6,
+            max_share_in_view: 0.5,
+            join_secs: 2.0,
+            min_secs: 1.0,
+        }
+    }
+}
+
+/// A stretch when the planned camera left most players out of its frame:
+/// worth checking, it is where a wrong ball (a bald head, a spare ball on
+/// the sideline) pulls the camera away.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffPlay {
+    /// First away moment, source seconds.
+    pub start_secs: f64,
+    /// Last away moment, source seconds.
+    pub end_secs: f64,
+    /// The moment with the fewest players in view.
+    pub worst_secs: f64,
+    /// Players in view then.
+    pub in_view: usize,
+    /// Players detected then.
+    pub players: usize,
+    /// The furthest the followed ball got from the middle of the players
+    /// during the stretch, degrees; `None` when no ball was followed.
+    pub ball_from_players_deg: Option<f64>,
+}
+
+impl OffPlay {
+    /// How long it lasted, seconds.
+    pub fn secs(&self) -> f64 {
+        self.end_secs - self.start_secs
+    }
+}
+
+/// The stretches of `samples` when the frame (`frame_at(secs)`: its
+/// leftmost and rightmost yaw, degrees, in the samples' yaw) held fewer
+/// than [`OffPlayConfig::max_share_in_view`] of the players detected, in
+/// time order.
+pub fn off_play_moments(
+    samples: &[PlanSample],
+    frame_at: impl Fn(f64) -> Option<(f64, f64)>,
+    cfg: &OffPlayConfig,
+) -> Vec<OffPlay> {
+    let mut out = Vec::new();
+    let mut run: Option<(OffPlay, f64)> = None;
+    let close = |run: Option<(OffPlay, f64)>, out: &mut Vec<OffPlay>| {
+        if let Some((m, _)) = run
+            && m.secs() >= cfg.min_secs
+        {
+            out.push(m);
+        }
+    };
+    for s in samples {
+        let Some(players) = s.players_yaw_deg.as_ref() else {
+            continue;
+        };
+        if players.len() < cfg.min_players.max(1) {
+            continue;
+        }
+        let Some((lo, hi)) = frame_at(s.secs) else {
+            continue;
+        };
+        let in_view = players.iter().filter(|&&y| y >= lo && y <= hi).count();
+        let share = in_view as f64 / players.len() as f64;
+        if share >= cfg.max_share_in_view {
+            continue;
+        }
+        let ball_from_players_deg = s.ball_yaw_deg.map(|b| (b - median(players)).abs());
+        let here = OffPlay {
+            start_secs: s.secs,
+            end_secs: s.secs,
+            worst_secs: s.secs,
+            in_view,
+            players: players.len(),
+            ball_from_players_deg,
+        };
+        match run.as_mut() {
+            Some((m, worst)) if s.secs - m.end_secs <= cfg.join_secs => {
+                m.end_secs = s.secs;
+                m.ball_from_players_deg = match (m.ball_from_players_deg, ball_from_players_deg) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if share < *worst {
+                    *worst = share;
+                    m.worst_secs = s.secs;
+                    m.in_view = in_view;
+                    m.players = players.len();
+                }
+            }
+            _ => close(run.replace((here, share)), &mut out),
+        }
+    }
+    close(run, &mut out);
+    out
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) * 0.5
+    }
 }
 
 /// Build the review for `config`'s saved detections (its
@@ -560,5 +709,73 @@ mod tests {
                 .all(|b| b.fate != BallFate::Chosen),
             "the moving ball's whole track is out"
         );
+    }
+
+    fn sample(secs: f64, ball: Option<f64>, players: &[f64]) -> PlanSample {
+        PlanSample {
+            secs,
+            ball_yaw_deg: ball,
+            players_yaw_deg: Some(players.to_vec()),
+        }
+    }
+
+    #[test]
+    fn off_play_finds_the_camera_away_from_the_players() {
+        // Ten players around 0 deg; the frame is 40 deg wide.
+        let team: Vec<f64> = (0..10).map(|i| f64::from(i) * 2.0 - 9.0).collect();
+        let samples: Vec<PlanSample> = (0..100)
+            .map(|i| f64::from(i) * 0.2)
+            .map(|t| {
+                let ball = if (8.0..=11.0).contains(&t) { 60.0 } else { 0.0 };
+                sample(t, Some(ball), &team)
+            })
+            .collect();
+        // The camera sits on the ball: off to the side from 8 to 11 s.
+        let frame = |t: f64| {
+            let c = if (8.0..=11.0).contains(&t) { 60.0 } else { 0.0 };
+            Some((c - 20.0, c + 20.0))
+        };
+        let mut samples = samples;
+        // The ball is not seen at every moment of the stretch.
+        for s in samples.iter_mut().filter(|s| s.secs > 9.0 && s.secs < 9.5) {
+            s.ball_yaw_deg = None;
+        }
+        let m = off_play_moments(&samples, frame, &OffPlayConfig::default());
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!((m[0].start_secs - 8.0).abs() < 0.21, "{m:?}");
+        assert!((m[0].end_secs - 11.0).abs() < 0.21, "{m:?}");
+        assert_eq!((m[0].in_view, m[0].players), (0, 10));
+        let off = m[0].ball_from_players_deg.unwrap();
+        assert!((off - 60.0).abs() < 1.5, "{off}");
+    }
+
+    #[test]
+    fn off_play_skips_quick_pans_few_players_and_joins_close_stretches() {
+        let team: Vec<f64> = (0..8).map(f64::from).collect();
+        let few: Vec<f64> = (0..3).map(f64::from).collect();
+        let away = |t: f64| {
+            (2.0..=2.4).contains(&t)
+                || (10.0..=11.0).contains(&t)
+                || (12.5..=13.5).contains(&t)
+                || (20.0..=25.0).contains(&t)
+        };
+        let samples: Vec<PlanSample> = (0..150)
+            .map(|i| f64::from(i) * 0.2)
+            .map(|t| sample(t, None, if t >= 19.0 { &few } else { &team }))
+            .collect();
+        let frame = |t: f64| Some(if away(t) { (50.0, 90.0) } else { (-20.0, 20.0) });
+        let m = off_play_moments(&samples, frame, &OffPlayConfig::default());
+        // The 0.4 s pan is too short; 10-11 and 12.5-13.5 join; with
+        // three players 20-25 s is not judged.
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!((m[0].start_secs - 10.0).abs() < 0.21, "{m:?}");
+        assert!((m[0].end_secs - 13.4).abs() < 0.21, "{m:?}");
+        assert_eq!(m[0].ball_from_players_deg, None);
+    }
+
+    #[test]
+    fn median_of_odd_and_even() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&[4.0, 1.0, 2.0, 3.0]), 2.5);
     }
 }

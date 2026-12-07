@@ -16,13 +16,17 @@
 //! plus a timeline strip (camera, ball and players across the court over
 //! the minute around the playhead) and a "why" summary for the moment.
 //!
+//! It also lists the moments worth checking first: the camera away from
+//! most players (see [`reco_autocam::review::OffPlay`]), where a wrong
+//! ball usually pulls it.
+//!
 //! Shapes are SVG-style path commands for Slint `Path` elements, in a box
 //! 1000 high over the picture (100 high over the timeline) and as wide
 //! as the element's aspect makes it: Slint fits a path's viewbox into
 //! the element keeping its aspect, so a box of another shape would
 //! squeeze the drawing off the picture.
 
-use reco_autocam::review::{BallFate, Review, ReviewDetection, ReviewStep};
+use reco_autocam::review::{BallFate, OffPlay, OffPlayConfig, Review, ReviewDetection, ReviewStep};
 use reco_core::calibration::{FieldRoiChange, MatchCalibration};
 use reco_core::detect::detector::CameraId;
 use reco_core::render::scene::SceneGeometry;
@@ -47,6 +51,10 @@ const TRAIL_SECS: f64 = 2.0;
 
 /// The followed ball unseen this long counts as lost on the timeline.
 const LOST_SECS: f64 = 1.0;
+
+/// Jumping to a moment lands this long before it, to see the camera
+/// leave, seconds.
+pub const MOMENT_LEAD_SECS: f64 = 2.0;
 
 /// Closed outlines in panorama (yaw, pitch) radians.
 pub type Outlines = Vec<Vec<(f32, f32)>>;
@@ -81,6 +89,8 @@ pub struct ReviewData {
     /// Field mask outlines in panorama angles, per mask change: its
     /// start time and closed polylines.
     pub masks: Vec<(f64, Outlines)>,
+    /// The moments the camera was away from most players, in time order.
+    pub moments: Vec<OffPlay>,
     map: PanoMap,
 }
 
@@ -119,7 +129,13 @@ impl ReviewData {
                 (m.start_secs, lines)
             })
             .collect();
-        Self { review, masks, map }
+        let moments = review.off_play(&OffPlayConfig::default());
+        Self {
+            review,
+            masks,
+            moments,
+            map,
+        }
     }
 
     /// The mask outline in force at `secs`.
@@ -421,6 +437,8 @@ pub struct Timeline {
     pub players: String,
     /// Shading where the followed ball is lost.
     pub lost: String,
+    /// Shading over the moments the camera was away from most players.
+    pub away: String,
 }
 
 /// The timeline strip around `secs`, for a strip `aspect` times as wide
@@ -485,6 +503,18 @@ pub fn timeline(data: &ReviewData, secs: f64, aspect: f64) -> Timeline {
     if let Some(a) = lost_from {
         push_lost(&mut lost, tx(a.max(from)), tx(to.min(secs.max(a))));
     }
+    let mut away = String::new();
+    for m in data
+        .moments
+        .iter()
+        .filter(|m| m.end_secs >= from && m.start_secs <= to)
+    {
+        push_lost(
+            &mut away,
+            tx(m.start_secs.max(from)),
+            tx(m.end_secs.min(to)),
+        );
+    }
 
     let mut camera = String::new();
     let mut edges_l = String::new();
@@ -518,7 +548,55 @@ pub fn timeline(data: &ReviewData, secs: f64, aspect: f64) -> Timeline {
         ball,
         players,
         lost,
+        away,
     }
+}
+
+/// The moment the playhead at `secs` is on: from a jump's landing point
+/// before it to a second after it.
+pub fn moment_at(moments: &[OffPlay], secs: f64) -> Option<usize> {
+    moments
+        .iter()
+        .position(|m| secs >= m.start_secs - MOMENT_LEAD_SECS - 0.5 && secs <= m.end_secs + 1.0)
+}
+
+/// The next (`forward`) or previous moment from `secs` that `skip` does
+/// not leave out, past the one the playhead is on.
+pub fn step_moment(
+    moments: &[OffPlay],
+    secs: f64,
+    forward: bool,
+    skip: impl Fn(&OffPlay) -> bool,
+) -> Option<usize> {
+    let here = moment_at(moments, secs);
+    let mut wanted = moments
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| Some(*i) != here && !skip(m));
+    if forward {
+        wanted.find(|(_, m)| m.start_secs > secs).map(|(i, _)| i)
+    } else {
+        wanted
+            .filter(|(_, m)| m.start_secs < secs)
+            .last()
+            .map(|(i, _)| i)
+    }
+}
+
+/// One line on a moment: how long, how many players were in view, and
+/// what the camera was following.
+pub fn describe_moment(m: &OffPlay) -> String {
+    let what = match m.ball_from_players_deg {
+        Some(d) if d >= 15.0 => format!("following a ball {d:.0}° from the middle of the players"),
+        Some(_) => "following a ball near the players".to_string(),
+        None => "no ball followed".to_string(),
+    };
+    format!(
+        "{:.0} s with {} of {} players in view, {what}",
+        m.secs().max(1.0),
+        m.in_view,
+        m.players
+    )
 }
 
 fn push_lost(out: &mut String, x0: f64, x1: f64) {
@@ -638,6 +716,48 @@ fn clock(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moment(start: f64, end: f64) -> OffPlay {
+        OffPlay {
+            start_secs: start,
+            end_secs: end,
+            worst_secs: start,
+            in_view: 2,
+            players: 12,
+            ball_from_players_deg: Some(31.0),
+        }
+    }
+
+    #[test]
+    fn moments_step_past_the_one_on_screen_and_skip_checked_ones() {
+        let ms = [moment(10.0, 13.0), moment(40.0, 42.0), moment(80.0, 85.0)];
+        assert_eq!(moment_at(&ms, 8.0), Some(0), "landing before it");
+        assert_eq!(moment_at(&ms, 13.5), Some(0));
+        assert_eq!(moment_at(&ms, 20.0), None);
+        let none = |_: &OffPlay| false;
+        assert_eq!(step_moment(&ms, 0.0, true, none), Some(0));
+        // On the first, next is the second; back from it is nothing.
+        assert_eq!(step_moment(&ms, 8.0, true, none), Some(1));
+        assert_eq!(step_moment(&ms, 8.0, false, none), None);
+        assert_eq!(step_moment(&ms, 60.0, false, none), Some(1));
+        let checked = |m: &OffPlay| m.start_secs == 40.0;
+        assert_eq!(step_moment(&ms, 8.0, true, checked), Some(2));
+        assert_eq!(step_moment(&ms, 90.0, true, none), None);
+    }
+
+    #[test]
+    fn moments_read_easily() {
+        assert_eq!(
+            describe_moment(&moment(10.0, 16.2)),
+            "6 s with 2 of 12 players in view, following a ball 31° from the middle of the players"
+        );
+        let lost = OffPlay {
+            ball_from_players_deg: None,
+            ..moment(1.0, 1.4)
+        };
+        assert!(describe_moment(&lost).starts_with("1 s with"));
+        assert!(describe_moment(&lost).ends_with("no ball followed"));
+    }
 
     #[test]
     fn still_candidates_fade() {
