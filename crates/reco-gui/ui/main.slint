@@ -624,6 +624,70 @@ component SectionHeader inherits Rectangle {
 // wrapping ceremony. `id` is an opaque Rust-side counter used as the
 // dismissal handle; UI code doesn't interpret it.
 // One recording's camera sync in the Auto sync list.
+/// One file in the recent-files dialog.
+export struct RecentFile {
+    /// File name, shown in full.
+    name: string,
+    /// The folder it is in.
+    folder: string,
+    /// Full path, loaded when picked.
+    path: string,
+}
+
+/// One list of the recent-files dialog: each file's name on top (in
+/// full), its folder below; picking one reports its path.
+component RecentColumn inherits Rectangle {
+    in property <string> title;
+    in property <[RecentFile]> entries;
+    /// The panel colour (follows the theme).
+    in property <color> panel: #1a1a1a;
+    callback picked(string);
+    border-radius: 6px;
+    background: panel;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            color: #aaa;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        ScrollView {
+            VerticalLayout {
+                spacing: 2px;
+                for entry in root.entries: Rectangle {
+                    height: 40px;
+                    border-radius: 4px;
+                    background: row.has-hover ? #2d2d2d : transparent;
+                    VerticalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        alignment: center;
+                        Text {
+                            text: entry.name;
+                            color: #eee;
+                            font-size: 12px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: entry.folder;
+                            color: #888;
+                            font-size: 10px;
+                            overflow: elide;
+                        }
+                    }
+                    row := TouchArea {
+                        clicked => { root.picked(entry.path); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One export in the export queue.
 export struct QueueRow {
     id: int,
@@ -1299,9 +1363,9 @@ export component RecoApp inherits Window {
 
     // Recent-files dialog state.
     in-out property <bool> recent-dialog-open: false;
-    in-out property <[string]> recent-left-paths: [];
-    in-out property <[string]> recent-right-paths: [];
-    in-out property <[string]> recent-calibration-paths: [];
+    in-out property <[RecentFile]> recent-left-paths: [];
+    in-out property <[RecentFile]> recent-right-paths: [];
+    in-out property <[RecentFile]> recent-calibration-paths: [];
 
     // Keyboard shortcut help modal.
     in-out property <bool> shortcuts-dialog-open: false;
@@ -3742,9 +3806,10 @@ export component RecoApp inherits Window {
                 clicked => { root.recent-dialog-open = false; }
             }
 
+            // As wide as the window allows, so long paths fit.
             Rectangle {
-                width: 720px;
-                height: 460px;
+                width: min(parent.width - 60px, 1600px);
+                height: min(parent.height - 60px, 640px);
                 background: root.bg-surface;
                 border-radius: 12px;
                 border-width: 1px;
@@ -3779,128 +3844,31 @@ export component RecoApp inherits Window {
                         padding: 0;
                         vertical-stretch: 1;
 
-                        // Three column wrappers share the same structure
-                        // so the styling stays consistent.
-                        Rectangle {
-                            border-radius: 6px;
-                            background: root.bg-panel;
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 10px;
-                                spacing: 4px;
-                                Text {
-                                    text: "Left videos";
-                                    color: #aaa;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                }
-                                ScrollView {
-                                    VerticalLayout {
-                                        spacing: 2px;
-                                        for entry in root.recent-left-paths: Rectangle {
-                                            height: 28px;
-                                            border-radius: 4px;
-                                            background: row-l.has-hover ? #2d2d2d : transparent;
-                                            Text {
-                                                text: entry;
-                                                color: #ccc;
-                                                font-size: 11px;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                                x: 6px;
-                                                width: parent.width - 12px;
-                                            }
-                                            row-l := TouchArea {
-                                                clicked => {
-                                                    root.load-recent-left(entry);
-                                                    root.recent-dialog-open = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        RecentColumn {
+                            title: "Left videos";
+                            panel: root.bg-panel;
+                            entries: root.recent-left-paths;
+                            picked(path) => {
+                                root.load-recent-left(path);
+                                root.recent-dialog-open = false;
                             }
                         }
-
-                        Rectangle {
-                            border-radius: 6px;
-                            background: root.bg-panel;
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 10px;
-                                spacing: 4px;
-                                Text {
-                                    text: "Right videos";
-                                    color: #aaa;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                }
-                                ScrollView {
-                                    VerticalLayout {
-                                        spacing: 2px;
-                                        for entry in root.recent-right-paths: Rectangle {
-                                            height: 28px;
-                                            border-radius: 4px;
-                                            background: row-r.has-hover ? #2d2d2d : transparent;
-                                            Text {
-                                                text: entry;
-                                                color: #ccc;
-                                                font-size: 11px;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                                x: 6px;
-                                                width: parent.width - 12px;
-                                            }
-                                            row-r := TouchArea {
-                                                clicked => {
-                                                    root.load-recent-right(entry);
-                                                    root.recent-dialog-open = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        RecentColumn {
+                            title: "Right videos";
+                            panel: root.bg-panel;
+                            entries: root.recent-right-paths;
+                            picked(path) => {
+                                root.load-recent-right(path);
+                                root.recent-dialog-open = false;
                             }
                         }
-
-                        Rectangle {
-                            border-radius: 6px;
-                            background: root.bg-panel;
-                            horizontal-stretch: 1;
-                            VerticalLayout {
-                                padding: 10px;
-                                spacing: 4px;
-                                Text {
-                                    text: "Calibrations";
-                                    color: #aaa;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                }
-                                ScrollView {
-                                    VerticalLayout {
-                                        spacing: 2px;
-                                        for entry in root.recent-calibration-paths: Rectangle {
-                                            height: 28px;
-                                            border-radius: 4px;
-                                            background: row-c.has-hover ? #2d2d2d : transparent;
-                                            Text {
-                                                text: entry;
-                                                color: #ccc;
-                                                font-size: 11px;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                                x: 6px;
-                                                width: parent.width - 12px;
-                                            }
-                                            row-c := TouchArea {
-                                                clicked => {
-                                                    root.load-recent-calibration(entry);
-                                                    root.recent-dialog-open = false;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        RecentColumn {
+                            title: "Calibrations";
+                            panel: root.bg-panel;
+                            entries: root.recent-calibration-paths;
+                            picked(path) => {
+                                root.load-recent-calibration(path);
+                                root.recent-dialog-open = false;
                             }
                         }
                     }

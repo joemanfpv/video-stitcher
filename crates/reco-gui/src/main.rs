@@ -1528,10 +1528,22 @@ fn display_name(path: &std::path::Path) -> String {
 /// Push the current MRU lists into the Slint properties that back the
 /// Recent-files dialog. Called at startup and after every file pick.
 fn sync_recent_paths(settings: &settings::GuiSettings, app: &RecoApp) {
-    fn to_model(paths: &[std::path::PathBuf]) -> slint::ModelRc<slint::SharedString> {
-        let v: Vec<slint::SharedString> = paths
+    fn to_model(paths: &[std::path::PathBuf]) -> slint::ModelRc<RecentFile> {
+        let v: Vec<RecentFile> = paths
             .iter()
-            .map(|p| slint::SharedString::from(p.to_string_lossy().as_ref()))
+            .map(|p| RecentFile {
+                name: p
+                    .file_name()
+                    .map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy())
+                    .as_ref()
+                    .into(),
+                folder: p
+                    .parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .into(),
+                path: p.to_string_lossy().as_ref().into(),
+            })
             .collect();
         slint::ModelRc::new(slint::VecModel::from(v))
     }
