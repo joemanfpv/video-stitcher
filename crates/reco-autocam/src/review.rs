@@ -382,7 +382,7 @@ pub fn review(
         Ok(want) => {
             let why = file.header.settings.replay_mismatch(&want);
             if why.is_none() {
-                file.keep_confident(want.ball_confidence, want.player_confidence);
+                crate::fit_replay(&mut file, &want, config);
             }
             why
         }

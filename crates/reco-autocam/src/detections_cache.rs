@@ -170,7 +170,9 @@ impl DetectionSettings {
     /// Why detections made with `self` can't be replayed in an export
     /// with `want`, or `None` when they can: like [`Self::mismatch`], but
     /// detections saved at a lower confidence fit too (the replay leaves
-    /// out those below `want`'s, see [`CacheFile::keep_confident`]).
+    /// out those below `want`'s, see [`CacheFile::keep_confident`]), and
+    /// so do detections saved without field masks (the replay applies
+    /// `want`'s, see [`CacheFile::apply_field_mask`]).
     pub fn replay_mismatch(&self, want: &Self) -> Option<String> {
         let mut want = want.clone();
         if self.ball_confidence <= want.ball_confidence
@@ -178,6 +180,9 @@ impl DetectionSettings {
         {
             want.ball_confidence = self.ball_confidence;
             want.player_confidence = self.player_confidence;
+        }
+        if self.field_masks == NO_FIELD_MASKS {
+            want.field_masks = NO_FIELD_MASKS.into();
         }
         self.mismatch(&want)
     }
@@ -246,6 +251,9 @@ impl DetectionSettings {
         None
     }
 }
+
+/// [`DetectionSettings::field_masks`] of detections saved without masks.
+pub const NO_FIELD_MASKS: &str = "[]";
 
 /// Where a detections file is kept when an export with other settings
 /// replaces it: `<name>.prev.jsonl` beside it.
@@ -398,6 +406,36 @@ impl CacheFile {
                 });
                 dropped += before - dets.len();
             }
+        }
+        dropped
+    }
+
+    /// Apply `mask` to detections saved without one, as a live export
+    /// with the mask would have filtered them; masks change with the
+    /// frame's time (frame / fps). Names `outside_class` `outside_name`
+    /// when the mask re-labels to it. Returns how many were left out.
+    pub fn apply_field_mask(
+        &mut self,
+        mask: &crate::FieldMask,
+        outside_class: u16,
+        outside_name: &str,
+    ) -> usize {
+        let fps = f64::from(self.header.settings.fps).max(1e-3);
+        let mut dropped = 0;
+        for (&f, cams) in self.frames.iter_mut() {
+            let index = mask.index_at(f as f64 / fps);
+            for dets in cams.iter_mut().flatten() {
+                let before = dets.len();
+                *dets = mask.filter(index, std::mem::take(dets));
+                dropped += before - dets.len();
+            }
+        }
+        if mask.outside_class() == Some(outside_class) {
+            crate::roi_filter::name_class(
+                &mut self.header.class_names,
+                outside_class,
+                outside_name,
+            );
         }
         dropped
     }
@@ -1015,6 +1053,112 @@ mod tests {
         let (_, [left, _]) = file.frames().next().unwrap();
         let kept: Vec<f32> = left.unwrap().iter().map(|d| d.confidence).collect();
         assert_eq!(kept, vec![0.3, 0.5]);
+    }
+
+    #[test]
+    fn detections_without_masks_replay_with_masks_but_not_back() {
+        let saved = settings(2);
+        let mut masked = saved.clone();
+        masked.field_masks = r#"[{"start_secs":0.0}]"#.into();
+        assert!(saved.mismatch(&masked).is_some(), "a recording can't add");
+        assert!(saved.replay_mismatch(&masked).is_none());
+        assert!(
+            masked
+                .replay_mismatch(&saved)
+                .unwrap()
+                .contains("field masks"),
+            "masked detections can't be unmasked"
+        );
+        let mut other = masked.clone();
+        other.field_masks = r#"[{"start_secs":5.0}]"#.into();
+        assert!(masked.replay_mismatch(&other).is_some());
+    }
+
+    #[test]
+    fn apply_field_mask_filters_saved_detections_by_frame_time() {
+        use crate::class_roles::{BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS};
+        use reco_core::calibration::{FieldRoi, FieldRoiChange};
+        let det = |class_id, x: f32, y: f32| Detection {
+            camera: CameraId::Left,
+            class_id,
+            confidence: 0.9,
+            center_x: x,
+            center_y: y,
+            width: 0.01,
+            height: 0.02,
+        };
+        let square = |x0: f64, x1: f64| FieldRoi {
+            left: vec![[x0, 0.2], [x1, 0.2], [x1, 0.8], [x0, 0.8]],
+            right: Vec::new(),
+        };
+        // Field [0.2, 0.8] until 10 s, then [0.0, 0.4].
+        let mask = crate::FieldMask::scheduled(vec![
+            FieldRoiChange {
+                start_secs: 0.0,
+                roi: square(0.2, 0.8),
+            },
+            FieldRoiChange {
+                start_secs: 10.0,
+                roi: square(0.0, 0.4),
+            },
+        ])
+        .with_class_anchor(PLAYER_CLASS, crate::RoiAnchor::Feet)
+        .with_outside_class(
+            BALL_CLASS,
+            BALL_OUTSIDE_CLASS,
+            crate::OutsideBand::default(),
+        );
+        let row = || {
+            Some(vec![
+                det(PLAYER_CLASS, 0.5, 0.5),  // mid frame
+                det(PLAYER_CLASS, 0.95, 0.5), // far right: off both fields
+                det(BALL_CLASS, 0.43, 0.5),   // just right of the second field
+            ])
+        };
+        let mut frames = Frames::new();
+        frames.insert(30, [row(), None]); // 1 s
+        let right = row().map(|d| {
+            d.into_iter()
+                .map(|d| Detection {
+                    camera: CameraId::Right,
+                    ..d
+                })
+                .collect()
+        });
+        frames.insert(330, [row(), right]); // 11 s; right camera unmasked
+        let mut file = CacheFile {
+            header: CacheHeader {
+                format: FORMAT.into(),
+                version: VERSION,
+                settings: settings(2),
+                class_names: vec!["ball".into(), "player".into()],
+                written: 0,
+            },
+            frames,
+        };
+        assert_eq!(
+            file.apply_field_mask(&mask, BALL_OUTSIDE_CLASS, "ball_outside"),
+            3
+        );
+        let rows: Vec<_> = file.frames().collect();
+        let classes = |d: &[Detection]| d.iter().map(|d| d.class_id).collect::<Vec<_>>();
+        // 1 s: the first mask keeps the mid player and the ball.
+        assert_eq!(
+            classes(rows[0].1[0].unwrap()),
+            vec![PLAYER_CLASS, BALL_CLASS]
+        );
+        // 11 s: mid frame is off the second field; the ball beside it
+        // is kept as outside the field.
+        assert_eq!(classes(rows[1].1[0].unwrap()), vec![BALL_OUTSIDE_CLASS]);
+        assert_eq!(
+            rows[1].1[1].unwrap().len(),
+            3,
+            "no mask for the right camera"
+        );
+        assert_eq!(
+            file.header.class_names[BALL_OUTSIDE_CLASS as usize],
+            "ball_outside"
+        );
     }
 
     #[test]

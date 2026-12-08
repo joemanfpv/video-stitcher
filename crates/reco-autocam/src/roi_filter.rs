@@ -218,75 +218,39 @@ fn filter_by_roi(detections: Vec<Detection>, roi: &FieldRoi, policy: &Policy) ->
         .collect()
 }
 
-/// An [`UnifiedDetector`] decorator that filters output detections by
-/// field ROI polygon using a per-class anchor policy.
-///
-/// Wraps an inner detector and drops detections outside the playing
-/// field after each `detect()` call. Works for every residency the
-/// inner detector supports (CPU / CUDA / Metal / future variants)
-/// because the filter runs on the post-inference `Vec<Detection>`.
-///
-/// Default anchor is [`RoiAnchor::Center`] (good for balls and
-/// point-shaped targets); call
-/// [`with_class_anchor`](Self::with_class_anchor) to override per
-/// class. Common pattern:
-///
-/// ```rust,ignore
-/// RoiFilteredDetector::new(inner, roi)
-///     .with_class_anchor(person_class_id, RoiAnchor::Bottom)
-/// ```
-///
-/// `name()` forwards to the inner detector's name so telemetry
-/// still identifies the underlying backend; the ROI wrap is invisible
-/// to log consumers.
-pub struct RoiFilteredDetector {
-    inner: Box<dyn UnifiedDetector>,
+/// A field mask (fixed, or changing during the video) and how
+/// detections are tested against it: anchors per class, edge tolerance,
+/// re-labelling outside the field. [`RoiFilteredDetector`] applies it
+/// to a detector's output; [`filter`](Self::filter) applies it to
+/// detections from anywhere, such as saved ones.
+#[derive(Debug, Clone)]
+pub struct FieldMask {
     /// Mask schedule, sorted by start time; one entry for a fixed mask.
     schedule: Vec<FieldRoiChange>,
-    /// Index into `schedule` of the mask in effect.
-    active: usize,
     policy: Policy,
-    /// Inner class names, extended with the outside class's name.
-    names: Option<Vec<String>>,
 }
 
-impl RoiFilteredDetector {
-    /// Create a new ROI-filtered detector wrapping `inner`. All
-    /// classes default to [`RoiAnchor::Center`] until
+impl FieldMask {
+    /// One mask for the whole video. All classes default to
+    /// [`RoiAnchor::Center`] until
     /// [`with_class_anchor`](Self::with_class_anchor) overrides them.
-    pub fn new(inner: Box<dyn UnifiedDetector>, roi: FieldRoi) -> Self {
-        Self::scheduled(
-            inner,
-            vec![FieldRoiChange {
-                start_secs: 0.0,
-                roi,
-            }],
-        )
+    pub fn new(roi: FieldRoi) -> Self {
+        Self::scheduled(vec![FieldRoiChange {
+            start_secs: 0.0,
+            roi,
+        }])
     }
 
-    /// Wrap `inner` with masks that change during the video. Each
-    /// applies from its `start_secs` (the earliest also before it); the
-    /// mask switches as the session reports frame times through
-    /// [`UnifiedDetector::set_frame_time`]. Until a time is reported
-    /// the earliest mask is used. `schedule` must not be empty.
-    pub fn scheduled(inner: Box<dyn UnifiedDetector>, mut schedule: Vec<FieldRoiChange>) -> Self {
-        assert!(
-            !schedule.is_empty(),
-            "RoiFilteredDetector needs at least one mask"
-        );
+    /// Masks that change during the video. Each applies from its
+    /// `start_secs` (the earliest also before it). `schedule` must not
+    /// be empty.
+    pub fn scheduled(mut schedule: Vec<FieldRoiChange>) -> Self {
+        assert!(!schedule.is_empty(), "a field mask needs at least one mask");
         schedule.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         Self {
-            names: inner.class_names().map(<[String]>::to_vec),
-            inner,
             schedule,
-            active: 0,
             policy: Policy::default(),
         }
-    }
-
-    /// Index of the mask currently in effect.
-    pub fn active_mask(&self) -> usize {
-        self.active
     }
 
     /// Override the anchor for a specific class id. Chainable.
@@ -308,6 +272,132 @@ impl RoiFilteredDetector {
     }
 
     /// Keep `from` detections that fall outside the field but within
+    /// `band` around it, re-labelled as class `to`, instead of dropping
+    /// them. Chainable.
+    pub fn with_outside_class(mut self, from: u16, to: u16, band: OutsideBand) -> Self {
+        self.policy.outside = Some(OutsideRelabel { from, to, band });
+        self
+    }
+
+    /// Override the default anchor for classes without an explicit
+    /// [`with_class_anchor`](Self::with_class_anchor) entry. Chainable.
+    pub fn with_default_anchor(mut self, anchor: RoiAnchor) -> Self {
+        self.policy.default_anchor = anchor;
+        self
+    }
+
+    /// The class detections outside the field are re-labelled to, if any.
+    pub fn outside_class(&self) -> Option<u16> {
+        self.policy.outside.map(|o| o.to)
+    }
+
+    /// Index of the mask in effect at `secs` (video time).
+    pub fn index_at(&self, secs: f64) -> usize {
+        active_field_roi(&self.schedule, secs).map_or(0, |(i, _)| i)
+    }
+
+    /// Number of masks in the schedule.
+    pub fn mask_count(&self) -> usize {
+        self.schedule.len()
+    }
+
+    /// `detections` that pass mask `index` (see [`index_at`](Self::index_at)),
+    /// with outside ones re-labelled. An index past the schedule uses the
+    /// last mask.
+    pub fn filter(&self, index: usize, detections: Vec<Detection>) -> Vec<Detection> {
+        let i = index.min(self.schedule.len() - 1);
+        filter_by_roi(detections, &self.schedule[i].roi, &self.policy)
+    }
+}
+
+/// An [`UnifiedDetector`] decorator that filters output detections by
+/// field ROI polygon using a per-class anchor policy (a [`FieldMask`]).
+///
+/// Wraps an inner detector and drops detections outside the playing
+/// field after each `detect()` call. Works for every residency the
+/// inner detector supports (CPU / CUDA / Metal / future variants)
+/// because the filter runs on the post-inference `Vec<Detection>`.
+///
+/// Default anchor is [`RoiAnchor::Center`] (good for balls and
+/// point-shaped targets); call
+/// [`with_class_anchor`](Self::with_class_anchor) to override per
+/// class. Common pattern:
+///
+/// ```rust,ignore
+/// RoiFilteredDetector::new(inner, roi)
+///     .with_class_anchor(person_class_id, RoiAnchor::Bottom)
+/// ```
+///
+/// `name()` forwards to the inner detector's name so telemetry
+/// still identifies the underlying backend; the ROI wrap is invisible
+/// to log consumers.
+pub struct RoiFilteredDetector {
+    inner: Box<dyn UnifiedDetector>,
+    mask: FieldMask,
+    /// Index into the mask schedule of the mask in effect.
+    active: usize,
+    /// Inner class names, extended with the outside class's name.
+    names: Option<Vec<String>>,
+}
+
+/// `names` with `name` at index `class`, growing it as needed.
+pub(crate) fn name_class(names: &mut Vec<String>, class: u16, name: &str) {
+    let idx = class as usize;
+    if names.len() <= idx {
+        names.resize(idx + 1, String::new());
+    }
+    names[idx] = name.to_string();
+}
+
+impl RoiFilteredDetector {
+    /// Create a new ROI-filtered detector wrapping `inner`. All
+    /// classes default to [`RoiAnchor::Center`] until
+    /// [`with_class_anchor`](Self::with_class_anchor) overrides them.
+    pub fn new(inner: Box<dyn UnifiedDetector>, roi: FieldRoi) -> Self {
+        Self::with_mask(inner, FieldMask::new(roi))
+    }
+
+    /// Wrap `inner` with masks that change during the video. Each
+    /// applies from its `start_secs` (the earliest also before it); the
+    /// mask switches as the session reports frame times through
+    /// [`UnifiedDetector::set_frame_time`]. Until a time is reported
+    /// the earliest mask is used. `schedule` must not be empty.
+    pub fn scheduled(inner: Box<dyn UnifiedDetector>, schedule: Vec<FieldRoiChange>) -> Self {
+        Self::with_mask(inner, FieldMask::scheduled(schedule))
+    }
+
+    /// Wrap `inner` with `mask`. A re-labelled outside class is not
+    /// named until [`with_outside_class`](Self::with_outside_class)
+    /// names it.
+    pub fn with_mask(inner: Box<dyn UnifiedDetector>, mask: FieldMask) -> Self {
+        Self {
+            names: inner.class_names().map(<[String]>::to_vec),
+            inner,
+            mask,
+            active: 0,
+        }
+    }
+
+    /// Index of the mask currently in effect.
+    pub fn active_mask(&self) -> usize {
+        self.active
+    }
+
+    /// Override the anchor for a specific class id. Chainable.
+    pub fn with_class_anchor(mut self, class_id: u16, anchor: RoiAnchor) -> Self {
+        self.mask = self.mask.with_class_anchor(class_id, anchor);
+        self
+    }
+
+    /// Count points up to `tolerance` outside the outline as inside
+    /// (normalized frame units, e.g. `0.01` = 1% of the frame), for a
+    /// mask drawn slightly tight. Default 0. Chainable.
+    pub fn with_edge_tolerance(mut self, tolerance: f64) -> Self {
+        self.mask = self.mask.with_edge_tolerance(tolerance);
+        self
+    }
+
+    /// Keep `from` detections that fall outside the field but within
     /// `band` around it, re-labelled as class `to` (named `to_name`),
     /// instead of dropping them. Meant for the ball: the tracker can
     /// follow it out of the field without starting a track there.
@@ -319,13 +409,9 @@ impl RoiFilteredDetector {
         to_name: &str,
         band: OutsideBand,
     ) -> Self {
-        self.policy.outside = Some(OutsideRelabel { from, to, band });
+        self.mask = self.mask.with_outside_class(from, to, band);
         if let Some(names) = self.names.as_mut() {
-            let idx = to as usize;
-            if names.len() <= idx {
-                names.resize(idx + 1, String::new());
-            }
-            names[idx] = to_name.to_string();
+            name_class(names, to, to_name);
         }
         self
     }
@@ -333,7 +419,7 @@ impl RoiFilteredDetector {
     /// Override the default anchor for classes without an explicit
     /// [`with_class_anchor`](Self::with_class_anchor) entry. Chainable.
     pub fn with_default_anchor(mut self, anchor: RoiAnchor) -> Self {
-        self.policy.default_anchor = anchor;
+        self.mask = self.mask.with_default_anchor(anchor);
         self
     }
 }
@@ -349,11 +435,7 @@ impl UnifiedDetector for RoiFilteredDetector {
         frame: &DetectorFrame<'_>,
     ) -> Result<Vec<Detection>, DetectorError> {
         let detections = self.inner.detect(camera, frame)?;
-        Ok(filter_by_roi(
-            detections,
-            &self.schedule[self.active].roi,
-            &self.policy,
-        ))
+        Ok(self.mask.filter(self.active, detections))
     }
 
     fn class_names(&self) -> Option<&[String]> {
@@ -361,13 +443,12 @@ impl UnifiedDetector for RoiFilteredDetector {
     }
 
     fn set_frame_time(&mut self, secs: f64) {
-        if let Some((idx, _)) = active_field_roi(&self.schedule, secs)
-            && idx != self.active
-        {
+        let idx = self.mask.index_at(secs);
+        if idx != self.active {
             log::info!(
                 "Field mask {} of {} in effect from {:.1}s",
                 idx + 1,
-                self.schedule.len(),
+                self.mask.mask_count(),
                 secs
             );
             self.active = idx;

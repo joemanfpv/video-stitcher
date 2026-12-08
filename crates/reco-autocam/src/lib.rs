@@ -79,7 +79,7 @@ pub use reco_detect::TrtGpuDetector;
 pub use class_roles::{
     BALL_CLASS, BALL_OUTSIDE_CLASS, ClassRoleDetector, PLAYER_CLASS, effective_player_interval,
 };
-pub use roi_filter::{OutsideBand, RoiAnchor, RoiFilteredDetector};
+pub use roi_filter::{FieldMask, OutsideBand, RoiAnchor, RoiFilteredDetector};
 pub use static_spots::{DEFAULT_STATIC_SPOT_SECS, StaticSpotConfig, StaticSpotFilter};
 pub mod wgpu_detector;
 pub use wgpu_detector::WgpuPreprocessingDetector;
@@ -875,6 +875,53 @@ fn field_end_yaws(
     vec![lo, hi]
 }
 
+/// The name of [`BALL_OUTSIDE_CLASS`] in the detector's class names.
+const BALL_OUTSIDE_NAME: &str = "ball_outside";
+
+/// How detections are tested against the field masks `schedule` (not
+/// empty), live or on saved detections. Players count when their feet
+/// are on the field (far-side bodies rise above the outline). The ball
+/// is tested at its center; outside the field but near it (a high ball,
+/// a throw-in) it is kept as [`BALL_OUTSIDE_CLASS`], which the tracker
+/// only uses to continue a track.
+fn field_mask(schedule: Vec<reco_core::calibration::FieldRoiChange>) -> FieldMask {
+    FieldMask::scheduled(schedule)
+        .with_class_anchor(PLAYER_CLASS, RoiAnchor::Feet)
+        .with_edge_tolerance(ROI_EDGE_TOLERANCE)
+        .with_outside_class(BALL_CLASS, BALL_OUTSIDE_CLASS, OutsideBand::default())
+}
+
+/// Make saved detections `file` what an export with `config` (detecting
+/// with `want`) would replay: leave out those below its confidence and,
+/// for detections saved without field masks, apply its masks. Call only
+/// when [`DetectionSettings::replay_mismatch`](detections_cache::DetectionSettings::replay_mismatch)
+/// found none.
+pub(crate) fn fit_replay(
+    file: &mut detections_cache::CacheFile,
+    want: &detections_cache::DetectionSettings,
+    config: &AutocamConfig,
+) {
+    let dropped = file.keep_confident(want.ball_confidence, want.player_confidence);
+    if dropped > 0 {
+        log::info!(
+            "Autocam: {dropped} saved detections are below this export's confidence              (ball {:.2}, players {:.2}) and left out",
+            want.ball_confidence,
+            want.player_confidence
+        );
+    }
+    if file.header.settings.field_masks != want.field_masks {
+        let schedule = field_mask_schedule(config);
+        if !schedule.is_empty() {
+            let dropped =
+                file.apply_field_mask(&field_mask(schedule), BALL_OUTSIDE_CLASS, BALL_OUTSIDE_NAME);
+            log::info!(
+                "Autocam: saved detections were made without the field mask;                  applied it now ({dropped} outside the field left out)"
+            );
+        }
+        file.header.settings.field_masks = want.field_masks.clone();
+    }
+}
+
 fn field_mask_schedule(config: &AutocamConfig) -> Vec<reco_core::calibration::FieldRoiChange> {
     let usable =
         |roi: &reco_core::calibration::FieldRoi| roi.left.len() >= 3 || roi.right.len() >= 3;
@@ -1000,14 +1047,7 @@ pub fn setup_autocam(
                 )
                 .into());
             }
-            let dropped = file.keep_confident(want.ball_confidence, want.player_confidence);
-            if dropped > 0 {
-                log::info!(
-                    "Autocam: {dropped} saved detections are below this export's confidence                      (ball {:.2}, players {:.2}) and left out",
-                    want.ball_confidence,
-                    want.player_confidence
-                );
-            }
+            fit_replay(&mut file, &want, config);
             log::info!(
                 "Autocam: replaying saved detections from {} ({} frames) - no models are run",
                 cache.path.display(),
@@ -1156,19 +1196,12 @@ pub fn setup_autocam(
             } else {
                 log::info!("Autocam: field ROI filtering enabled");
             }
-            // Players count when their feet are on the field (far-side
-            // bodies rise above the outline). The ball is tested at its
-            // center; outside the field but near it (a high ball, a
-            // throw-in) it is kept as BALL_OUTSIDE_CLASS, which the
-            // tracker only uses to continue a track.
             Box::new(
-                RoiFilteredDetector::scheduled(Box::new(detector), schedule)
-                    .with_class_anchor(PLAYER_CLASS, RoiAnchor::Feet)
-                    .with_edge_tolerance(ROI_EDGE_TOLERANCE)
+                RoiFilteredDetector::with_mask(Box::new(detector), field_mask(schedule))
                     .with_outside_class(
                         BALL_CLASS,
                         BALL_OUTSIDE_CLASS,
-                        "ball_outside",
+                        BALL_OUTSIDE_NAME,
                         OutsideBand::default(),
                     ),
             )
