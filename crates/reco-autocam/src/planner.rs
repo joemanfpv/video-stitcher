@@ -22,7 +22,9 @@
 //! - **Half-court views** (basketball, off by default): while play is on
 //!   one half, that half's end of the field should be in view, so the
 //!   camera rests on the half-court view and only follows the ball across
-//!   (see [`PlannerConfig::half_court_weight`]).
+//!   (see [`PlannerConfig::half_court_weight`]); the half is let go just
+//!   before play moves to the other one, so the camera leads the ball
+//!   carrier there (see [`PlannerConfig::half_court_release_secs`]).
 //! - **Limits (hard):** zoom range, the panorama edges, maximum pan speed.
 //!
 //! Angles here are yaw in degrees; the zoom is the horizontal half-width
@@ -114,6 +116,18 @@ pub struct PlannerConfig {
     /// How far past midcourt (degrees) play must go before the half-court
     /// view switches sides, so play around the line doesn't flip it.
     pub half_court_switch_deg: f64,
+    /// Half-court views: let go of the half while play is about to move
+    /// to the other one - the half switches within this many seconds
+    /// (the ball is brought up or passed across) and the players are
+    /// already past midcourt or spread over both halves, or the ball is
+    /// lost - so the camera leads the ball carrier toward the waiting
+    /// players (or follows the players over) instead of holding the empty
+    /// half. `0` turns it off.
+    pub half_court_release_secs: f64,
+    /// While the half is let go: the players' rule weight (in place of
+    /// [`player_weight`](Self::player_weight) when higher), so the
+    /// frame leans toward the waiting players.
+    pub half_court_lead_weight: f64,
     /// Keep the view inside what the cameras cover: the widest zoom is
     /// capped at the panorama's narrowest height (see
     /// [`PlanScene::fov_cap_deg`]). Off allows black edges in exchange
@@ -186,6 +200,8 @@ impl Default for PlannerConfig {
             goal_hold_secs: 2.0,
             half_court_weight: 0.0,
             half_court_switch_deg: 8.0,
+            half_court_release_secs: 6.0,
+            half_court_lead_weight: 3.0,
             fit_coverage: true,
             tight_weight: 1.0,
             preferred_fov_deg: None,
@@ -261,6 +277,8 @@ impl PlannerConfig {
             ("goal_hold_secs", self.goal_hold_secs),
             ("half_court_weight", self.half_court_weight),
             ("half_court_switch_deg", self.half_court_switch_deg),
+            ("half_court_release_secs", self.half_court_release_secs),
+            ("half_court_lead_weight", self.half_court_lead_weight),
             ("tight_weight", self.tight_weight),
             ("preferred_weight", self.preferred_weight),
             ("still_weight", self.still_weight),
@@ -513,6 +531,9 @@ struct Grid {
     /// Field end of the half where play is, per step (half-court views):
     /// its yaw and whether it is the high (right-edge) end.
     half: Vec<Option<(f64, bool)>>,
+    /// Steps where the half is let go so the camera leads play to the
+    /// other half (see [`PlannerConfig::half_court_release_secs`]).
+    lead: Vec<bool>,
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -580,6 +601,8 @@ fn build_grid(
     }
 
     let mut band = vec![None; n];
+    // The median player, for half-court views.
+    let mut median = vec![None; n];
     let mut last: Option<(f64, &Vec<f64>)> = None;
     for k in 0..n {
         if players[k].is_some() {
@@ -595,6 +618,7 @@ fn build_grid(
                     percentile(&ys, cfg.player_band.0),
                     percentile(&ys, cfg.player_band.1),
                 ));
+                median[k] = Some(percentile(&ys, 0.5));
             }
         }
     }
@@ -640,7 +664,7 @@ fn build_grid(
             }
         }
     }
-    let half = half_court_ends(&ball, &band, scene, cfg);
+    let (half, lead) = half_court_ends(&ball, &band, &median, scene, cfg);
     Grid {
         ball,
         ball_w,
@@ -648,6 +672,7 @@ fn build_grid(
         band,
         goal,
         half,
+        lead,
     }
 }
 
@@ -657,22 +682,31 @@ fn build_grid(
 /// [`half_court_switch_deg`](PlannerConfig::half_court_switch_deg) past
 /// midcourt. `None` everywhere when the rule is off or the field ends
 /// are unknown, and before play is first located.
+///
+/// Also `None` where the half is let go ahead of a switch (see
+/// [`PlannerConfig::half_court_release_secs`]); those steps are marked
+/// in the second list.
+/// Players spread over both halves: the middle of the group (the player
+/// band) spans at least this share of the court.
+const SPREAD_SHARE: f64 = 0.3;
+
 fn half_court_ends(
     ball: &[f64],
     band: &[Option<(f64, f64)>],
+    median: &[Option<f64>],
     scene: &PlanScene,
     cfg: &PlannerConfig,
-) -> Vec<Option<(f64, bool)>> {
+) -> (Vec<Option<(f64, bool)>>, Vec<bool>) {
     let n = ball.len();
     let ends = match scene.goals_deg.as_slice() {
         [a, b] if cfg.half_court_weight > 0.0 && a.is_finite() && b.is_finite() && a != b => {
             (a.min(*b), a.max(*b))
         }
-        _ => return vec![None; n],
+        _ => return (vec![None; n], vec![false; n]),
     };
     let mid = (ends.0 + ends.1) * 0.5;
     let mut side: Option<(f64, bool)> = None;
-    (0..n)
+    let mut sides: Vec<Option<(f64, bool)>> = (0..n)
         .map(|k| {
             let play = if ball[k].is_finite() {
                 Some(ball[k])
@@ -691,7 +725,47 @@ fn half_court_ends(
             }
             side
         })
-        .collect()
+        .collect();
+    let mut lead = vec![false; n];
+    let reach = (cfg.half_court_release_secs / cfg.step_secs).round() as usize;
+    if reach == 0 {
+        return (sides, lead);
+    }
+    // The step at which each step's half next changes.
+    let mut next_switch = vec![usize::MAX; n];
+    for k in (0..n.saturating_sub(1)).rev() {
+        next_switch[k] = if sides[k + 1].map(|s| s.1) != sides[k].map(|s| s.1) {
+            k + 1
+        } else {
+            next_switch[k + 1]
+        };
+    }
+    let mut last_band = None;
+    for k in 0..n {
+        if band[k].is_some() {
+            last_band = band[k].zip(median[k]);
+        }
+        let (Some((_, high)), Some(((lo, hi), middle))) = (sides[k], last_band) else {
+            continue;
+        };
+        if next_switch[k] == usize::MAX || next_switch[k] - k > reach {
+            continue;
+        }
+        // Most players already on the half play is heading to (the
+        // median player past midcourt), or spread over both halves (the
+        // middle of the group across midcourt and over a good part of the
+        // court: not just a tight group crossing together).
+        let ahead = if high { middle < mid } else { middle > mid };
+        let spread = lo < mid && hi > mid && hi - lo >= SPREAD_SHARE * (ends.1 - ends.0);
+        // With the ball unknown the players are what moves play across:
+        // follow them over as soon as the switch is coming.
+        let lost = !ball[k].is_finite();
+        if ahead || spread || lost {
+            sides[k] = None;
+            lead[k] = true;
+        }
+    }
+    (sides, lead)
 }
 
 /// Forget ball sightings that stay put with no player near: runs of
@@ -1091,7 +1165,12 @@ fn solve_window(
         }
         if let Some((lo, hi)) = g.band[gk] {
             let m = cfg.player_margin_deg;
-            cover(&mut lp, k, Some(lo - m), Some(hi + m), cfg.player_weight);
+            let w = if g.lead[gk] {
+                cfg.player_weight.max(cfg.half_court_lead_weight)
+            } else {
+                cfg.player_weight
+            };
+            cover(&mut lp, k, Some(lo - m), Some(hi + m), w);
         }
         if let Some(goal) = goals[gk] {
             if goal
@@ -1491,6 +1570,90 @@ mod tests {
             "high half: {:?}",
             edge(22.0)
         );
+        assert!(ball_in_view(&plan, &s) > 0.95);
+    }
+
+    /// A bring-up: the ball sits at -50 deg (low half) with everyone
+    /// until 3 s, the players run up to around 40 deg by 5 s, then the
+    /// ball is walked up at 6 deg/s (slower than a fast attack).
+    fn bring_up(players_follow: bool) -> Vec<PlanSample> {
+        (0..300)
+            .map(|i| {
+                let t = i as f64 * 0.1;
+                let ball = if t < 5.0 {
+                    -50.0
+                } else {
+                    (-50.0 + (t - 5.0) * 6.0).min(40.0)
+                };
+                let team = if players_follow {
+                    ball
+                } else if t < 3.0 {
+                    -50.0
+                } else {
+                    -50.0 + ((t - 3.0) * 45.0).min(90.0)
+                };
+                PlanSample {
+                    secs: 100.0 + t,
+                    ball_yaw_deg: Some(ball),
+                    players_yaw_deg: Some((0..10).map(|p| team - 9.0 + 2.0 * p as f64).collect()),
+                }
+            })
+            .collect()
+    }
+
+    fn released(s: &[PlanSample], cfg: &PlannerConfig) -> Vec<f64> {
+        let (scene, _) = half_court();
+        let refs: Vec<&PlanSample> = s.iter().collect();
+        let n = s.len();
+        let g = build_grid(&refs, 100.0 - cfg.step_secs, n, &scene, cfg);
+        (0..n)
+            .filter(|&k| g.lead[k])
+            .map(|k| k as f64 * cfg.step_secs)
+            .collect()
+    }
+
+    #[test]
+    fn half_court_lets_go_before_play_crosses_to_waiting_players() {
+        let (_, cfg) = half_court();
+        // The ball passes 8 deg past midcourt at about 14.7 s.
+        let lead = released(&bring_up(false), &cfg);
+        let (first, last) = (lead[0], lead[lead.len() - 1]);
+        assert!((first - 8.7).abs() < 0.3, "released from {first}");
+        assert!((last - 14.6).abs() < 0.3, "released until {last}");
+        // Everyone brings it up together: the half holds until the group
+        // is over midcourt, a moment before the ball's switch.
+        let together = released(&bring_up(true), &cfg);
+        assert!(
+            together.len() as f64 * cfg.step_secs <= 1.5,
+            "released {together:?}"
+        );
+        // Off: never released.
+        let off = PlannerConfig {
+            half_court_release_secs: 0.0,
+            ..cfg
+        };
+        assert!(released(&bring_up(false), &off).is_empty());
+    }
+
+    #[test]
+    fn half_court_release_leads_the_ball_carrier() {
+        let (scene, cfg) = half_court();
+        let s = bring_up(false);
+        let hold = PlannerConfig {
+            half_court_release_secs: 0.0,
+            ..cfg.clone()
+        };
+        let right_edge = |c: &PlannerConfig, t: f64| {
+            let plan = plan_camera(&s, &scene, c).unwrap();
+            let (yaw, fov) = plan.at(100.0 + t).unwrap();
+            yaw + half_width_from_fov(fov, scene.aspect)
+        };
+        // Mid bring-up (ball near -10 deg): holding the low half keeps
+        // the frame's right edge short of the waiting players; let go,
+        // the frame leans toward them.
+        let (held, led) = (right_edge(&hold, 12.0), right_edge(&cfg, 12.0));
+        assert!(led > held + 5.0, "held {held:.1}, led {led:.1}");
+        let plan = plan_camera(&s, &scene, &cfg).unwrap();
         assert!(ball_in_view(&plan, &s) > 0.95);
     }
 
