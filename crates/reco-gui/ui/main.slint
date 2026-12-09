@@ -2985,8 +2985,9 @@ export component RecoApp inherits Window {
                     }
                 }
 
-                // AI camera review: tip, why, and the timeline strip.
-                if root.review-mode && root.files-loaded && !root.export-in-progress: Rectangle {
+                // AI camera review: tip, why, and the timeline strip. Framing
+                // takes its place while open; the review re-plans after.
+                if root.review-mode && !root.framing-mode && root.files-loaded && !root.export-in-progress: Rectangle {
                     width: min(parent.width - 24px, 980px);
                     height: review-bar.preferred-height + 16px;
                     x: (parent.width - self.width) / 2;

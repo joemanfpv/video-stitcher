@@ -713,9 +713,78 @@ fn clock(secs: f64) -> String {
     }
 }
 
+/// Decides when an open review is re-planned: once what it would be
+/// built from (its key) has stayed different from what it was built
+/// from for a moment, so a slider drag re-plans once, at the end.
+#[derive(Debug, Default)]
+pub struct RebuildWatch {
+    /// The key the review was last built from; `None` while closed.
+    built: Option<String>,
+    /// A different key, and when it was first seen.
+    changed: Option<(String, std::time::Instant)>,
+}
+
+impl RebuildWatch {
+    /// The review is being built from `key`.
+    pub fn built(&mut self, key: String) {
+        self.built = Some(key);
+        self.changed = None;
+    }
+
+    /// The review closed: nothing to watch.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// `key` is what the review would be built from at `now`: whether
+    /// to re-plan it, the key having stayed changed for `settle`.
+    pub fn check(
+        &mut self,
+        key: String,
+        now: std::time::Instant,
+        settle: std::time::Duration,
+    ) -> bool {
+        if self.built.as_ref().is_none_or(|b| *b == key) {
+            self.changed = None;
+            return false;
+        }
+        match &self.changed {
+            Some((k, since)) if *k == key => now.duration_since(*since) >= settle,
+            _ => {
+                self.changed = Some((key, now));
+                false
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_watch_waits_for_settings_to_settle() {
+        use std::time::{Duration, Instant};
+        let settle = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut w = RebuildWatch::default();
+        assert!(!w.check("a".into(), at(0), settle), "closed: nothing to do");
+        w.built("a".into());
+        assert!(!w.check("a".into(), at(0), settle));
+        // A slider drag: each new value restarts the wait.
+        assert!(!w.check("b".into(), at(0), settle));
+        assert!(!w.check("c".into(), at(800), settle));
+        assert!(!w.check("c".into(), at(1500), settle));
+        assert!(w.check("c".into(), at(1800), settle));
+        // Changed and back: no rebuild.
+        w.built("c".into());
+        assert!(!w.check("d".into(), at(2000), settle));
+        assert!(!w.check("c".into(), at(3500), settle));
+        assert!(!w.check("c".into(), at(5000), settle));
+        w.clear();
+        assert!(!w.check("e".into(), at(6000), settle));
+    }
 
     fn moment(start: f64, end: f64) -> OffPlay {
         OffPlay {

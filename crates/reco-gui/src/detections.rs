@@ -51,6 +51,27 @@ pub struct CacheChoice {
 }
 
 /// The saved detections files of a match: the file, then its backup.
+/// The saved detections files for `left` (the file and its backup) and
+/// when each last changed, as text: changes when an export saves new
+/// detections.
+pub fn saved_stamp(left: &InputPath) -> String {
+    let main = path_for(left);
+    let backup = backup_path(&main);
+    [main, backup]
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(p).ok()?;
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis());
+            Some(format!("{}:{}:{modified}", p.display(), meta.len()))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn saved_files(left: &InputPath) -> Vec<(PathBuf, std::io::Result<CacheFile>)> {
     let main = path_for(left);
     let backup = backup_path(&main);

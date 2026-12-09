@@ -408,6 +408,12 @@ struct AppState {
     /// The review being built in the background.
     #[cfg(feature = "autocam")]
     review_pending: ReviewSlot,
+    /// When to re-plan the open review after a setting changes.
+    #[cfg(feature = "autocam")]
+    review_watch: review::RebuildWatch,
+    /// When the review's settings were last compared.
+    #[cfg(feature = "autocam")]
+    review_watch_at: Option<Instant>,
     /// The review's boxes as last drawn, for hover tips.
     #[cfg(feature = "autocam")]
     review_boxes: Vec<review::OverlayBox>,
@@ -670,6 +676,10 @@ impl AppState {
             review: None,
             #[cfg(feature = "autocam")]
             review_pending: ReviewSlot::default(),
+            #[cfg(feature = "autocam")]
+            review_watch: review::RebuildWatch::default(),
+            #[cfg(feature = "autocam")]
+            review_watch_at: None,
             #[cfg(feature = "autocam")]
             review_boxes: Vec::new(),
             #[cfg(feature = "autocam")]
@@ -1360,6 +1370,13 @@ impl AppState {
             IntentTranslator::new(&mut self.pose)
                 .dispatch(ControlIntent::Pose(PoseIntent::SetFovDeg(cap)));
         }
+    }
+
+    /// The user's constrained-look choice: the camera review turns the
+    /// constrained look off while open and restores this on closing.
+    fn constrained_look_choice(&self) -> bool {
+        self.review_restore
+            .map_or(self.use_constrained_look, |(_, constrained)| constrained)
     }
 
     /// The widest view the export can show: the planned camera's zoom
@@ -3271,7 +3288,7 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         let mut s = state_ref.borrow_mut();
-        let cap = s.export_fov_cap().filter(|_| s.use_constrained_look);
+        let cap = s.export_fov_cap().filter(|_| s.constrained_look_choice());
         let on = app.get_framing_mode();
         s.framing_fov_cap = if on { cap } else { None };
         app.set_framing_fov_cap(cap.unwrap_or(0.0));
@@ -4065,7 +4082,7 @@ fn main() -> anyhow::Result<()> {
         };
         let mut fov = f64::from(s.pose.current_fov_deg());
         if let Some(cap) = s.export_fov_cap()
-            && s.use_constrained_look
+            && s.constrained_look_choice()
         {
             fov = fov.min(f64::from(cap));
         }
@@ -5247,6 +5264,12 @@ fn main() -> anyhow::Result<()> {
                         crate::toast::sync_to_ui(&s.toasts, &app);
                     }
                 }
+            }
+
+            // Re-plan an open camera review when its settings change.
+            #[cfg(feature = "autocam")]
+            if let Some(app) = app_weak.upgrade() {
+                watch_review_settings(&mut s, &app);
             }
 
             // Expire aged toasts (Tier 3a).
@@ -7895,6 +7918,7 @@ fn seek_to_secs(s: &mut AppState, secs: f64) {
 #[cfg(feature = "autocam")]
 fn close_review(s: &mut AppState, app: &RecoApp) {
     s.review = None;
+    s.review_watch.clear();
     s.review_boxes.clear();
     select_review_ball(s, app, None);
     s.review_camera_view = false;
@@ -7919,10 +7943,66 @@ fn close_review(s: &mut AppState, app: &RecoApp) {
     sync_review_moments(s, app);
 }
 
+/// What the review is built from, as text: the export (and AI camera)
+/// settings, the field masks, the output size and the saved detections
+/// files. The open review is re-planned when it changes.
+#[cfg(feature = "autocam")]
+fn review_key(app: &RecoApp, s: &AppState) -> String {
+    let ac = autocam_ui_config(
+        app,
+        &s.field_masks,
+        &s.not_ball,
+        s.camera_framing,
+        &s.recording_sync,
+    );
+    let roi = s.calibration.as_ref().and_then(|c| c.field_roi.as_ref());
+    let left = s.left_input.clone().or_else(|| {
+        s.left_path
+            .clone()
+            .map(reco_io::stitch_job::InputPath::Single)
+    });
+    format!(
+        "{}|{}|{}x{}|{}|{}",
+        serde_json::to_string(&ac).unwrap_or_default(),
+        serde_json::to_string(&roi).unwrap_or_default(),
+        app.get_export_width(),
+        app.get_export_height(),
+        s.vertical_scale(),
+        left.as_ref()
+            .map(crate::detections::saved_stamp)
+            .unwrap_or_default()
+    )
+}
+
+/// Re-plan the open review once its settings have changed and settled
+/// (checked twice a second).
+#[cfg(feature = "autocam")]
+fn watch_review_settings(s: &mut AppState, app: &RecoApp) {
+    if s.review.is_none() || app.get_review_busy() {
+        return;
+    }
+    let now = Instant::now();
+    if s.review_watch_at
+        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500))
+    {
+        return;
+    }
+    s.review_watch_at = Some(now);
+    let key = review_key(app, s);
+    if s.review_watch.check(key, now, Duration::from_secs(1)) {
+        log::info!("Camera review: settings changed, re-planning");
+        start_review_build(s, app);
+        if app.get_review_busy() {
+            app.set_review_status("Settings changed: re-planning the camera...".into());
+        }
+    }
+}
+
 /// Build the review on a worker thread from the current settings (the
 /// result arrives through `review-ready`), or say why it can't be.
 #[cfg(feature = "autocam")]
-fn start_review_build(s: &AppState, app: &RecoApp) {
+fn start_review_build(s: &mut AppState, app: &RecoApp) {
+    s.review_watch.built(review_key(app, s));
     let inputs = match review_inputs(app, s) {
         Ok(i) => i,
         Err(e) => {
@@ -8001,7 +8081,7 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         // The export settings live in the export panel: load the saved
         // ones if the Export window hasn't been opened yet.
         seed_export_panel(&mut s, &app);
-        start_review_build(&s, &app);
+        start_review_build(&mut s, &app);
     });
 
     let app_weak = app.as_weak();
