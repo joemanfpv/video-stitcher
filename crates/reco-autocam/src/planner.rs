@@ -128,6 +128,12 @@ pub struct PlannerConfig {
     /// [`player_weight`](Self::player_weight) when higher), so the
     /// frame leans toward the waiting players.
     pub half_court_lead_weight: f64,
+    /// With goals marked on the field mask: how far inside the frame edge
+    /// (degrees) a goal is held when the frame reaches for it (half-court
+    /// views, fast attacks), so the basket sits in the picture rather
+    /// than on its edge. The field ends passed in
+    /// [`PlanScene::goals_deg`] are the goals moved this far outward.
+    pub goal_inset_deg: f64,
     /// Keep the view inside what the cameras cover: the widest zoom is
     /// capped at the panorama's narrowest height (see
     /// [`PlanScene::fov_cap_deg`]). Off allows black edges in exchange
@@ -202,6 +208,7 @@ impl Default for PlannerConfig {
             half_court_switch_deg: 8.0,
             half_court_release_secs: 6.0,
             half_court_lead_weight: 3.0,
+            goal_inset_deg: 10.0,
             fit_coverage: true,
             tight_weight: 1.0,
             preferred_fov_deg: None,
@@ -279,6 +286,7 @@ impl PlannerConfig {
             ("half_court_switch_deg", self.half_court_switch_deg),
             ("half_court_release_secs", self.half_court_release_secs),
             ("half_court_lead_weight", self.half_court_lead_weight),
+            ("goal_inset_deg", self.goal_inset_deg),
             ("tight_weight", self.tight_weight),
             ("preferred_weight", self.preferred_weight),
             ("still_weight", self.still_weight),

@@ -785,12 +785,14 @@ struct PlanInputs {
 }
 
 /// Lay the hindsight ball path and the players out as planner samples;
-/// goals come from the field mask's ends, the level pitch from the config
-/// or the players' median height against the horizon.
+/// goals come from the field mask's ends (measured in the frame rendered
+/// with true view aspect `aspect`, see [`EndFit`]), the level pitch from the
+/// config or the players' median height against the horizon.
 fn plan_inputs(
     calibration: &reco_core::calibration::MatchCalibration,
     config: &AutocamConfig,
     planner: &planner::PlannerConfig,
+    aspect: f32,
     steps: &detections_cache::BallSteps,
     path: &[Option<usize>],
 ) -> PlanInputs {
@@ -836,9 +838,17 @@ fn plan_inputs(
             0.0
         }
     };
-    let goals_deg = field_end_yaws(calibration, config);
+    let times: Vec<f64> = steps.steps.iter().map(|s| s.t).collect();
+    let fit = EndFit::new(calibration, aspect, planner, level_pitch_rad);
+    let (goals_deg, how) = field_end_yaws(
+        calibration,
+        config,
+        &times,
+        planner.goal_inset_deg,
+        fit.as_ref(),
+    );
     match goals_deg.as_slice() {
-        [a, b] => log::info!("Planned camera: field ends (goals) at {a:.0} and {b:.0} deg"),
+        [a, b] => log::info!("Planned camera: field ends (goals) at {a:.0} and {b:.0} deg ({how})"),
         _ => log::info!("Planned camera: no field mask, so no goal-ahead framing"),
     }
     PlanInputs {
@@ -848,31 +858,213 @@ fn plan_inputs(
     }
 }
 
-/// The yaws (degrees) of the field's two ends: the outermost corners of
-/// the first field mask, mapped into the panorama. Empty without a mask.
+/// The field ends (degrees) the planner frames toward in "goal ahead" and
+/// half-court views, and where they came from (for the log). They come
+/// from the field mask in effect over most of `times` (source seconds of
+/// the planned steps; empty: the last mask). Goals marked on that mask
+/// give the ends, each moved `inset` degrees outward so a goal the frame
+/// reaches for sits that far inside its edge; a side without a marked
+/// goal uses the mask's outermost corner, as do both without marks. Empty
+/// without a mask.
 fn field_end_yaws(
     calibration: &reco_core::calibration::MatchCalibration,
     config: &AutocamConfig,
-) -> Vec<f64> {
-    let Some(change) = field_mask_schedule(config).into_iter().next() else {
-        return Vec::new();
-    };
-    let map = panorama_map(calibration);
-    let yaws: Vec<f64> = [
-        (CameraId::Left, &change.roi.left),
-        (CameraId::Right, &change.roi.right),
-    ]
-    .into_iter()
-    .flat_map(|(cam, pts)| pts.iter().map(move |p| (cam, p)))
-    .filter_map(|(cam, p)| map(cam, p[0] as f32, p[1] as f32))
-    .map(|(yaw, _)| f64::from(yaw).to_degrees())
-    .collect();
-    if yaws.len() < 2 {
-        return Vec::new();
+    times: &[f64],
+    inset: f64,
+    fit: Option<&EndFit>,
+) -> (Vec<f64>, String) {
+    let mut schedule = field_mask_schedule(config);
+    if schedule.is_empty() {
+        return (Vec::new(), String::new());
     }
-    let lo = yaws.iter().copied().fold(f64::INFINITY, f64::min);
-    let hi = yaws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    vec![lo, hi]
+    schedule.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    let idx = main_mask(&schedule, times);
+    let roi = &schedule[idx].roi;
+    let map = panorama_map(calibration);
+    // Each point as (the low end, the high end) it makes.
+    let yaw = |cam: CameraId, x: f64, y: f64| {
+        map(cam, x as f32, y as f32).map(|(yaw, pitch)| match fit {
+            Some(f) => {
+                let raw = f64::from(yaw).to_degrees();
+                (
+                    f.edge_yaw(yaw, pitch, false).unwrap_or(raw),
+                    f.edge_yaw(yaw, pitch, true).unwrap_or(raw),
+                )
+            }
+            None => {
+                let d = f64::from(yaw).to_degrees();
+                (d, d)
+            }
+        })
+    };
+    let corners: Vec<(f64, f64)> = [(CameraId::Left, &roi.left), (CameraId::Right, &roi.right)]
+        .into_iter()
+        .flat_map(|(cam, pts)| pts.iter().map(move |p| (cam, p)))
+        .filter_map(|(cam, p)| yaw(cam, p[0], p[1]))
+        .collect();
+    let goals: Vec<(f64, f64)> = roi
+        .goals
+        .iter()
+        .filter_map(|g| {
+            let cam = match g.camera {
+                reco_core::calibration::MarkCamera::Left => CameraId::Left,
+                reco_core::calibration::MarkCamera::Right => CameraId::Right,
+            };
+            yaw(cam, g.x, g.y)
+        })
+        .collect();
+    let from = format!(
+        "mask from {:.1} s{}",
+        schedule[idx].start_secs,
+        if fit.is_some() {
+            ", measured in the rendered frame"
+        } else {
+            ""
+        }
+    );
+    match field_ends(&corners, &goals, inset) {
+        Some(((lo, hi), how)) => (vec![lo, hi], format!("{how}, {from}")),
+        None => (Vec::new(), String::new()),
+    }
+}
+
+/// Measures field points against the frame the planned camera renders.
+///
+/// The planner works in panorama yaw and takes a frame to span its centre
+/// yaw plus and minus a half-width. The rendered frame differs: the rig's
+/// tilt and roll and the picture height move points sideways, most of
+/// all toward the panorama ends. So a field end is placed where the
+/// planner's frame edge must be for the end to be on the rendered edge.
+struct EndFit {
+    proj: reco_core::render::view_projection::ViewProjector,
+    level: reco_core::lens::rig_correction::RigLevel,
+    level_pitch: f32,
+    fov_deg: f32,
+    half_deg: f64,
+}
+
+impl EndFit {
+    /// For frames of true view aspect `aspect` (the output's, narrowed
+    /// by a picture height below 1; see
+    /// [`view_aspect`](reco_core::render::pipeline::StitchPipeline::view_aspect)),
+    /// held at `level_pitch` (radians against the horizon) and measured
+    /// at the widest zoom, where the ends are framed. `None` (and a
+    /// warning) when the shape is invalid.
+    fn new(
+        calibration: &reco_core::calibration::MatchCalibration,
+        aspect: f32,
+        planner: &planner::PlannerConfig,
+        level_pitch: f32,
+    ) -> Option<Self> {
+        // Sideways, a picture height below 1 is the same as a narrower
+        // output at full height (and above 1 changes only the height), so
+        // the true view aspect at full height measures x exactly.
+        let proj = match reco_core::render::view_projection::ViewProjector::from_calibration(
+            calibration,
+            aspect,
+            1.0,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("Planned camera: field ends not fitted to the frame: {e}");
+                return None;
+            }
+        };
+        Some(Self {
+            proj,
+            level: reco_core::lens::rig_correction::RigLevel::from_calibration(calibration),
+            level_pitch,
+            fov_deg: planner.fov_wide_deg as f32,
+            half_deg: planner::half_width_from_fov(planner.fov_wide_deg, f64::from(aspect)),
+        })
+    }
+
+    /// The yaw (degrees) the planner's frame edge must reach for the
+    /// panorama direction (`yaw`, `pitch`, radians) to be on the rendered
+    /// frame's edge: the high (left on screen) edge when `high`, else the
+    /// low (right) one. `None` when no aim puts it there.
+    fn edge_yaw(&self, yaw: f32, pitch: f32, high: bool) -> Option<f64> {
+        let target = if high { 0.0 } else { 1.0 };
+        // Inside the frame, short of the edge, with the camera aimed at
+        // `aim` (degrees); behind the view counts as past it.
+        let inside = |aim: f64| {
+            let a = (aim as f32).to_radians();
+            let p = self.level.world_pitch_for_level(a, self.level_pitch);
+            self.proj
+                .project(a, p, self.fov_deg, yaw, pitch)
+                .is_some_and(|(x, _)| if high { x > target } else { x < target })
+        };
+        // Aiming away from the point moves it toward that edge.
+        let away = if high { -1.0 } else { 1.0 };
+        let mut near = f64::from(yaw).to_degrees();
+        let mut far = near + away * 90.0;
+        if !inside(near) || inside(far) {
+            return None;
+        }
+        for _ in 0..40 {
+            let mid = 0.5 * (near + far);
+            if inside(mid) {
+                near = mid;
+            } else {
+                far = mid;
+            }
+        }
+        // The planner's edge for that aim.
+        Some(near - away * self.half_deg)
+    }
+}
+
+/// Index of the mask (in `schedule`, sorted by start) in effect over the
+/// most of `times`, the later on a tie; the last mask without times.
+/// `schedule` must not be empty.
+fn main_mask(schedule: &[reco_core::calibration::FieldRoiChange], times: &[f64]) -> usize {
+    if times.is_empty() {
+        return schedule.len() - 1;
+    }
+    let mut counts = vec![0usize; schedule.len()];
+    for &t in times {
+        if let Some((i, _)) = reco_core::calibration::active_field_roi(schedule, t) {
+            counts[i] += 1;
+        }
+    }
+    (0..schedule.len())
+        .max_by_key(|&i| (counts[i], i))
+        .unwrap_or(0)
+}
+
+/// The field ends (low, high yaw, degrees) from a mask's corners and its
+/// marked goals, each given as (the low end, the high end) it makes (see
+/// [`EndFit::edge_yaw`]; the same yaw twice without one), and how they
+/// were found: two goals give both ends, moved `inset` outward; one goal
+/// replaces the nearer corner end; without goals the outermost corners.
+/// `None` when there is not enough.
+fn field_ends(
+    corners: &[(f64, f64)],
+    goals: &[(f64, f64)],
+    inset: f64,
+) -> Option<((f64, f64), &'static str)> {
+    let span = |v: &[(f64, f64)]| {
+        (v.len() >= 2).then(|| {
+            (
+                v.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+                v.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+            )
+        })
+    };
+    let ends = match (span(goals), span(corners), goals) {
+        (Some((lo, hi)), _, _) => ((lo - inset, hi + inset), "marked goals"),
+        (None, Some((lo, hi)), &[(g_lo, g_hi)]) => (
+            if (g_lo + g_hi) * 0.5 - lo < hi - (g_lo + g_hi) * 0.5 {
+                (g_lo - inset, hi)
+            } else {
+                (lo, g_hi + inset)
+            },
+            "one marked goal and the mask's far corner",
+        ),
+        (None, Some(c), _) => (c, "the mask's outermost corners"),
+        (None, None, _) => return None,
+    };
+    (ends.0.0 < ends.0.1).then_some(ends)
 }
 
 /// The name of [`BALL_OUTSIDE_CLASS`] in the detector's class names.
@@ -1065,7 +1257,15 @@ pub fn setup_autocam(
                     config.sway_corrections.as_deref(),
                     &config.not_ball,
                 );
-                plan = Some(plan_inputs(&calibration, config, planner, &steps, &path));
+                let aspect = target.pipeline().view_aspect_ratio();
+                plan = Some(plan_inputs(
+                    &calibration,
+                    config,
+                    planner,
+                    aspect,
+                    &steps,
+                    &path,
+                ));
                 replay
             } else if config.ball_hindsight {
                 hindsight_replay(
@@ -1312,7 +1512,23 @@ pub fn setup_autocam(
                 if let (Some(planner), planner::PlanMode::Light) =
                     (&config.planned_camera, config.planned_camera_mode)
                 {
-                    let goals = field_end_yaws(target.pipeline().calibration(), config);
+                    // The tilt is only known up front when set; otherwise
+                    // the ends are the mask's panorama yaws.
+                    let fit = planner.pitch_deg.and_then(|p| {
+                        EndFit::new(
+                            target.pipeline().calibration(),
+                            target.pipeline().view_aspect_ratio(),
+                            planner,
+                            (p as f32).to_radians(),
+                        )
+                    });
+                    let (goals, _) = field_end_yaws(
+                        target.pipeline().calibration(),
+                        config,
+                        &[],
+                        planner.goal_inset_deg,
+                        fit.as_ref(),
+                    );
                     log::info!(
                         "Tracking mode: planned camera, light (re-planned every {:.1} s over \
                          the lookahead; goals {})",
@@ -1381,6 +1597,54 @@ pub fn setup_autocam(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_ends_prefer_marked_goals() {
+        let same = |v: &[f64]| v.iter().map(|&y| (y, y)).collect::<Vec<_>>();
+        // Skewed view: the far corner is well past the goal.
+        let corners = same(&[-80.0, -40.0, 30.0, 70.0]);
+        assert_eq!(
+            field_ends(&corners, &[], 10.0),
+            Some(((-80.0, 70.0), "the mask's outermost corners"))
+        );
+        assert_eq!(
+            field_ends(&corners, &same(&[-62.0, 60.0]), 10.0),
+            Some(((-72.0, 70.0), "marked goals"))
+        );
+        // One goal: it replaces the nearer end only.
+        assert_eq!(
+            field_ends(&corners, &same(&[-62.0]), 10.0).unwrap().0,
+            (-72.0, 70.0)
+        );
+        assert_eq!(
+            field_ends(&corners, &same(&[55.0]), 10.0).unwrap().0,
+            (-80.0, 65.0)
+        );
+        assert_eq!(field_ends(&[], &same(&[-62.0]), 10.0), None);
+        assert_eq!(
+            field_ends(&[], &same(&[-62.0, 60.0]), 0.0).unwrap().0,
+            (-62.0, 60.0)
+        );
+        // Points measured in the frame: the low end takes each point's
+        // low-edge yaw, the high end its high-edge yaw.
+        let fitted = [(-85.0, -75.0), (60.0, 72.0)];
+        assert_eq!(field_ends(&fitted, &[], 0.0).unwrap().0, (-85.0, 72.0));
+    }
+
+    #[test]
+    fn main_mask_is_the_one_in_effect_longest() {
+        use reco_core::calibration::{FieldRoi, FieldRoiChange};
+        let at = |start_secs| FieldRoiChange {
+            start_secs,
+            roi: FieldRoi::default(),
+        };
+        // Re-drawn twice in the first half minute, then left alone.
+        let schedule = [at(1.0), at(28.0), at(31.7)];
+        let times: Vec<f64> = (0..3000).map(f64::from).collect();
+        assert_eq!(main_mask(&schedule, &times), 2);
+        assert_eq!(main_mask(&schedule, &times[..20]), 0);
+        assert_eq!(main_mask(&schedule, &[]), 2, "no times: the last");
+    }
 
     #[test]
     fn model_path_validation_accepts_files_and_directories() {

@@ -11,4 +11,5 @@ pub mod renderer;
 pub mod scene;
 pub mod seam_match;
 pub mod stitch_renderer;
+pub mod view_projection;
 pub mod viewport;

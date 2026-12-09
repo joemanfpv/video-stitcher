@@ -351,8 +351,11 @@ fn median(v: &[f64]) -> f64 {
 /// Build the review for `config`'s saved detections (its
 /// [`detections`](AutocamConfig::detections) file) and planned camera.
 ///
-/// `coverage` and `aspect` (width / height) are the export renderer's,
-/// as the planned camera sees them; `fps` is the source's frame rate.
+/// `coverage` and `aspect` are the export renderer's, as the planned
+/// camera sees them: `aspect` is the true view aspect (the output's width
+/// / height narrowed by a picture height below 1, see
+/// [`view_aspect`](reco_core::render::pipeline::StitchPipeline::view_aspect));
+/// `fps` is the source's frame rate.
 /// Fails when the config has no planned camera or saved detections, or
 /// they can't be read; detections made with other settings are reviewed
 /// with [`Review::stale`] set.
@@ -477,7 +480,7 @@ pub fn review(
         });
     }
 
-    let inputs = plan_inputs(calibration, config, planner, &steps, &path);
+    let inputs = plan_inputs(calibration, config, planner, aspect, &steps, &path);
     let level = RigLevel::from_calibration(calibration);
     let scene = crate::panners::planned::plan_scene(
         coverage,

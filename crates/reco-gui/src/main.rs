@@ -7693,11 +7693,13 @@ fn review_inputs(app: &RecoApp, s: &AppState) -> Result<ReviewInputs, String> {
         app.get_export_width().max(1),
         app.get_export_height().max(1),
     );
+    // The export plans with the view's true shape: a picture height below
+    // 1 narrows it (see StitchPipeline::view_aspect).
     Ok(ReviewInputs {
         calibration,
         config,
         coverage,
-        aspect: w as f32 / h as f32,
+        aspect: w as f32 / h as f32 * s.vertical_scale().min(1.0),
         fps,
         masks,
     })

@@ -27,6 +27,11 @@ use crate::planner::{
 /// the tightest and widest shots) and the widest zoom. `coverage` is the
 /// renderer's (none: the whole circle, the configured widest zoom) and
 /// `aspect` the output's width / height.
+///
+/// The view's centre must stay on the coverage (see [`centre_reach`]).
+/// With black edges allowed (`fit_coverage` off) the frame's edges may
+/// go half a frame past that, so a field end beyond where the centre can
+/// go still comes into view; otherwise the edges stay on the coverage.
 pub fn plan_scene(
     coverage: Option<&reco_core::projection::CoverageBoundary>,
     aspect: f32,
@@ -65,8 +70,17 @@ pub fn plan_scene(
             }
         };
         let at = |yaw: f32| clamp(level.world_pitch_for_level(yaw, level_pitch_rad));
-        lo = lo.max(f64::from(cov.yaw_range_at(at(edge_lo)).0).to_degrees());
-        hi = hi.min(f64::from(cov.yaw_range_at(at(edge_hi)).1).to_degrees());
+        let (r_lo, r_hi) = centre_reach(edge_lo, edge_hi, |yaw| {
+            let (a, b) = cov.yaw_range_at(at(yaw));
+            a <= yaw && yaw <= b
+        });
+        let past = if config.fit_coverage {
+            0.0
+        } else {
+            crate::planner::half_width_from_fov(fov, aspect)
+        };
+        lo = lo.max((f64::from(r_lo).to_degrees() - past).max(f64::from(edge_lo).to_degrees()));
+        hi = hi.min((f64::from(r_hi).to_degrees() + past).min(f64::from(edge_hi).to_degrees()));
     }
     if lo >= hi {
         lo = f64::from(edge_lo).to_degrees();
@@ -79,6 +93,39 @@ pub fn plan_scene(
         aspect,
         goals_deg: goals_deg.to_vec(),
     }
+}
+
+/// The range of camera yaws (radians, within `edge_lo..edge_hi`) around
+/// the middle where `inside(yaw)` holds: the view centred there, at the
+/// tilt it is held at, is on the cameras' coverage. Scanned outward from
+/// the middle in small steps, because a held tilt follows the rig's lean:
+/// toward a panorama end it can run off the coverage's top or bottom even
+/// though the yaws before that are fine, so the ends alone can't be
+/// tested. Gaps up to 5 degrees are stepped over (the coverage table can
+/// have a stray short row). The edges themselves when the middle isn't
+/// inside.
+fn centre_reach(edge_lo: f32, edge_hi: f32, inside: impl Fn(f32) -> bool) -> (f32, f32) {
+    const STEP: f32 = 0.25 * std::f32::consts::PI / 180.0;
+    const MAX_GAP: f32 = 5.0 * std::f32::consts::PI / 180.0;
+    let mid = (edge_lo + edge_hi) * 0.5;
+    // Also catches NaN edges.
+    if edge_lo.partial_cmp(&edge_hi) != Some(std::cmp::Ordering::Less) || !inside(mid) {
+        return (edge_lo, edge_hi);
+    }
+    let walk = |dir: f32, edge: f32| {
+        let mut last_inside = mid;
+        let mut at = mid;
+        loop {
+            at += dir * STEP;
+            if (at - edge) * dir > 0.0 || (at - last_inside).abs() > MAX_GAP {
+                return last_inside;
+            }
+            if inside(at) {
+                last_inside = at;
+            }
+        }
+    };
+    (walk(-1.0, edge_lo), walk(1.0, edge_hi))
 }
 
 /// The pose for planned (yaw, FOV) at the held level pitch.
@@ -482,6 +529,64 @@ mod tests {
         // The test rig is level: the level pitch is the world pitch.
         assert!((early.pitch - 0.1).abs() < 1e-5, "{early:?}");
         assert!(early.fov_degrees.is_some());
+    }
+
+    #[test]
+    fn centre_reach_scans_past_stray_rows_to_the_real_edge() {
+        let d = |deg: f32| deg.to_radians();
+        let near = |a: f32, b: f32| (a - b).abs() < d(0.3);
+        // Inside up to 87 deg, with a stray 1-degree hole at 57: the
+        // range runs to 87, not to the hole (or to the 135 edge).
+        let (lo, hi) = centre_reach(d(-90.0), d(135.0), |y| {
+            (d(-82.0)..=d(87.0)).contains(&y) && !(d(57.0)..d(58.0)).contains(&y)
+        });
+        assert!(near(lo, d(-82.0)) && near(hi, d(87.0)), "{lo} {hi}");
+        // A gap wider than 5 degrees ends it.
+        let (_, hi) = centre_reach(d(-90.0), d(135.0), |y| {
+            y <= d(40.0) || (d(50.0)..=d(87.0)).contains(&y)
+        });
+        assert!(near(hi, d(40.0)), "{hi}");
+        // The middle off the coverage: the edges.
+        assert_eq!(
+            centre_reach(d(-90.0), d(135.0), |_| false),
+            (d(-90.0), d(135.0))
+        );
+    }
+
+    #[test]
+    fn black_edges_let_the_frame_reach_past_the_centre_limit() {
+        let cal = calibration();
+        let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
+            &cal.layout,
+            16.0 / 9.0,
+        );
+        let cov = reco_core::projection::CoverageBoundary::from_calibration(&cal, &scene);
+        let level = RigLevel::from_calibration(&cal);
+        let at = |fit_coverage| {
+            let cfg = PlannerConfig {
+                fit_coverage,
+                ..Default::default()
+            };
+            plan_scene(Some(&cov), 16.0 / 9.0, &level, 0.0, &cfg, &[])
+        };
+        let (fit, black) = (at(true), at(false));
+        let (edge_lo, edge_hi) = cov.yaw_range();
+        assert!(
+            black.view_yaw_min_deg <= fit.view_yaw_min_deg,
+            "{black:?} vs {fit:?}"
+        );
+        assert!(
+            black.view_yaw_max_deg >= fit.view_yaw_max_deg,
+            "{black:?} vs {fit:?}"
+        );
+        assert!(
+            black.view_yaw_max_deg - black.view_yaw_min_deg
+                > fit.view_yaw_max_deg - fit.view_yaw_min_deg + 1.0,
+            "{black:?} vs {fit:?}"
+        );
+        // Never past the panorama itself.
+        assert!(black.view_yaw_min_deg >= f64::from(edge_lo).to_degrees() - 1e-6);
+        assert!(black.view_yaw_max_deg <= f64::from(edge_hi).to_degrees() + 1e-6);
     }
 
     #[test]
