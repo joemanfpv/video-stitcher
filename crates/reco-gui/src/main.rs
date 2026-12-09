@@ -22,6 +22,7 @@ mod detections;
 mod edit_file;
 mod export;
 mod export_queue;
+mod export_worker;
 mod field_masks;
 mod game_log;
 mod playback;
@@ -302,7 +303,7 @@ struct AppState {
     /// when the export finishes (via try_recv on export_rx).
     export_thread: Option<std::thread::JoinHandle<()>>,
     /// Receives export completion notifications from the worker.
-    export_rx: Option<std::sync::mpsc::Receiver<ExportOutcome>>,
+    export_rx: Option<std::sync::mpsc::Receiver<(ExportOutcome, Option<String>)>>,
     /// Exports queued to run later (saved with the GUI settings).
     export_queue: crate::export_queue::ExportQueue,
     /// The queue is running: each finished export starts the next.
@@ -1773,6 +1774,34 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Logging for an export worker: always to `reco-export-worker.log` next
+/// to the GUI's log (the worker has no console), started fresh each run.
+fn init_worker_tracing() {
+    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+
+    let _ = tracing_log::LogTracer::init();
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,ort::logging=warn"));
+    let Some(path) = log_file_path().map(|p| p.with_file_name("reco-export-worker.log")) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(file) = std::fs::File::create(&path) {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(
+                fmt::layer()
+                    .with_target(true)
+                    .with_level(true)
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file)),
+            )
+            .try_init();
+    }
+}
+
 /// Platform-appropriate log file path.
 ///
 /// - Windows: next to executable (`reco-gui.log`)
@@ -1846,6 +1875,17 @@ fn sync_cal_layout_ui(app: &RecoApp, layout: &reco_core::calibration::PlaneLayou
 }
 
 fn main() -> anyhow::Result<()> {
+    // `reco-gui --export-worker <job.json>`: run one export, no window.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == export_worker::WORKER_ARG) {
+        let Some(job) = args.get(2) else {
+            anyhow::bail!("{} needs a job file", export_worker::WORKER_ARG);
+        };
+        init_worker_tracing();
+        install_panic_hook();
+        reco_io::init();
+        std::process::exit(export_worker::run_worker(std::path::Path::new(job)));
+    }
     init_tracing();
     install_panic_hook();
     reco_io::init();
@@ -5035,9 +5075,15 @@ fn main() -> anyhow::Result<()> {
 
             // Poll the export worker for completion.
             if let Some(rx) = &s.export_rx
-                && let Ok(outcome) = rx.try_recv()
+                && let Ok((outcome, notice)) = rx.try_recv()
             {
                 s.export_rx = None;
+                // The fast-decode worker crashed and the export was redone
+                // with standard decode.
+                if let Some(notice) = notice {
+                    s.toasts
+                        .push(Severity::Warn, "Fast decode stopped unexpectedly", notice);
+                }
                 if let Some(h) = s.export_thread.take() {
                     let _ = h.join();
                 }
@@ -5155,33 +5201,17 @@ fn main() -> anyhow::Result<()> {
                         }
                         ExportOutcome::Failed(err) => {
                             app.set_export_status_text("".into());
-                            let (title, body) = match &err {
-                                reco_io::stitch_job::StitchError::EmptyOutput { .. } => (
-                                    "Export produced no video",
-                                    "The selected codec may not be supported on this hardware. Try H.264 or HEVC.".to_string(),
-                                ),
-                                reco_io::stitch_job::StitchError::Gpu(e) => (
-                                    "GPU error",
-                                    format!("{e}"),
-                                ),
-                                reco_io::stitch_job::StitchError::Calibration(e) => (
-                                    "Calibration error",
-                                    e.clone(),
-                                ),
-                                reco_io::stitch_job::StitchError::Session(
-                                    reco_core::session::types::SessionError::Config(detail),
-                                ) => ("Export failed", detail.clone()),
-                                other => (
-                                    "Export failed",
-                                    format!("{other}"),
-                                ),
-                            };
+                            let crate::export::ExportFailure {
+                                title,
+                                body,
+                                detail,
+                            } = err;
                             // Build the detailed status now (body is moved into
                             // the toast below) and apply it AFTER sync_to_ui,
                             // whose status-bar fallback would otherwise replace
                             // it with the generic toast title.
                             let status = format!("Export failed - {body}");
-                            let msg = format!("{err}");
+                            let msg = detail;
                             if let Some(ref t) = s.telemetry {
                                 let codec = app.get_export_codec().to_string();
                                 t.export_error(&msg, &codec);
@@ -8498,6 +8528,7 @@ fn snapshot_export(
         end_secs,
         keep_segments,
         autocam,
+        fast_decode: app.get_export_fast_decode(),
     })
 }
 
@@ -8535,12 +8566,57 @@ fn launch_export(s: &mut AppState, app: &RecoApp, job: crate::export::ExportJob)
     app.set_export_status_text("Initializing…".into());
     app.set_export_dialog_open(false);
 
-    let app_weak_bg = app.as_weak();
+    let report: Arc<dyn crate::export::ExportReport> =
+        Arc::new(crate::export::WindowReport::new(app.as_weak()));
     let handle = std::thread::spawn(move || {
-        let outcome = crate::export::run_export(job, app_weak_bg, &interrupted, last_progress_at);
-        let _ = tx.send(outcome);
+        let result = run_export_job(job, report, &interrupted, last_progress_at);
+        let _ = tx.send(result);
     });
     s.export_thread = Some(handle);
+}
+
+/// Run `job`: with fast decode in an export worker process, redone in
+/// this process with standard decode if the worker crashes (the notice
+/// says so); otherwise here. Runs on the export thread.
+fn run_export_job(
+    job: crate::export::ExportJob,
+    report: Arc<dyn crate::export::ExportReport>,
+    interrupted: &AtomicBool,
+    last_progress_at: Arc<Mutex<Option<Instant>>>,
+) -> (ExportOutcome, Option<String>) {
+    use crate::export_worker::WorkerEnd;
+    if !job.fast_decode {
+        return (
+            crate::export::run_export(job, report, interrupted, last_progress_at),
+            None,
+        );
+    }
+    let why = match crate::export_worker::run_in_worker(
+        &job,
+        Arc::clone(&report),
+        interrupted,
+        Arc::clone(&last_progress_at),
+    ) {
+        WorkerEnd::Finished(outcome) => return (outcome, None),
+        WorkerEnd::Crashed(why) => why,
+    };
+    if interrupted.load(Ordering::Relaxed) {
+        return (ExportOutcome::Cancelled, None);
+    }
+    log::warn!("Export: fast decode worker failed ({why}); exporting again with standard decode");
+    report
+        .status("Fast decode stopped unexpectedly: exporting again with standard decode...".into());
+    let job = crate::export::ExportJob {
+        fast_decode: false,
+        ..job
+    };
+    let outcome = crate::export::run_export(job, report, interrupted, last_progress_at);
+    (
+        outcome,
+        Some(format!(
+            "The export was redone with standard decode ({why}). Details are in reco-export-worker.log."
+        )),
+    )
 }
 
 /// After the unsaved-calibration question: carry on with what was asked,

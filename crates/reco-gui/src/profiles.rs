@@ -70,6 +70,8 @@ pub struct ExportProfile {
     pub ball_confidence_ball: f32,
     pub player_confidence: f32,
     pub save_detections: bool,
+    /// Decode with Intel Quick Sync in an export worker process.
+    pub fast_decode: bool,
     // Planned camera.
     pub planned: PlannedUi,
     pub max_pan_speed_deg: f32,
@@ -108,6 +110,7 @@ impl ExportProfile {
             ball_confidence_ball: app.get_export_ball_confidence_ball(),
             player_confidence: app.get_export_player_confidence(),
             save_detections: app.get_export_save_detections(),
+            fast_decode: app.get_export_fast_decode(),
             planned: crate::planned_ui(app),
             max_pan_speed_deg: app.get_export_max_pan_speed_deg(),
             views,
@@ -150,6 +153,7 @@ impl ExportProfile {
         });
         app.set_export_player_confidence(self.player_confidence);
         app.set_export_save_detections(self.save_detections);
+        app.set_export_fast_decode(self.fast_decode);
         crate::apply_planned_ui(app, &self.planned);
         app.set_export_max_pan_speed_deg(self.max_pan_speed_deg);
         app.set_export_panner_preset(self.panner_preset.as_str().into());

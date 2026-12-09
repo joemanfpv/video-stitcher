@@ -1,7 +1,10 @@
-//! Export worker thread.
+//! Export runner.
 //!
-//! Runs [`StitchJob`](reco_io::StitchJob)s on a background thread,
-//! pumping progress back to the Slint UI via `invoke_from_event_loop`.
+//! Runs [`StitchJob`](reco_io::StitchJob)s on a background thread of the
+//! GUI, or in an export worker process (see `export_worker`). Either way
+//! progress goes out through an [`ExportReport`]: the window's
+//! ([`WindowReport`], via `invoke_from_event_loop`) or the worker's
+//! output.
 //!
 //! Three camera modes (see [`PlannedUi::camera_mode`]):
 //!
@@ -25,14 +28,195 @@ use crate::RecoApp;
 use crate::edit_file::CameraFraming;
 
 /// Result published by the export thread.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExportOutcome {
     /// Finished successfully - carries (frames, output path).
     Ok(u64, PathBuf),
     /// Export was cancelled by the user.
     Cancelled,
-    /// Export failed with the structured error.
-    Failed(reco_io::stitch_job::StitchError),
+    /// Export failed.
+    Failed(ExportFailure),
+}
+
+/// Why an export failed, as the user is told: a toast title and body, and
+/// the full error for the log and the queue.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportFailure {
+    /// Toast title, e.g. "GPU error".
+    pub title: String,
+    /// Toast body: what went wrong, and what to try.
+    pub body: String,
+    /// The error in full.
+    pub detail: String,
+}
+
+impl From<reco_io::stitch_job::StitchError> for ExportFailure {
+    fn from(err: reco_io::stitch_job::StitchError) -> Self {
+        use reco_io::stitch_job::StitchError;
+        let (title, body) = match &err {
+            StitchError::EmptyOutput { .. } => (
+                "Export produced no video",
+                "The selected codec may not be supported on this hardware. Try H.264 or HEVC."
+                    .to_string(),
+            ),
+            StitchError::Gpu(e) => ("GPU error", e.to_string()),
+            StitchError::Calibration(e) => ("Calibration error", e.clone()),
+            StitchError::Session(reco_core::session::types::SessionError::Config(detail)) => {
+                ("Export failed", detail.clone())
+            }
+            other => ("Export failed", other.to_string()),
+        };
+        Self {
+            title: title.into(),
+            body,
+            detail: err.to_string(),
+        }
+    }
+}
+
+/// Where an export reports how it is going: the window
+/// ([`WindowReport`]) or an export worker's output.
+pub trait ExportReport: Send + Sync {
+    /// A status line, e.g. "Opening encoder and decoders...".
+    fn status(&self, text: String);
+    /// How many frames the export will render.
+    fn total(&self, frames: u64);
+    /// Frames rendered so far, the average rate, and the two-pass stage
+    /// prefix ("" for a single pass).
+    fn progress(&self, frames: u64, fps: f64, stage: &str);
+    /// The pipeline's latest timings.
+    fn telemetry(&self, view: TelemetryView);
+}
+
+/// The telemetry the export panel shows.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetryView {
+    /// Average frames per second.
+    pub fps_avg: f32,
+    /// Recent frames per second.
+    pub fps_recent: f32,
+    /// Decode, stitch, readback, submit and total time per frame, ms.
+    pub decode_ms: f32,
+    /// See `decode_ms`.
+    pub stitch_ms: f32,
+    /// See `decode_ms`.
+    pub readback_ms: f32,
+    /// See `decode_ms`.
+    pub submit_ms: f32,
+    /// See `decode_ms`.
+    pub total_ms: f32,
+    /// 99th percentile frame time, ms.
+    pub p99_ms: f32,
+    /// AI detection time per frame, ms.
+    pub detection_ms: f32,
+    /// Tracks being followed.
+    pub active_tracks: i32,
+    /// Share of frames with the ball found, percent.
+    pub ball_pct: f32,
+    /// Detections per frame.
+    pub det_per_frame: f32,
+    /// The rendering GPU.
+    pub gpu_name: String,
+    /// The slowest stage, if known.
+    pub bottleneck: String,
+}
+
+impl From<&reco_core::telemetry::TelemetrySnapshot> for TelemetryView {
+    fn from(snap: &reco_core::telemetry::TelemetrySnapshot) -> Self {
+        Self {
+            fps_avg: snap.fps_average,
+            fps_recent: snap.fps_recent,
+            decode_ms: snap.avg_decode_ms,
+            stitch_ms: snap.avg_stitch_ms,
+            readback_ms: snap.avg_readback_ms,
+            submit_ms: snap.avg_submit_ms,
+            total_ms: snap.avg_total_ms,
+            p99_ms: snap.p99_total_ms,
+            detection_ms: snap.avg_detection_ms,
+            active_tracks: snap.active_tracks as i32,
+            ball_pct: snap.ball_presence_pct,
+            det_per_frame: snap.detections_per_frame,
+            gpu_name: snap.gpu_name.clone(),
+            bottleneck: snap.bottleneck.map(|s| s.to_string()).unwrap_or_default(),
+        }
+    }
+}
+
+/// Reports an export to the window.
+pub struct WindowReport {
+    window: Mutex<slint::Weak<RecoApp>>,
+}
+
+impl WindowReport {
+    /// Report to `window`.
+    pub fn new(window: slint::Weak<RecoApp>) -> Self {
+        Self {
+            window: Mutex::new(window),
+        }
+    }
+
+    /// Run `f` on the window, on the UI thread.
+    fn with_app(&self, f: impl FnOnce(&RecoApp) + Send + 'static) {
+        let weak = self.window.lock().unwrap().clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                f(&app);
+            }
+        });
+    }
+}
+
+impl ExportReport for WindowReport {
+    fn status(&self, text: String) {
+        self.with_app(move |app| app.set_export_status_text(text.into()));
+    }
+
+    fn total(&self, frames: u64) {
+        self.with_app(move |app| {
+            app.set_export_frames_total(frames as i32);
+            app.set_export_frames_done(0);
+            app.set_export_progress(0.0);
+        });
+    }
+
+    fn progress(&self, frames: u64, fps: f64, stage: &str) {
+        let stage = stage.to_string();
+        self.with_app(move |app| {
+            app.set_export_frames_done(frames as i32);
+            let total = app.get_export_frames_total();
+            if total > 0 {
+                app.set_export_progress(frames as f32 / total as f32);
+            }
+            let eta = if total > 0 && fps > 0.0 {
+                let remaining = (total as f64 - frames as f64) / fps;
+                let mins = remaining as u64 / 60;
+                let secs = remaining as u64 % 60;
+                format!(" - ~{mins}:{secs:02} remaining")
+            } else {
+                String::new()
+            };
+            app.set_export_status_text(format!("{stage}Frame {frames} ({fps:.0} fps){eta}").into());
+        });
+    }
+
+    fn telemetry(&self, view: TelemetryView) {
+        self.with_app(move |app| {
+            app.set_telem_fps_avg(view.fps_avg);
+            app.set_telem_fps_recent(view.fps_recent);
+            app.set_telem_decode_ms(view.decode_ms);
+            app.set_telem_stitch_ms(view.stitch_ms);
+            app.set_telem_readback_ms(view.readback_ms);
+            app.set_telem_submit_ms(view.submit_ms);
+            app.set_telem_total_ms(view.total_ms);
+            app.set_telem_p99_ms(view.p99_ms);
+            app.set_telem_detection_ms(view.detection_ms);
+            app.set_telem_active_tracks(view.active_tracks);
+            app.set_telem_ball_pct(view.ball_pct);
+            app.set_telem_det_per_frame(view.det_per_frame);
+            app.set_telem_gpu_name(view.gpu_name.into());
+            app.set_telem_bottleneck(view.bottleneck.into());
+        });
+    }
 }
 
 /// Planned-camera and stabilization settings from the export panel,
@@ -388,37 +572,14 @@ pub fn sway_path_for(left: &reco_io::stitch_job::InputPath) -> PathBuf {
 }
 
 /// Telemetry sink that forwards snapshots to the Slint UI thread.
+/// Passes the pipeline's telemetry to the export's report.
 struct ExportTelemetrySink {
-    window: slint::Weak<RecoApp>,
+    report: Arc<dyn ExportReport>,
 }
 
 impl reco_core::telemetry::TelemetrySink for ExportTelemetrySink {
     fn on_snapshot(&mut self, snap: &reco_core::telemetry::TelemetrySnapshot) {
-        let snap = snap.clone();
-        let weak = self.window.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_telem_fps_avg(snap.fps_average);
-                app.set_telem_fps_recent(snap.fps_recent);
-                app.set_telem_decode_ms(snap.avg_decode_ms);
-                app.set_telem_stitch_ms(snap.avg_stitch_ms);
-                app.set_telem_readback_ms(snap.avg_readback_ms);
-                app.set_telem_submit_ms(snap.avg_submit_ms);
-                app.set_telem_total_ms(snap.avg_total_ms);
-                app.set_telem_p99_ms(snap.p99_total_ms);
-                app.set_telem_detection_ms(snap.avg_detection_ms);
-                app.set_telem_active_tracks(snap.active_tracks as i32);
-                app.set_telem_ball_pct(snap.ball_presence_pct);
-                app.set_telem_det_per_frame(snap.detections_per_frame);
-                app.set_telem_gpu_name(snap.gpu_name.clone().into());
-                app.set_telem_bottleneck(
-                    snap.bottleneck
-                        .map(|s| s.to_string())
-                        .unwrap_or_default()
-                        .into(),
-                );
-            }
-        });
+        self.report.telemetry(TelemetryView::from(snap));
     }
 }
 
@@ -463,7 +624,8 @@ struct ExportParams<'a> {
     end_secs: f32,
     keep_segments: Option<Vec<(f32, f32)>>,
     autocam: AutocamUiConfig,
-    app_weak: slint::Weak<RecoApp>,
+    fast_decode: bool,
+    report: Arc<dyn ExportReport>,
     interrupted: &'a AtomicBool,
     last_progress_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -514,13 +676,17 @@ pub struct ExportJob {
     pub keep_segments: Option<Vec<(f32, f32)>>,
     /// AI camera settings.
     pub autocam: AutocamUiConfig,
+    /// Decode with Intel Quick Sync, in an export worker process (see
+    /// `export_worker`). Off for jobs saved before it existed.
+    #[serde(default)]
+    pub fast_decode: bool,
 }
 
-/// Run an export on the worker thread (one or two passes, see the module
-/// docs).
+/// Run an export (one or two passes, see the module docs), reporting to
+/// `report`.
 pub fn run_export(
     job: ExportJob,
-    app_weak: slint::Weak<RecoApp>,
+    report: Arc<dyn ExportReport>,
     interrupted: &AtomicBool,
     last_progress_at: Arc<Mutex<Option<Instant>>>,
 ) -> ExportOutcome {
@@ -544,6 +710,7 @@ pub fn run_export(
         end_secs,
         keep_segments,
         autocam,
+        fast_decode,
     } = job;
     let params = ExportParams {
         left,
@@ -566,7 +733,8 @@ pub fn run_export(
         end_secs,
         keep_segments,
         autocam,
-        app_weak,
+        fast_decode,
+        report,
         interrupted,
         last_progress_at,
     };
@@ -585,6 +753,11 @@ pub fn run_export(
         return run_pass(&params, Pass::Render);
     }
     run_pass(&params, Pass::Single)
+}
+
+/// A failed export with `detail` as its message.
+fn failed(detail: String) -> ExportOutcome {
+    ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(detail).into())
 }
 
 /// The export's ranges in source seconds (the window minus the cuts).
@@ -704,7 +877,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
     let codec: Codec = p.codec_str.parse().unwrap_or_default();
     let quality: Quality = p.quality_str.parse().unwrap_or_default();
     let autocam = &p.autocam;
-    let app_weak = &p.app_weak;
+    let report = &p.report;
     let (left, right) = (&p.left, &p.right);
     let (start_secs, end_secs) = (p.start_secs, p.end_secs);
     // Two-pass stages say which pass they are.
@@ -722,35 +895,28 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
     if autocam.enabled && autocam.tracking_mode != "sweep" && !autocam.model_path.is_empty() {
         let model_path = std::path::Path::new(&autocam.model_path);
         if let Err(e) = reco_autocam::validate_model_path(model_path) {
-            return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
+            return failed(e.to_string());
         }
         if autocam.tracking_mode == "field"
             && !autocam.player_model_path.is_empty()
             && let Err(e) =
                 reco_autocam::validate_model_path(std::path::Path::new(&autocam.player_model_path))
         {
-            return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
+            return failed(e.to_string());
         }
         if !autocam.ball_crop_model_path.is_empty()
             && let Err(e) = reco_autocam::validate_model_path(std::path::Path::new(
                 &autocam.ball_crop_model_path,
             ))
         {
-            return ExportOutcome::Failed(reco_io::stitch_job::StitchError::Other(e.to_string()));
+            return failed(e.to_string());
         }
     }
 
     #[cfg(feature = "autocam")]
     let field_roi = p.cal.field_roi.clone();
 
-    let post_status = |text: String| {
-        let weak = app_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_status_text(text.into());
-            }
-        });
-    };
+    let post_status = |text: String| report.status(text);
 
     post_status(format!("{stage}Probing source..."));
 
@@ -780,14 +946,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
                 .sum(),
             None => end_frames.saturating_sub(start_frames),
         };
-        let weak = app_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_frames_total(range_total as i32);
-                app.set_export_frames_done(0);
-                app.set_export_progress(0.0);
-            }
-        });
+        report.total(range_total);
     }
 
     post_status(format!("{stage}Opening encoder and decoders..."));
@@ -800,7 +959,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
         _ => (p.output.clone(), p.width, p.height),
     };
 
-    let progress_weak = app_weak.clone();
+    let progress_report = Arc::clone(report);
     let progress_start = Instant::now();
     let progress_last_at = Arc::clone(&p.last_progress_at);
     let effective_output = match pass {
@@ -829,6 +988,11 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
     .resolution(width, height)
     .blend_width(p.blend)
     .sync_changes(p.autocam.sync_changes.clone())
+    .decode(if p.fast_decode {
+        reco_io::adapters::DecodeChoice::IntelQsv
+    } else {
+        reco_io::adapters::DecodeChoice::Standard
+    })
     .on_progress(move |pr: &reco_core::session::types::FrameProgress| {
         let frames = pr.frames_completed;
         let elapsed = progress_start.elapsed().as_secs_f64();
@@ -838,28 +1002,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
             0.0
         };
         *progress_last_at.lock().unwrap() = Some(Instant::now());
-
-        let weak = progress_weak.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_frames_done(frames as i32);
-                let total = app.get_export_frames_total();
-                if total > 0 {
-                    app.set_export_progress(frames as f32 / total as f32);
-                }
-                let eta = if total > 0 && fps > 0.0 {
-                    let remaining = (total as f64 - frames as f64) / fps;
-                    let mins = remaining as u64 / 60;
-                    let secs = remaining as u64 % 60;
-                    format!(" - ~{mins}:{secs:02} remaining")
-                } else {
-                    String::new()
-                };
-                app.set_export_status_text(
-                    format!("{stage}Frame {frames} ({fps:.0} fps){eta}").into(),
-                );
-            }
-        });
+        progress_report.progress(frames, fps, stage);
     });
 
     if let Some(config) = p.seam_match {
@@ -946,19 +1089,16 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
         job = job.events(ep);
     }
 
-    let finalizing_weak = app_weak.clone();
+    let finalizing_report = Arc::clone(report);
     job = job.on_finalizing(move || {
-        let weak = finalizing_weak;
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                app.set_export_status_text(format!("{stage}Finalizing output file...").into());
-            }
-        });
+        finalizing_report.status(format!("{stage}Finalizing output file..."));
     });
 
-    let telem_weak = app_weak.clone();
+    let telem_report = Arc::clone(report);
     job = job.on_session(move |session, _source| {
-        let sink = ExportTelemetrySink { window: telem_weak };
+        let sink = ExportTelemetrySink {
+            report: Arc::clone(&telem_report),
+        };
         session.telemetry_mut().set_sink(Box::new(sink), 30);
     });
 
@@ -1034,7 +1174,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
         let force_record = matches!(pass, Pass::Analyze { .. });
         // Pass 2 plans from what pass 1 just saved: never re-run the AI.
         let rerun = ac.rerun_ai && pass != Pass::Render;
-        let status_weak = app_weak.clone();
+        let status_report = Arc::clone(report);
         job = job.on_session(move |session, source| {
             let info = source.info();
             let is_10bit =
@@ -1079,16 +1219,10 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
                 Err(e) => format!("AI tracking failed: {e}"),
             };
             log::info!("Export: {banner}");
-            let weak = status_weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    // Banner goes to the export status only, never the main
-                    // status bar. This async set can land after the export
-                    // completion handler and would otherwise clobber the final
-                    // outcome (e.g. the VRAM error) shown there.
-                    app.set_export_status_text(banner.into());
-                }
-            });
+            // Banner goes to the export status only, never the main status
+            // bar: it can land after the export completion handler and
+            // would otherwise clobber the final outcome shown there.
+            status_report.status(banner);
         });
     }
     // Defense in depth: the GUI blocks Start when AI is on with no model,
@@ -1111,7 +1245,7 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
             if p.interrupted.load(Ordering::Relaxed) {
                 ExportOutcome::Cancelled
             } else {
-                ExportOutcome::Failed(e)
+                ExportOutcome::Failed(e.into())
             }
         }
     }

@@ -44,7 +44,7 @@ impl JobStatus {
             ExportOutcome::Ok(frames, _) => Self::Done { frames: *frames },
             ExportOutcome::Cancelled => Self::Cancelled,
             ExportOutcome::Failed(e) => Self::Failed {
-                reason: e.to_string(),
+                reason: e.detail.clone(),
             },
         }
     }
@@ -347,6 +347,7 @@ mod tests {
             end_secs: 3725.0,
             keep_segments: Some(vec![(30.0, 1500.0), (1800.0, 3725.0)]),
             autocam: crate::export::AutocamUiConfig::test_default(),
+            fast_decode: false,
         }
     }
 

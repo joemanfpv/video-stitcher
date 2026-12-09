@@ -1297,6 +1297,8 @@ export component RecoApp inherits Window {
     // Saved detections: record the AI's output beside the left video and
     // reuse it in later exports when it fits (status line set by Rust).
     in-out property <bool> export-save-detections: true;
+    // Decode with Intel Quick Sync in an export worker process.
+    in-out property <bool> export-fast-decode: false;
     in-out property <bool> export-rerun-ai: false;
     in-out property <string> export-detections-status: "";
     /// The status warns: the export will set saved detections aside.
@@ -4693,6 +4695,16 @@ export component RecoApp inherits Window {
                             checked <=> root.export-events-enabled;
                         }
                         InfoTip { text: "Writes every detection and camera decision to a .jsonl file next to the video. scripts/visualize_detections.py draws them over the footage."; y: (parent.height - self.height) / 2; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        CheckBox {
+                            text: "Fast decode (Intel QSV)";
+                            checked <=> root.export-fast-decode;
+                        }
+                        InfoTip { text: "Decodes the videos with Intel Quick Sync, which can make exports much faster on Intel laptops. The export runs in a separate process: if Quick Sync crashes it, the export starts again with standard decode and you're told. Its log is reco-export-worker.log next to reco-gui.log."; y: (parent.height - self.height) / 2; }
                         Rectangle { horizontal-stretch: 1; }
                     }
 
