@@ -639,6 +639,25 @@ impl VideoDecoder {
         r.0 as f64 / r.1 as f64
     }
 
+    /// When frame `index` (counted from the start, the way a source
+    /// numbers frames) is shown, in seconds: what to seek to for it.
+    ///
+    /// Frames are numbered at the nominal rate ([`Self::fps`]), but some
+    /// cameras declare a round rate and run slightly off it (e.g. 59
+    /// declared, 59.14 real): a seek to `index / fps` then lands
+    /// `index * (real / fps - 1)` frames past `index` (over 100 frames 13
+    /// minutes in). So the stream's average rate is used when it is
+    /// within 2% of the nominal one (see [`seek_rate`]).
+    pub fn frame_secs(&self, index: u64) -> f64 {
+        let avg = self
+            .input
+            .stream(self.video_stream_index)
+            .map(|s| s.avg_frame_rate())
+            .filter(is_plausible_rate)
+            .map(|r| r.0 as f64 / r.1 as f64);
+        index as f64 / seek_rate(self.fps(), avg)
+    }
+
     /// Video duration in seconds, or `None` if unknown.
     pub fn duration_secs(&self) -> Option<f64> {
         let dur = self.input.duration();
@@ -1339,6 +1358,18 @@ const MAX_SANE_FPS: f64 = 1000.0;
 
 /// FFmpeg reports "unset" as 0/0 or 0/1; anything non-positive or above
 /// [`MAX_SANE_FPS`] is a placeholder or time-base artifact, not a rate.
+/// The rate frames really come at, for turning a frame number into a
+/// seek time: the stream's average rate `avg` when it is within 2% of the
+/// nominal rate `nominal` (a camera running slightly off its declared
+/// rate), else `nominal` (an average skewed by gaps or a variable-rate
+/// file is no better).
+fn seek_rate(nominal: f64, avg: Option<f64>) -> f64 {
+    match avg {
+        Some(a) if a.is_finite() && a > 0.0 && (a / nominal - 1.0).abs() <= 0.02 => a,
+        _ => nominal,
+    }
+}
+
 fn is_plausible_rate(r: &ffmpeg::Rational) -> bool {
     r.0 > 0 && r.1 > 0 && (r.0 as f64 / r.1 as f64) <= MAX_SANE_FPS
 }
@@ -1369,7 +1400,20 @@ fn pick_frame_rate(
 
 #[cfg(test)]
 mod tests {
-    use super::pick_frame_rate;
+    use super::{pick_frame_rate, seek_rate};
+
+    #[test]
+    fn seek_rate_uses_a_close_average() {
+        // Declared 59, really 59.14: seek by the real rate.
+        let real = 2128760653.0 / 35995479.0;
+        assert_eq!(seek_rate(59.0, Some(real)), real);
+        // Frame 46846 (13:14 at 59 fps) is shown at its own time.
+        assert!((46846.0 / seek_rate(59.0, Some(real)) - 792.1).abs() < 0.1);
+        // Far off (gaps, variable rate) or missing: the nominal rate.
+        assert_eq!(seek_rate(59.0, Some(50.0)), 59.0);
+        assert_eq!(seek_rate(30.0, None), 30.0);
+        assert_eq!(seek_rate(30.0, Some(f64::NAN)), 30.0);
+    }
     use ffmpeg_next as ffmpeg;
 
     const R60: ffmpeg::Rational = ffmpeg::Rational(60, 1);

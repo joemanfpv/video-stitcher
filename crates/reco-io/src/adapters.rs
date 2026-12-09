@@ -196,7 +196,6 @@ impl FfmpegFileSource {
             right_owned.clone(),
             &sync,
             0,
-            fps,
         );
 
         Ok(Self {
@@ -279,7 +278,7 @@ impl FfmpegFileSource {
     fn spawn_single_decoder_at(
         input: crate::stitch_job::InputPath,
         label: &'static str,
-        seek_secs: Option<f64>,
+        seek_frame: Option<u64>,
     ) -> std::sync::mpsc::Receiver<YuvData> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<YuvData>(4);
 
@@ -301,14 +300,19 @@ impl FfmpegFileSource {
                         return;
                     }
                 };
-                if let Some(secs) = seek_secs {
+                if let Some(frame) = seek_frame {
+                    // The frame's own time, at the rate frames really
+                    // come (see VideoDecoder::frame_secs).
+                    let secs = dec.frame_secs(frame);
                     if let Err(e) = dec.seek_to_secs(secs) {
                         log::error!("{label} seek to {secs:.1}s failed: {e}");
                         return;
                     }
                     // FFmpeg seeks to the nearest keyframe BEFORE the target.
-                    // Decode and discard frames until we reach the target PTS.
-                    let target_us = (secs * 1_000_000.0) as i64;
+                    // Decode and discard frames until we reach the target
+                    // frame: the first one within half a frame of its time.
+                    let half_frame = 0.5 / dec.fps().max(1.0);
+                    let target_us = ((secs - half_frame) * 1_000_000.0) as i64;
                     let mut skipped = 0u32;
                     loop {
                         match dec.next_frame() {
@@ -365,14 +369,13 @@ impl FfmpegFileSource {
         right: crate::stitch_job::InputPath,
         sync: &reco_core::sync::SyncPlan,
         start: u64,
-        fps: f64,
     ) -> std::sync::mpsc::Receiver<FramePair> {
         // From the start the pairing loop drops the base offset's frames;
         // elsewhere each input seeks to where the plan has it.
         let (left_seek, right_seek, cursor) = if start > 0 {
             let cursor = sync.cursor_at(start);
             let (lp, rp) = cursor.positions();
-            (Some(lp as f64 / fps), Some(rp as f64 / fps), cursor)
+            (Some(lp), Some(rp), cursor)
         } else {
             (None, None, sync.cursor())
         };
@@ -488,7 +491,6 @@ impl reco_core::source::FrameSource for FfmpegFileSource {
             self.right_input.clone(),
             &self.sync,
             frame,
-            self.info.fps,
         );
         self.current_frame = frame;
         self.exhausted = false;
