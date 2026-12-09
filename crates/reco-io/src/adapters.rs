@@ -48,6 +48,21 @@ fn input_duration_secs(input: &crate::stitch_job::InputPath) -> Option<f64> {
     }
 }
 
+/// Which decoder a CPU-path source uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DecodeChoice {
+    /// The default decoder (hardware where available, e.g. D3D11VA, with
+    /// frames copied back to system memory).
+    #[default]
+    Standard,
+    /// Intel Quick Sync writing frames straight to system memory
+    /// (Windows; see `VideoDecoder::open_input_system_memory`). Falls
+    /// back to [`Self::Standard`] when QSV can't decode the input. A QSV
+    /// driver fault can end the process, so run it where that is
+    /// survivable (the GUI uses a worker process).
+    IntelQsv,
+}
+
 /// Stereo file source backed by two FFmpeg decoders.
 ///
 /// Opens two video files (left + right camera) and delivers synchronized
@@ -63,6 +78,8 @@ fn input_duration_secs(input: &crate::stitch_job::InputPath) -> Option<f64> {
 #[cfg(feature = "ffmpeg")]
 pub struct FfmpegFileSource {
     rx: std::sync::mpsc::Receiver<FramePair>,
+    /// The decoder the decode threads open (kept for seeks).
+    decode: DecodeChoice,
     info: SourceInfo,
     decode_backend: ffmpeg::decoder::DecodeBackend,
     /// GPU pixel format (NV12 8-bit or P010 10-bit).
@@ -119,6 +136,16 @@ impl FfmpegFileSource {
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         sync: impl Into<reco_core::sync::SyncPlan>,
+    ) -> Result<Self, SourceError> {
+        Self::open_from_inputs_with(left, right, sync, DecodeChoice::Standard)
+    }
+
+    /// [`Self::open_from_inputs`] decoding with `decode`.
+    pub fn open_from_inputs_with(
+        left: &crate::stitch_job::InputPath,
+        right: &crate::stitch_job::InputPath,
+        sync: impl Into<reco_core::sync::SyncPlan>,
+        decode: DecodeChoice,
     ) -> Result<Self, SourceError> {
         let sync = sync.into();
         let left_probe_path = left.first_path();
@@ -196,10 +223,12 @@ impl FfmpegFileSource {
             right_owned.clone(),
             &sync,
             0,
+            decode,
         );
 
         Ok(Self {
             rx,
+            decode,
             info,
             decode_backend,
             pixel_format,
@@ -279,13 +308,20 @@ impl FfmpegFileSource {
         input: crate::stitch_job::InputPath,
         label: &'static str,
         seek_frame: Option<u64>,
+        decode: DecodeChoice,
     ) -> std::sync::mpsc::Receiver<YuvData> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<YuvData>(4);
 
         std::thread::Builder::new()
             .name(format!("decode_{label}"))
             .spawn(move || {
-                let mut dec = match ffmpeg::decoder::VideoDecoder::open_input(&input) {
+                let opened = match decode {
+                    DecodeChoice::Standard => ffmpeg::decoder::VideoDecoder::open_input(&input),
+                    DecodeChoice::IntelQsv => {
+                        ffmpeg::decoder::VideoDecoder::open_input_system_memory(&input)
+                    }
+                };
+                let mut dec = match opened {
                     Ok(d) => {
                         log::info!(
                             "{label} decoder: {} ({}x{})",
@@ -369,6 +405,7 @@ impl FfmpegFileSource {
         right: crate::stitch_job::InputPath,
         sync: &reco_core::sync::SyncPlan,
         start: u64,
+        decode: DecodeChoice,
     ) -> std::sync::mpsc::Receiver<FramePair> {
         // From the start the pairing loop drops the base offset's frames;
         // elsewhere each input seeks to where the plan has it.
@@ -379,8 +416,8 @@ impl FfmpegFileSource {
         } else {
             (None, None, sync.cursor())
         };
-        let left_rx = Self::spawn_single_decoder_at(left, "left", left_seek);
-        let right_rx = Self::spawn_single_decoder_at(right, "right", right_seek);
+        let left_rx = Self::spawn_single_decoder_at(left, "left", left_seek, decode);
+        let right_rx = Self::spawn_single_decoder_at(right, "right", right_seek, decode);
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<FramePair>(4);
 
@@ -491,6 +528,7 @@ impl reco_core::source::FrameSource for FfmpegFileSource {
             self.right_input.clone(),
             &self.sync,
             frame,
+            self.decode,
         );
         self.current_frame = frame;
         self.exhausted = false;

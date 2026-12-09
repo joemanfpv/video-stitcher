@@ -267,6 +267,12 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_zero_copy: bool,
 
+        /// Video decoder: `standard` (default) or `qsv` (Intel Quick
+        /// Sync to system memory, Windows; often faster on Intel laptops,
+        /// falls back to standard when QSV can't decode the input).
+        #[arg(long, default_value = "standard", value_parser = ["standard", "qsv"])]
+        decode: String,
+
         /// Record pipeline events (detections, filter decisions, pan
         /// decisions) to a JSONL file for offline analysis.
         #[arg(long)]
@@ -1049,6 +1055,7 @@ fn main() -> anyhow::Result<()> {
             replay_scale,
             allow_no_tracking,
             no_zero_copy,
+            decode,
             events,
             trajectory,
             stabilize,
@@ -1091,6 +1098,11 @@ fn main() -> anyhow::Result<()> {
                 replay_scale,
                 allow_no_tracking,
                 no_zero_copy,
+                decode: if decode == "qsv" {
+                    reco_io::adapters::DecodeChoice::IntelQsv
+                } else {
+                    reco_io::adapters::DecodeChoice::Standard
+                },
                 events_path: events.as_deref(),
                 trajectory_path: trajectory.as_deref(),
                 stabilize,

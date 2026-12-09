@@ -63,6 +63,8 @@ pub struct StitchArgs<'a> {
     pub allow_no_tracking: bool,
     /// Force CPU decode to enable ORT CPU detection without TensorRT.
     pub no_zero_copy: bool,
+    /// Which video decoder to use.
+    pub decode: reco_io::adapters::DecodeChoice,
     /// Path for pipeline event JSONL output.
     pub events_path: Option<&'a str>,
     /// Precomputed trajectory CSV (overrides AI panner).
@@ -232,6 +234,7 @@ pub fn run_stitch(args: StitchArgs<'_>, interrupted: &Arc<AtomicBool>) -> anyhow
     if args.no_zero_copy {
         job = job.force_cpu_decode();
     }
+    job = job.decode(args.decode);
     if let Some(reach_degrees) = args.seam_match {
         let config = reco_core::render::seam_match::SeamMatchConfig { reach_degrees };
         config

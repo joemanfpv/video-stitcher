@@ -217,6 +217,7 @@ impl SmartFileSource {
                 full_range,
                 left_rotation,
                 right_rotation,
+                crate::adapters::DecodeChoice::Standard,
             )
         }
     }
@@ -225,6 +226,16 @@ impl SmartFileSource {
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
         sync: impl Into<reco_core::sync::SyncPlan>,
+    ) -> Result<Self, SourceError> {
+        Self::open_cpu_only_with(left, right, sync, crate::adapters::DecodeChoice::Standard)
+    }
+
+    /// [`Self::open_cpu_only`] decoding with `decode`.
+    pub fn open_cpu_only_with(
+        left: &crate::stitch_job::InputPath,
+        right: &crate::stitch_job::InputPath,
+        sync: impl Into<reco_core::sync::SyncPlan>,
+        decode: crate::adapters::DecodeChoice,
     ) -> Result<Self, SourceError> {
         let sync = sync.into();
         let left_probe_path = left.first_path();
@@ -264,9 +275,11 @@ impl SmartFileSource {
             full_range,
             left_rotation,
             right_rotation,
+            decode,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_cpu(
         left: &crate::stitch_job::InputPath,
         right: &crate::stitch_job::InputPath,
@@ -276,8 +289,10 @@ impl SmartFileSource {
         full_range: bool,
         left_rotation: i32,
         right_rotation: i32,
+        decode: crate::adapters::DecodeChoice,
     ) -> Result<Self, SourceError> {
-        let source = crate::adapters::FfmpegFileSource::open_from_inputs(left, right, sync)?;
+        let source =
+            crate::adapters::FfmpegFileSource::open_from_inputs_with(left, right, sync, decode)?;
         log::info!(
             "SmartFileSource: CPU decode ({}x{}, {pixel_format:?}{})",
             info.width,
@@ -539,6 +554,7 @@ impl SmartFileSource {
             full_range,
             left_rotation,
             right_rotation,
+            crate::adapters::DecodeChoice::Standard,
         )
     }
 

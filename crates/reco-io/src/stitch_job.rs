@@ -78,6 +78,9 @@ pub struct StitchJob {
     /// CPU detection is wanted but TensorRT is not available.
     force_cpu_decode: bool,
 
+    /// Which decoder to use (CPU path).
+    decode: crate::adapters::DecodeChoice,
+
     /// Lookahead buffer depth in seconds. When > 0, the session
     /// decodes N frames ahead to give the panner future context.
     lookahead_secs: f64,
@@ -364,6 +367,7 @@ impl StitchJob {
             #[cfg(feature = "stacked-output")]
             replay_recording: None,
             force_cpu_decode: false,
+            decode: crate::adapters::DecodeChoice::Standard,
             lookahead_secs: 0.0,
             events_path: None,
         }
@@ -595,6 +599,14 @@ impl StitchJob {
         self
     }
 
+    /// Decode with `decode`. [`DecodeChoice::IntelQsv`](crate::adapters::DecodeChoice)
+    /// decodes to system memory, so it implies the CPU decode path (see
+    /// [`Self::force_cpu_decode`]).
+    pub fn decode(mut self, decode: crate::adapters::DecodeChoice) -> Self {
+        self.decode = decode;
+        self
+    }
+
     /// Set the lookahead buffer depth in seconds.
     pub fn lookahead(mut self, seconds: f64) -> Self {
         self.lookahead_secs = seconds;
@@ -715,7 +727,15 @@ impl StitchJob {
         let gpu_name = gpu.gpu_name().to_string();
 
         log::debug!("StitchJob::run: force_cpu_decode={}", self.force_cpu_decode);
-        let mut source = if self.force_cpu_decode {
+        let mut source = if self.decode == crate::adapters::DecodeChoice::IntelQsv {
+            log::info!("Intel QSV decode requested: CPU decode path");
+            crate::SmartFileSource::open_cpu_only_with(
+                &self.left,
+                &self.right,
+                sync_plan.clone(),
+                self.decode,
+            )?
+        } else if self.force_cpu_decode {
             log::info!("Force CPU decode: zero-copy disabled by --no-zero-copy");
             crate::SmartFileSource::open_cpu_only(&self.left, &self.right, sync_plan.clone())?
         } else {

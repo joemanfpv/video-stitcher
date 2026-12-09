@@ -169,6 +169,9 @@ pub enum DecodeBackend {
     VideoToolbox,
     /// D3D11VA (Windows - AMD/Intel/NVIDIA).
     D3d11va,
+    /// Intel Quick Sync decoder writing frames to system memory (Windows).
+    /// Only chosen by [`VideoDecoder::open_input_system_memory`].
+    Qsv,
 }
 
 impl std::fmt::Display for DecodeBackend {
@@ -179,6 +182,7 @@ impl std::fmt::Display for DecodeBackend {
             Self::Vaapi => write!(f, "VA-API"),
             Self::VideoToolbox => write!(f, "VideoToolbox"),
             Self::D3d11va => write!(f, "D3D11VA"),
+            Self::Qsv => write!(f, "Intel QSV (system memory)"),
         }
     }
 }
@@ -297,6 +301,29 @@ impl VideoDecoder {
         }
     }
 
+    /// Open for frames read on the CPU with [`Self::next_frame`].
+    ///
+    /// Prefers a decoder that writes frames straight to system memory:
+    /// on Windows that is Intel Quick Sync (`h264_qsv` / `hevc_qsv`),
+    /// which copies decoded frames out of the GPU far faster than a
+    /// D3D11VA decode followed by `av_hwframe_transfer_data` (about 2x the
+    /// stereo frame rate on an Iris Xe). Falls back to [`Self::open_input`]
+    /// when QSV is missing or cannot decode the stream. Not for GPU
+    /// zero-copy: the frames never stay on the GPU.
+    pub fn open_input_system_memory(
+        input_path: &crate::stitch_job::InputPath,
+    ) -> Result<Self, DecodeError> {
+        crate::init();
+        match input_path {
+            crate::stitch_job::InputPath::Single(p) => {
+                Self::from_input_context_inner(input(p)?, HwMode::SystemMemory)
+            }
+            crate::stitch_job::InputPath::Chained(paths) => {
+                Self::open_chained_impl(paths, HwMode::SystemMemory)
+            }
+        }
+    }
+
     /// Open with a pre-created shared hw device.
     ///
     /// Both decoders in a stereo pair must share the same device so D3D11VA
@@ -317,25 +344,25 @@ impl VideoDecoder {
             // other device's texture -> cross-device fault (DEVICE_REMOVED on
             // desktop NVIDIA, driver hang on laptops). See open_chained_impl.
             crate::stitch_job::InputPath::Chained(paths) => {
-                Self::open_chained_impl(paths, Some(shared))
+                Self::open_chained_impl(paths, HwMode::Shared(shared))
             }
         }
     }
 
     fn from_input_context(ictx: ffmpeg::format::context::Input) -> Result<Self, DecodeError> {
-        Self::from_input_context_inner(ictx, None)
+        Self::from_input_context_inner(ictx, HwMode::Auto)
     }
 
     fn from_input_context_with_shared(
         ictx: ffmpeg::format::context::Input,
         shared: &SharedHwDevice,
     ) -> Result<Self, DecodeError> {
-        Self::from_input_context_inner(ictx, Some(shared))
+        Self::from_input_context_inner(ictx, HwMode::Shared(shared))
     }
 
     fn from_input_context_inner(
         ictx: ffmpeg::format::context::Input,
-        shared_device: Option<&SharedHwDevice>,
+        mode: HwMode<'_>,
     ) -> Result<Self, DecodeError> {
         let stream = ictx
             .streams()
@@ -344,21 +371,31 @@ impl VideoDecoder {
         let video_stream_index = stream.index();
         let time_base = stream.time_base();
 
-        let mut context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
-        let mut threading = ffmpeg::threading::Config::kind(ffmpeg::threading::Type::Frame);
-        threading.count = 0;
-        context.set_threading(threading);
-
-        let (backend, hw_device_ref) = if std::env::var("RECO_NO_HWACCEL").is_ok() {
-            log::info!("Hardware acceleration disabled via RECO_NO_HWACCEL");
-            (DecodeBackend::Software, ptr::null_mut())
-        } else if let Some(shared) = shared_device {
-            attach_shared_hw_device(&mut context, shared)
-        } else {
-            try_hwaccel(&mut context)
+        let no_hwaccel = std::env::var("RECO_NO_HWACCEL").is_ok();
+        let qsv = match mode {
+            HwMode::SystemMemory if !no_hwaccel => open_qsv_system_memory(&stream),
+            _ => None,
         };
+        let (decoder, backend, hw_device_ref) = match qsv {
+            Some(decoder) => (decoder, DecodeBackend::Qsv, ptr::null_mut()),
+            None => {
+                let mut context =
+                    ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+                let mut threading = ffmpeg::threading::Config::kind(ffmpeg::threading::Type::Frame);
+                threading.count = 0;
+                context.set_threading(threading);
 
-        let decoder = context.decoder().video()?;
+                let (backend, hw_device_ref) = if no_hwaccel {
+                    log::info!("Hardware acceleration disabled via RECO_NO_HWACCEL");
+                    (DecodeBackend::Software, ptr::null_mut())
+                } else if let HwMode::Shared(shared) = mode {
+                    attach_shared_hw_device(&mut context, shared)
+                } else {
+                    try_hwaccel(&mut context)
+                };
+                (context.decoder().video()?, backend, hw_device_ref)
+            }
+        };
 
         let width = decoder.width();
         let height = decoder.height();
@@ -484,7 +521,7 @@ impl VideoDecoder {
     /// Timestamps are rebased, hardware acceleration works across
     /// segment boundaries, and seeking spans the full duration.
     pub fn open_chained(paths: &[std::path::PathBuf]) -> Result<Self, DecodeError> {
-        Self::open_chained_impl(paths, None)
+        Self::open_chained_impl(paths, HwMode::Auto)
     }
 
     /// Chained open that optionally attaches a pre-created shared hw device.
@@ -496,7 +533,7 @@ impl VideoDecoder {
     /// concat must do the same or it regresses to per-decoder devices.
     fn open_chained_impl(
         paths: &[std::path::PathBuf],
-        shared: Option<&SharedHwDevice>,
+        mode: HwMode<'_>,
     ) -> Result<Self, DecodeError> {
         use std::io::Write;
 
@@ -504,9 +541,9 @@ impl VideoDecoder {
 
         if paths.len() <= 1 {
             let p = paths.first().map(|p| p.as_path()).unwrap_or(Path::new(""));
-            return match shared {
-                Some(s) => Self::from_input_context_with_shared(input(p)?, s),
-                None => Self::open(p),
+            return match mode {
+                HwMode::Auto => Self::open(p),
+                mode => Self::from_input_context_inner(input(p)?, mode),
             };
         }
 
@@ -554,7 +591,7 @@ impl VideoDecoder {
             _ => return Err(DecodeError::Ffmpeg("expected input context".into())),
         };
 
-        let mut dec = Self::from_input_context_inner(ictx, shared)?;
+        let mut dec = Self::from_input_context_inner(ictx, mode)?;
         dec._manifest = Some(manifest);
         Ok(dec)
     }
@@ -1212,6 +1249,86 @@ fn attach_shared_hw_device(
         shared.backend
     );
     (shared.backend, our_ref)
+}
+
+/// How a decoder picks its hardware acceleration.
+#[derive(Clone, Copy)]
+enum HwMode<'a> {
+    /// The platform's preferred hwaccel ([`try_hwaccel`]).
+    Auto,
+    /// A pre-created device shared by a stereo pair (GPU zero-copy).
+    Shared(&'a SharedHwDevice),
+    /// Frames are read on the CPU: prefer a decoder that writes to system
+    /// memory ([`open_qsv_system_memory`]), else as `Auto`.
+    SystemMemory,
+}
+
+/// Open Intel's Quick Sync decoder for `stream`, writing frames to system
+/// memory (no `hw_device_ctx`: the decoder keeps its own session and hands
+/// out NV12/P010 frames in RAM). `None` when the codec, profile or pixel
+/// format isn't one QSV decodes, or no QSV device is present.
+#[cfg(target_os = "windows")]
+fn open_qsv_system_memory(
+    stream: &ffmpeg::format::stream::Stream,
+) -> Option<ffmpeg::decoder::Video> {
+    use ffmpeg::codec::Id;
+    let params = stream.parameters();
+    let raw = unsafe { &*params.as_ptr() };
+    let format = Pixel::from(raw_i32_to_pix_fmt(raw.format));
+    let name = match (params.id(), format) {
+        (Id::H264, Pixel::YUV420P | Pixel::YUVJ420P) => "h264_qsv",
+        (Id::HEVC, Pixel::YUV420P | Pixel::YUVJ420P | Pixel::YUV420P10LE) => "hevc_qsv",
+        _ => return None,
+    };
+    let codec = ffmpeg::decoder::find_by_name(name)?;
+    if !qsv_runtime_pinned() {
+        return None;
+    }
+    let context = ffmpeg::codec::context::Context::from_parameters(params).ok()?;
+    match context.decoder().open_as(codec).and_then(|d| d.video()) {
+        Ok(decoder) => Some(decoder),
+        Err(e) => {
+            log::debug!("{name}: not available ({e}), using the default decoder");
+            None
+        }
+    }
+}
+
+/// Keep one QSV device open for the life of the process, so Intel's
+/// runtime DLLs (and the driver libraries they load, e.g. IntelControlLib)
+/// stay loaded. Without it, a decoder closing its session while another
+/// opens one (a seek respawning both decode threads) can unload a DLL a
+/// driver thread still runs in: an access violation in
+/// `IntelControlLib.dll_unloaded`. `false` when no QSV device can be made.
+#[cfg(target_os = "windows")]
+fn qsv_runtime_pinned() -> bool {
+    static PINNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PINNED.get_or_init(|| {
+        let mut device_ref: *mut ffi::AVBufferRef = ptr::null_mut();
+        let ret = unsafe {
+            ffi::av_hwdevice_ctx_create(
+                &mut device_ref,
+                ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_QSV,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if ret < 0 {
+            log::debug!("QSV device not available (error {ret})");
+            return false;
+        }
+        // Deliberately never freed: the reference pins the runtime.
+        true
+    })
+}
+
+/// QSV system-memory decode is Windows-only (Linux uses VA-API).
+#[cfg(not(target_os = "windows"))]
+fn open_qsv_system_memory(
+    _stream: &ffmpeg::format::stream::Stream,
+) -> Option<ffmpeg::decoder::Video> {
+    None
 }
 
 /// Platform-preferred hwaccel candidates.
