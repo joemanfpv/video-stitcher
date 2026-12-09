@@ -488,6 +488,7 @@ mod tests {
 
     fn full_roi() -> FieldRoi {
         FieldRoi {
+            goals: Vec::new(),
             left: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             right: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         }
@@ -495,6 +496,7 @@ mod tests {
 
     fn small_roi() -> FieldRoi {
         FieldRoi {
+            goals: Vec::new(),
             left: vec![[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
             right: vec![[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
         }
@@ -527,6 +529,7 @@ mod tests {
     #[test]
     fn empty_polygon_passes_all() {
         let roi = FieldRoi {
+            goals: Vec::new(),
             left: vec![],
             right: vec![],
         };
@@ -537,6 +540,7 @@ mod tests {
     #[test]
     fn degenerate_polygon_passes_all() {
         let roi = FieldRoi {
+            goals: Vec::new(),
             left: vec![[0.0, 0.0], [1.0, 1.0]],
             right: vec![],
         };
@@ -547,6 +551,7 @@ mod tests {
     #[test]
     fn camera_id_selects_correct_polygon() {
         let roi = FieldRoi {
+            goals: Vec::new(),
             left: vec![[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
             right: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         };
@@ -720,6 +725,7 @@ mod tests {
     fn scheduled_masks_switch_with_frame_time() {
         use reco_core::detect::detector::{ChromaFormat, RawFrame};
         let square = |x0: f64, x1: f64| FieldRoi {
+            goals: Vec::new(),
             left: vec![[x0, 0.0], [x1, 0.0], [x1, 1.0], [x0, 1.0]],
             right: Vec::new(),
         };

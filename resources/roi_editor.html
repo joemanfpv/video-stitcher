@@ -27,6 +27,10 @@ canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: conta
     <option value="left">Left Camera</option>
     <option value="right">Right Camera</option>
   </select>
+  <select id="mode">
+    <option value="outline">Draw: field outline</option>
+    <option value="goals">Mark: goals</option>
+  </select>
   <button onclick="undo()">Undo</button>
   <button onclick="clearPoints()">Clear</button>
   <span class="spacer"></span>
@@ -39,13 +43,16 @@ canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: conta
 </div>
 
 <div class="instructions">
-  Click to add field boundary points. Right-click to undo. Switch cameras above. Save copies the mask; then click Paste ROI in Reco. The mask applies from {{FRAME_TIME}} until the next mask change.
+  Field outline: click to add boundary points. Goals: click the basket in each camera's image (one per camera; click again to move it); the AI camera frames them instead of the far corners. Right-click to undo. Copy ROI, then Paste ROI in Reco. Applies from {{FRAME_TIME}} until the next mask change.
 </div>
 
 <script>
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 const sideSelect = document.getElementById('side');
+const modeSelect = document.getElementById('mode');
+// Goals: one per camera, each on that camera's image ({camera, x, y}).
+let goals = [];
 const pointCountEl = document.getElementById('pointCount');
 
 const roi = { left: [], right: [] };
@@ -76,6 +83,10 @@ async function init() {
   if (CAL_JSON && CAL_JSON.field_roi) {
     if (CAL_JSON.field_roi.left) roi.left = CAL_JSON.field_roi.left.map(p => [...p]);
     if (CAL_JSON.field_roi.right) roi.right = CAL_JSON.field_roi.right.map(p => [...p]);
+    if (CAL_JSON.field_roi.goals) {
+      // One per camera: the last marked on each.
+      for (const g of CAL_JSON.field_roi.goals) setGoal(g.camera, g.x, g.y);
+    }
   }
 
   switchSide();
@@ -95,6 +106,7 @@ function switchSide() {
 }
 
 sideSelect.addEventListener('change', switchSide);
+modeSelect.addEventListener('change', redraw);
 
 function redraw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -147,7 +159,30 @@ function redraw() {
     }
   }
 
-  pointCountEl.textContent = `${points.length} points (${side})`;
+  // Goal markers sized to the frame, so they read at any zoom.
+  const r = Math.max(14, w * 0.012);
+  for (const g of goals) {
+    if (g.camera !== side) continue;
+    const x = g.x * w;
+    const y = g.y * h;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.strokeStyle = '#ffa500';
+    ctx.lineWidth = Math.max(3, r * 0.2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y, r * 0.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffa500';
+    ctx.fill();
+    ctx.font = `bold ${Math.round(r * 1.1)}px system-ui`;
+    ctx.fillText('Goal', x + r * 1.3, y - r * 0.7);
+  }
+
+  const marked = goals.find(g => g.camera === side) ? 'goal marked' : 'no goal marked';
+  const goalText = `${side} camera: ${marked} (${goals.length} of 2)`;
+  pointCountEl.textContent = modeSelect.value === 'goals'
+    ? goalText
+    : `${points.length} points (${side}), ${goalText}`;
 }
 
 canvas.addEventListener('click', (e) => {
@@ -156,7 +191,13 @@ canvas.addEventListener('click', (e) => {
   const scaleY = canvas.height / rect.height;
   const x = (e.clientX - rect.left) * scaleX / canvas.width;
   const y = (e.clientY - rect.top) * scaleY / canvas.height;
-  roi[sideSelect.value].push([Math.round(x * 10000) / 10000, Math.round(y * 10000) / 10000]);
+  const p = [Math.round(x * 10000) / 10000, Math.round(y * 10000) / 10000];
+  if (modeSelect.value === 'goals') {
+    // One goal per camera: clicking again moves it.
+    setGoal(sideSelect.value, p[0], p[1]);
+  } else {
+    roi[sideSelect.value].push(p);
+  }
   redraw();
 });
 
@@ -165,18 +206,25 @@ canvas.addEventListener('contextmenu', (e) => {
   undo();
 });
 
+function setGoal(camera, x, y) {
+  goals = goals.filter(g => g.camera !== camera);
+  goals.push({ camera, x, y });
+}
+
 function undo() {
-  roi[sideSelect.value].pop();
+  if (modeSelect.value === 'goals') goals = goals.filter(g => g.camera !== sideSelect.value);
+  else roi[sideSelect.value].pop();
   redraw();
 }
 
 function clearPoints() {
-  roi[sideSelect.value] = [];
+  if (modeSelect.value === 'goals') goals = goals.filter(g => g.camera !== sideSelect.value);
+  else roi[sideSelect.value] = [];
   redraw();
 }
 
 function saveAndClose() {
-  const roiData = { left: roi.left, right: roi.right };
+  const roiData = { left: roi.left, right: roi.right, goals: goals };
   const json = JSON.stringify(roiData, null, 2);
 
   navigator.clipboard.writeText(json).then(() => {

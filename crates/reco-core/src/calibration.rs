@@ -223,7 +223,8 @@ pub struct PlaneLayout {
 /// ```json
 /// "field_roi": {
 ///     "left": [[0.49, 0.90], [0.33, 0.73], [0.42, 0.58]],
-///     "right": [[0.63, 0.85], [0.78, 0.68], [0.55, 0.60]]
+///     "right": [[0.63, 0.85], [0.78, 0.68], [0.55, 0.60]],
+///     "goals": [{ "camera": "left", "x": 0.12, "y": 0.55 }]
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -234,6 +235,43 @@ pub struct FieldRoi {
     /// Polygon vertices for the right camera, in normalized `[0,1]` coordinates.
     #[serde(default)]
     pub right: Vec<[f64; 2]>,
+    /// Where the goals are (up to two), marked on the camera images.
+    /// Without them, consumers estimate the field ends from the polygons,
+    /// which on a skewed view lands on the far corners instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goals: Vec<FieldMark>,
+}
+
+impl FieldRoi {
+    /// The outline alone, without the goal marks (which do not change
+    /// what the mask lets through).
+    pub fn outline(&self) -> Self {
+        Self {
+            goals: Vec::new(),
+            ..self.clone()
+        }
+    }
+}
+
+/// Which camera's image a [`FieldMark`] is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkCamera {
+    /// The left camera.
+    Left,
+    /// The right camera.
+    Right,
+}
+
+/// A spot marked on one camera's image, in normalized `[0,1]` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FieldMark {
+    /// The image it is on.
+    pub camera: MarkCamera,
+    /// Horizontal position, `0` left edge to `1` right edge.
+    pub x: f64,
+    /// Vertical position, `0` top to `1` bottom.
+    pub y: f64,
 }
 
 /// A field mask that takes effect partway through a video, e.g. after
@@ -653,8 +691,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn field_roi_goals_round_trip_and_stay_out_of_old_json() {
+        let plain: FieldRoi = serde_json::from_str(r#"{"left":[[0.1,0.2]],"right":[]}"#).unwrap();
+        assert!(plain.goals.is_empty());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("goals"));
+        let marked: FieldRoi = serde_json::from_str(
+            r#"{"left":[[0.1,0.2]],"right":[],"goals":[{"camera":"right","x":0.9,"y":0.7}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            marked.goals,
+            vec![FieldMark {
+                camera: MarkCamera::Right,
+                x: 0.9,
+                y: 0.7
+            }]
+        );
+        assert_eq!(marked.outline(), plain);
+    }
+
+    #[test]
     fn active_field_roi_follows_the_schedule() {
         let mask = |x: f64| FieldRoi {
+            goals: Vec::new(),
             left: vec![[x, 0.0]],
             right: Vec::new(),
         };

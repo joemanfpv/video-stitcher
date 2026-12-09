@@ -1781,6 +1781,7 @@ mod tests {
     #[test]
     fn search_bands_sit_above_the_field_mask() {
         let roi = FieldRoi {
+            goals: Vec::new(),
             left: vec![[0.0, 0.5], [1.0, 0.3], [1.0, 0.9], [0.0, 0.9]],
             right: vec![],
         };

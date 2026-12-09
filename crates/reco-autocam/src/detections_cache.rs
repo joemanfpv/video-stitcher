@@ -144,7 +144,14 @@ impl DetectionSettings {
         if let Some(p) = set(&config.ball_crop_model_path) {
             models.push(stamp("crop", &p)?);
         }
-        let masks = crate::field_mask_schedule(config);
+        // Goal marks don't change what the masks let through.
+        let masks: Vec<reco_core::calibration::FieldRoiChange> = crate::field_mask_schedule(config)
+            .into_iter()
+            .map(|c| reco_core::calibration::FieldRoiChange {
+                start_secs: c.start_secs,
+                roi: c.roi.outline(),
+            })
+            .collect();
         Ok(Self {
             videos: videos.iter().map(|v| file_name(v)).collect(),
             fps: (fps * 1000.0).round() / 1000.0,
@@ -1088,6 +1095,7 @@ mod tests {
             height: 0.02,
         };
         let square = |x0: f64, x1: f64| FieldRoi {
+            goals: Vec::new(),
             left: vec![[x0, 0.2], [x1, 0.2], [x1, 0.8], [x0, 0.8]],
             right: Vec::new(),
         };

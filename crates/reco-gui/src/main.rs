@@ -2671,6 +2671,7 @@ fn main() -> anyhow::Result<()> {
         };
 
         let point_count = roi.left.len() + roi.right.len();
+        let goal_count = roi.goals.len();
         // The mask applies from the frame the editor was opened on (or
         // the playhead, for JSON pasted without the editor).
         let start = s.roi_edit_secs.take().unwrap_or_else(|| playhead_secs(&s));
@@ -2689,20 +2690,25 @@ fn main() -> anyhow::Result<()> {
         let count = s.field_masks.len();
         let start_secs = s.field_masks[index].start_secs;
         log::info!(
-            "Field mask {} of {count} set from {start_secs:.2}s ({point_count} points)",
+            "Field mask {} of {count} set from {start_secs:.2}s ({point_count} points, {goal_count} goals marked)",
             index + 1
         );
         s.edit.dirty_since.set(Some(Instant::now()));
 
         if let Some(app) = app_weak.upgrade() {
             sync_field_masks(&mut s, &app);
+            let goals = match goal_count {
+                0 => "No goals marked: the AI camera frames the field's far corners.".to_string(),
+                1 => "1 goal marked.".to_string(),
+                n => format!("{n} goals marked."),
+            };
             let detail = if count > 1 {
                 format!(
-                    "Applies from {} ({count} masks in this match). Saved with the match's cuts.",
+                    "Applies from {} ({count} masks in this match). {goals} Saved with the match's cuts.",
                     format_clock(start_secs)
                 )
             } else {
-                format!("{point_count} points. Saved with the match's cuts.")
+                format!("{point_count} points. {goals} Saved with the match's cuts.")
             };
             s.toasts
                 .push(crate::toast::Severity::Info, "Field mask set", detail);

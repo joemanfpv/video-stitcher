@@ -93,6 +93,7 @@ mod tests {
 
     fn roi(x: f64) -> FieldRoi {
         FieldRoi {
+            goals: Vec::new(),
             left: vec![[x, 0.0], [x, 1.0], [1.0, 1.0]],
             right: Vec::new(),
         }
