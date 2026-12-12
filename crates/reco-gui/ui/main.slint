@@ -1588,6 +1588,14 @@ export component RecoApp inherits Window {
     in-out property <string> review-tl-players: "";
     in-out property <string> review-tl-lost: "";
     in-out property <string> review-tl-away: "";
+    // Training-frame flags (frames where the AI missed the ball).
+    in-out property <string> review-tl-flags: "";
+    in-out property <int> review-flag-count: 0;
+    in-out property <bool> review-frame-flagged: false;
+    in-out property <bool> review-flag-exporting: false;
+    in-out property <string> review-flag-status: "";
+    // The picked ball is flagged as a false positive for training.
+    in-out property <bool> review-selected-flagged: false;
     // Moments the camera left most players: the one on screen, how many
     // are left to check, and all of them for the main timeline.
     in-out property <string> review-moment-text: "";
@@ -1614,6 +1622,14 @@ export component RecoApp inherits Window {
     // Click on the picture, normalized: pick the ball there (or none).
     callback review-click(float, float);
     callback review-mark-not-ball();
+    // Flag / unflag the playhead's frame as a training image; with `true`
+    // the ball is where the mouse is over the picture.
+    callback review-flag-frame(bool);
+    // Export the flagged frames (or stop a running export).
+    callback review-export-flags();
+    callback review-flag-export-done();
+    // Flag / unflag the picked ball as a false positive for training.
+    callback review-flag-false-positive();
     callback review-unmark();
     changed preview-frame => { if (root.review-mode) { root.review-refresh(); } }
     callback cancel-sync();
@@ -1767,6 +1783,13 @@ export component RecoApp inherits Window {
         return root.timeline-cut-key(text);
     }
 
+    // Camera review shortcuts.
+    function review-key(text: string) -> bool {
+        // T : flag the frame as a training image, the ball under the mouse
+        if (root.review-mode && (text == "t" || text == "T")) { root.review-flag-frame(true); return true; }
+        return false;
+    }
+
     // Cut shortcuts (split from `timeline-key` to keep each chain short).
     function timeline-cut-key(text: string) -> bool {
         // X : mark a cut start at the playhead; X again marks its end
@@ -1803,6 +1826,7 @@ export component RecoApp inherits Window {
             if (event.text == "]") { root.seek-relative(5);  return accept; }
             // Timeline trim keys (I / O / , / . / < / > / \ / Esc).
             if (root.timeline-key(event.text)) { return accept; }
+            if (root.review-key(event.text)) { return accept; }
             // R : reset view
             if (event.text == "r" || event.text == "R") { root.reset-view(); return accept; }
             // F or F11 : toggle fullscreen
@@ -3038,6 +3062,11 @@ export component RecoApp inherits Window {
                                 clicked => { root.review-unmark(); }
                             }
                             Button {
+                                text: root.review-selected-flagged ? "Unflag for training" : "Flag for training";
+                                enabled: !root.review-busy;
+                                clicked => { root.review-flag-false-positive(); }
+                            }
+                            Button {
                                 text: "x";
                                 clicked => { root.review-click(-1, -1); }
                             }
@@ -3076,6 +3105,28 @@ export component RecoApp inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 6px;
+                            Text {
+                                text: root.review-flag-status != "" ? root.review-flag-status
+                                    : root.review-frame-flagged ? "This frame is flagged as a training image."
+                                    : "Ball missed? Point at it and press T to flag the frame for training.";
+                                color: root.review-frame-flagged ? #ff80ff : #999999;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: root.review-frame-flagged ? "Unflag (T)" : "Flag frame (T)";
+                                clicked => { root.review-flag-frame(false); }
+                            }
+                            Button {
+                                text: root.review-flag-exporting ? "Stop export" : "Export " + root.review-flag-count + " flagged...";
+                                enabled: root.review-flag-exporting || root.review-flag-count > 0;
+                                clicked => { root.review-export-flags(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
                             VerticalLayout {
                                 width: 34px;
                                 Text { text: "left"; color: #888; font-size: 9px; vertical-stretch: 1; }
@@ -3099,6 +3150,13 @@ export component RecoApp inherits Window {
                                     viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
                                     commands: root.review-tl-away;
                                     fill: #ff902038;
+                                }
+                                if root.review-tl-flags != "": Path {
+                                    width: 100%; height: 100%;
+                                    viewbox-width: 100 * root.review-tl-aspect; viewbox-height: 100;
+                                    commands: root.review-tl-flags;
+                                    stroke: #ff60ff;
+                                    stroke-width: 2px;
                                 }
                                 if root.review-tl-lost != "": Path {
                                     width: 100%; height: 100%;

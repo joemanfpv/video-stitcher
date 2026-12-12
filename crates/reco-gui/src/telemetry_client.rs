@@ -43,7 +43,8 @@ pub struct TelemetryClient {
     client_id: String,
 }
 
-fn now_iso() -> String {
+/// Now, as ISO 8601 UTC.
+pub(crate) fn now_iso() -> String {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

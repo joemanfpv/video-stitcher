@@ -80,6 +80,91 @@ impl PanoMap {
         reco_core::projection::camera_to_panorama(camera, x, y, &self.calibration, &self.scene)
             .map(|p| (p.yaw, p.pitch))
     }
+
+    /// The camera that sees panorama direction (`yaw`, `pitch`) and the
+    /// normalized point in its image. Where both cameras see it (the
+    /// overlap), the one it sits further inside.
+    pub fn to_camera(&self, yaw: f32, pitch: f32) -> Option<(CameraId, f32, f32)> {
+        [CameraId::Left, CameraId::Right]
+            .into_iter()
+            .filter_map(|camera| {
+                let (x, y) = reco_core::projection::panorama_to_camera(
+                    yaw,
+                    pitch,
+                    camera,
+                    &self.calibration,
+                    &self.scene,
+                )?;
+                let inside = x.min(1.0 - x).min(y).min(1.0 - y);
+                (inside >= 0.0).then_some((camera, x, y, inside))
+            })
+            .max_by(|a, b| a.3.total_cmp(&b.3))
+            .map(|(camera, x, y, _)| (camera, x, y))
+    }
+}
+
+/// The panorama direction (yaw, pitch, radians) that `project` puts at
+/// picture point (`x`, `y`): a coarse search over the panorama, then
+/// Newton steps. `None` when no direction lands within a hundredth of the
+/// picture of it.
+pub fn unproject(
+    project: impl Fn(f32, f32) -> Option<(f32, f32)>,
+    x: f32,
+    y: f32,
+) -> Option<(f32, f32)> {
+    let miss = |yaw: f32, pitch: f32| {
+        project(yaw, pitch).map(|(px, py)| ((px - x).powi(2) + (py - y).powi(2)).sqrt())
+    };
+    // Coarse: every degree over the panorama's plausible range.
+    let step = 1f32.to_radians();
+    let mut best: Option<(f32, f32, f32)> = None;
+    for i in -150..=150 {
+        for j in -85..=60 {
+            let (yaw, pitch) = (i as f32 * step, j as f32 * step);
+            if let Some(d) = miss(yaw, pitch)
+                && best.is_none_or(|b| d < b.2)
+            {
+                best = Some((yaw, pitch, d));
+            }
+        }
+    }
+    let (mut yaw, mut pitch, _) = best?;
+    // Refine: Newton with a finite-difference Jacobian.
+    let h = 1e-4f32;
+    for _ in 0..20 {
+        let (px, py) = project(yaw, pitch)?;
+        let (ex, ey) = (px - x, py - y);
+        if ex.abs() < 1e-6 && ey.abs() < 1e-6 {
+            break;
+        }
+        let (ax, ay) = project(yaw + h, pitch)?;
+        let (bx, by) = project(yaw, pitch + h)?;
+        let (j11, j21) = ((ax - px) / h, (ay - py) / h);
+        let (j12, j22) = ((bx - px) / h, (by - py) / h);
+        let det = j11 * j22 - j12 * j21;
+        if det.abs() < 1e-9 {
+            break;
+        }
+        yaw -= (j22 * ex - j12 * ey) / det;
+        pitch -= (-j21 * ex + j11 * ey) / det;
+    }
+    (miss(yaw, pitch)? < 0.01).then_some((yaw, pitch))
+}
+
+/// Tick marks on the timeline strip (see [`timeline`]) at the flagged
+/// match times `flags` near `secs`, for a strip `aspect` times as wide as
+/// it is high.
+pub fn flag_ticks(flags: impl IntoIterator<Item = f64>, secs: f64, aspect: f64) -> String {
+    let width = 100.0 * aspect.max(0.1);
+    let (from, to) = (secs - TIMELINE_HALF_SECS, secs + TIMELINE_HALF_SECS);
+    flags
+        .into_iter()
+        .filter(|t| (from..=to).contains(t))
+        .map(|t| {
+            let x = (t - from) / (to - from) * width;
+            format!("M {x:.1} 0 L {x:.1} 100 ")
+        })
+        .collect()
 }
 
 /// A built review and what it needs for drawing.
@@ -95,6 +180,12 @@ pub struct ReviewData {
 }
 
 impl ReviewData {
+    /// The camera and normalized image point that see panorama
+    /// direction (`yaw`, `pitch`), see [`PanoMap::to_camera`].
+    pub fn camera_point(&self, yaw: f32, pitch: f32) -> Option<(CameraId, f32, f32)> {
+        self.map.to_camera(yaw, pitch)
+    }
+
     /// Wrap `review`, tracing the field masks' outlines with `calibration`.
     pub fn new(review: Review, calibration: &MatchCalibration, masks: &[FieldRoiChange]) -> Self {
         let map = PanoMap::new(calibration);
@@ -761,6 +852,34 @@ impl RebuildWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unproject_inverts_a_projection() {
+        // A smooth, non-linear stand-in for the view: higher yaw is
+        // further left, as in the preview.
+        let project = |yaw: f32, pitch: f32| {
+            let (x, y) = (0.5 - yaw.tan() * 0.8, 0.5 - pitch.sin() * 1.2);
+            ((-0.2..=1.2).contains(&x) && (-0.2..=1.2).contains(&y)).then_some((x, y))
+        };
+        for (yaw, pitch) in [(0.0f32, 0.0f32), (0.31, -0.42), (-0.5, 0.2)] {
+            let (x, y) = project(yaw, pitch).unwrap();
+            let (u, v) = unproject(project, x, y).unwrap();
+            assert!(
+                (u - yaw).abs() < 1e-3 && (v - pitch).abs() < 1e-3,
+                "{u} {v}"
+            );
+        }
+        // Nothing lands there.
+        assert!(unproject(project, 5.0, 5.0).is_none());
+    }
+
+    #[test]
+    fn flag_ticks_mark_flags_in_the_strip() {
+        let ticks = flag_ticks([100.0, 115.0, 200.0], 100.0, 2.0);
+        // 60 s across 200 units: the playhead's flag is mid-strip, 15 s
+        // on is 50 units right, 200 s is off the strip.
+        assert_eq!(ticks, "M 100.0 0 L 100.0 100 M 150.0 0 L 150.0 100 ");
+    }
 
     #[test]
     fn rebuild_watch_waits_for_settings_to_settle() {

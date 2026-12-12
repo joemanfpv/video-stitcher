@@ -149,6 +149,10 @@ pub struct GuiSettings {
     #[serde(default)]
     pub last_export: Option<crate::profiles::ExportProfile>,
 
+    /// The folder flagged training frames were last exported to.
+    #[serde(default)]
+    pub training_frames_folder: Option<std::path::PathBuf>,
+
     /// The export profile last chosen (see [`crate::profiles`]).
     #[serde(default)]
     pub export_profile: Option<String>,
@@ -282,6 +286,7 @@ impl Default for GuiSettings {
             dark_mode: true,
             planned: crate::export::PlannedUi::default(),
             last_export: None,
+            training_frames_folder: None,
             export_profile: None,
             game_log_padding: None,
         }

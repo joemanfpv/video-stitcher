@@ -35,6 +35,8 @@ mod scoreboard;
 mod settings;
 mod telemetry_client;
 mod toast;
+#[cfg(feature = "autocam")]
+mod training_frames;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -426,6 +428,17 @@ struct AppState {
     /// What the review changed, to restore on closing: the pose and the
     /// constrained look.
     review_restore: Option<(ViewportPosition, bool)>,
+    /// Frames flagged as training images (saved with the match).
+    training_flags: Vec<edit_file::TrainingFlag>,
+    /// Where the mouse is over the review picture (0..1), for flagging
+    /// the ball under it.
+    review_hover: Option<(f32, f32)>,
+    /// Set to stop the running training-frame export.
+    training_export_cancel: Option<Arc<AtomicBool>>,
+    /// The detection cache and model files the last review was built
+    /// with, for the training-frame export.
+    #[cfg(feature = "autocam")]
+    review_source: Option<(Option<PathBuf>, Vec<training_frames::ModelFile>)>,
 }
 
 /// A review built on a worker thread, waiting for the UI to take it.
@@ -687,6 +700,11 @@ impl AppState {
             review_selected: None,
             review_camera_view: false,
             review_restore: None,
+            training_flags: Vec::new(),
+            review_hover: None,
+            training_export_cancel: None,
+            #[cfg(feature = "autocam")]
+            review_source: None,
         }
     }
 
@@ -5888,6 +5906,7 @@ fn current_edit(s: &AppState, app: &RecoApp) -> Option<edit_file::EditFile> {
         field_masks: s.field_masks.clone(),
         not_ball: s.not_ball.clone(),
         checked_moments: s.checked_moments.clone(),
+        training_flags: s.training_flags.clone(),
         // Only the tilt is the match's; the views are export settings.
         camera_framing: edit_file::CameraFraming {
             pitch_deg: s.camera_framing.pitch_deg,
@@ -5993,6 +6012,7 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
         .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     s.not_ball = file.not_ball.clone();
     s.checked_moments = file.checked_moments.clone();
+    s.training_flags = file.training_flags.clone();
     sync_field_masks(s, app);
     // Views saved with a match before they moved to the export settings
     // seed the settings when none are set yet.
@@ -6803,6 +6823,7 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                     s.field_masks.clear();
                     s.not_ball.clear();
                     s.checked_moments.clear();
+                    s.training_flags.clear();
                     sync_field_masks(&mut s, &app);
                     // The tilt was the old footage's; the views stay.
                     s.camera_framing.pitch_deg = None;
@@ -7850,6 +7871,15 @@ fn sync_review_overlay(s: &mut AppState, app: &RecoApp) {
     app.set_review_tl_players(tl.players.into());
     app.set_review_tl_lost(tl.lost.into());
     app.set_review_tl_away(tl.away.into());
+    app.set_review_tl_flags(
+        review::flag_ticks(
+            s.training_flags.iter().map(|f| f.secs),
+            secs,
+            f64::from(app.get_review_tl_aspect()),
+        )
+        .into(),
+    );
+    sync_training_flags(s, app);
     app.set_review_tl_from(format_clock(tl.from.max(0.0)).into());
     app.set_review_tl_to(format_clock(tl.to).into());
     s.review_boxes = ov.boxes;
@@ -8040,6 +8070,23 @@ fn start_review_build(s: &mut AppState, app: &RecoApp) {
             return;
         }
     };
+    s.review_source = Some((
+        inputs.config.detections.as_ref().map(|c| c.path.clone()),
+        [
+            ("ball", Some(&inputs.config.model_path)),
+            ("player", inputs.config.player_model_path.as_ref()),
+            ("crop", inputs.config.ball_crop_model_path.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(role, p)| {
+            p.filter(|p| !p.as_os_str().is_empty())
+                .map(|p| training_frames::ModelFile {
+                    role: role.into(),
+                    path: p.clone(),
+                })
+        })
+        .collect(),
+    ));
     app.set_review_busy(true);
     app.set_review_status("Reading the saved detections and planning the camera...".into());
     let slot = std::sync::Arc::clone(&s.review_pending);
@@ -8088,6 +8135,336 @@ fn select_review_ball(s: &mut AppState, app: &RecoApp, pick: Option<review::Ball
     };
     app.set_review_selected(text.into());
     app.set_review_selected_marked(pick.is_some_and(|p| p.mark.is_some()));
+    sync_picked_flag(s, app);
+}
+
+/// The frame on screen: playback counts the frames it has shown, so the
+/// last one shown is one less.
+#[cfg(feature = "autocam")]
+fn shown_frame(s: &AppState) -> u64 {
+    s.playback.frame_index().saturating_sub(1)
+}
+
+/// Show the training-frame flags: how many, and whether the playhead's
+/// frame is one.
+#[cfg(feature = "autocam")]
+fn sync_training_flags(s: &AppState, app: &RecoApp) {
+    let frame = shown_frame(s);
+    app.set_review_flag_count(s.training_flags.len() as i32);
+    app.set_review_frame_flagged(s.training_flags.iter().any(|f| f.frame == frame));
+}
+
+/// Flag the playhead's frame as a training image, with the ball under the
+/// mouse when `at_pointer` and it is over the picture; unflag it if it is
+/// flagged.
+#[cfg(feature = "autocam")]
+fn toggle_training_flag(s: &mut AppState, app: &RecoApp, at_pointer: bool) {
+    let frame = shown_frame(s);
+    let fps = s.playback.fps();
+    let secs = if fps > 0.0 { frame as f64 / fps } else { 0.0 };
+    if let Some(i) = s.training_flags.iter().position(|f| f.frame == frame) {
+        s.training_flags.remove(i);
+        log::info!("Training frames: unflagged {}", format_clock(secs));
+    } else {
+        let ball = (|| {
+            let (x, y) = s.review_hover.filter(|_| at_pointer)?;
+            let (data, bridge, (ry, rp)) =
+                (s.review.as_ref()?, s.bridge.as_ref()?, s.last_render_pose?);
+            let pipeline = bridge.renderer().pipeline();
+            let (vw, vh) = bridge.viewport_size();
+            let aspect = vw as f32 / vh.max(1) as f32;
+            let (yaw, pitch) = review::unproject(
+                |yaw, pitch| pipeline.project_to_view(ry, rp, aspect, yaw, pitch),
+                x,
+                y,
+            )?;
+            data.camera_point(yaw, pitch)
+        })();
+        let flag = edit_file::TrainingFlag {
+            frame,
+            secs,
+            camera: ball.map(|(c, _, _)| {
+                match c {
+                    reco_core::detect::detector::CameraId::Left => "left",
+                    reco_core::detect::detector::CameraId::Right => "right",
+                }
+                .to_string()
+            }),
+            x: ball.map(|b| b.1),
+            y: ball.map(|b| b.2),
+            kind: None,
+            bbox: None,
+        };
+        log::info!(
+            "Training frames: flagged {} (frame {frame}, {})",
+            format_clock(secs),
+            match (&flag.camera, flag.x, flag.y) {
+                (Some(c), Some(x), Some(y)) => format!("ball in the {c} camera at {x:.3}, {y:.3}"),
+                _ => "no ball position".into(),
+            }
+        );
+        s.training_flags.push(flag);
+        s.training_flags.sort_by_key(|f| f.frame);
+    }
+    s.edit.dirty_since.set(Some(Instant::now()));
+    sync_review_overlay(s, app);
+}
+
+/// What the review knows about `flag`'s moment: the saved detection step
+/// nearest it (within half the detection interval, at least a frame), the
+/// ball the camera planner followed, and the field mask in effect.
+#[cfg(feature = "autocam")]
+fn flag_context(s: &AppState, flag: &edit_file::TrainingFlag) -> training_frames::FrameContext {
+    use reco_autocam::review::BallFate;
+    use reco_core::detect::detector::CameraId;
+    let masks = if s.field_masks.is_empty() {
+        s.calibration
+            .as_ref()
+            .and_then(|c| c.field_roi.clone())
+            .map(|roi| {
+                vec![reco_core::calibration::FieldRoiChange {
+                    start_secs: 0.0,
+                    roi,
+                }]
+            })
+            .unwrap_or_default()
+    } else {
+        s.field_masks.clone()
+    };
+    let roi = reco_core::calibration::active_field_roi(&masks, flag.secs).map(|(_, r)| r);
+    let mut ctx = training_frames::FrameContext::default();
+    for (i, cam) in ctx.cameras.iter_mut().enumerate() {
+        cam.field_roi = roi
+            .map(|r| if i == 0 { &r.left } else { &r.right })
+            .filter(|p| p.len() >= 3)
+            .cloned();
+    }
+    let Some(data) = s.review.as_ref() else {
+        return ctx;
+    };
+    let steps = &data.review.steps;
+    let interval = steps
+        .windows(2)
+        .map(|w| w[1].frame.saturating_sub(w[0].frame))
+        .filter(|&d| d > 0)
+        .min()
+        .unwrap_or(1);
+    let reach = (interval / 2).max(1);
+    let Some(step) = steps
+        .iter()
+        .filter(|st| st.frame.abs_diff(flag.frame) <= reach)
+        .min_by_key(|st| st.frame.abs_diff(flag.frame))
+    else {
+        return ctx;
+    };
+    ctx.detections_frame = Some(step.frame);
+    ctx.tracking = step.balls.iter().any(|b| b.fate == BallFate::Chosen);
+    let index = |c: CameraId| usize::from(c == CameraId::Right);
+    for b in &step.balls {
+        let d = &b.detection;
+        let cam = &mut ctx.cameras[index(d.camera)];
+        if b.fate == BallFate::Chosen {
+            cam.followed = Some(cam.detections.len());
+        }
+        cam.detections.push(training_frames::SeenDetection {
+            class: "ball",
+            conf: d.confidence,
+            center: (d.center_x, d.center_y),
+            size: (d.width, d.height),
+            outside_field: Some(b.outside),
+            fate: Some(match b.fate {
+                BallFate::Chosen => "chosen",
+                BallFate::OutsideStill { .. } => "outside_still",
+                BallFate::OutsideUnlinked => "outside_unlinked",
+                BallFate::MarkedNotBall { .. } => "marked_not_ball",
+                BallFate::NotChosen { .. } => "not_chosen",
+            }),
+        });
+    }
+    for d in &step.players {
+        ctx.cameras[index(d.camera)]
+            .detections
+            .push(training_frames::SeenDetection {
+                class: "person",
+                conf: d.confidence,
+                center: (d.center_x, d.center_y),
+                size: (d.width, d.height),
+                outside_field: None,
+                fate: None,
+            });
+    }
+    ctx
+}
+
+/// Flag the picked ball's frame as a training image: a detection that
+/// isn't the ball. Unflags it if it is already flagged that way.
+#[cfg(feature = "autocam")]
+fn flag_false_positive(s: &mut AppState, app: &RecoApp) {
+    use reco_core::detect::detector::CameraId;
+    let Some(pick) = s.review_selected else {
+        return;
+    };
+    let Some(data) = s.review.as_ref() else {
+        return;
+    };
+    // The picked detection's step, for its frame and box size.
+    let Some((frame, d)) = data.review.steps.iter().find_map(|st| {
+        ((st.secs - pick.secs).abs() < 1e-6).then_some(())?;
+        st.balls
+            .iter()
+            .map(|b| &b.detection)
+            .find(|d| {
+                d.camera == pick.camera
+                    && (d.center_x - pick.x).abs() < 1e-6
+                    && (d.center_y - pick.y).abs() < 1e-6
+            })
+            .map(|d| (st.frame, *d))
+    }) else {
+        return;
+    };
+    let camera = match pick.camera {
+        CameraId::Left => "left",
+        CameraId::Right => "right",
+    };
+    let same = |f: &edit_file::TrainingFlag| {
+        f.frame == frame
+            && f.kind() == "false_positive"
+            && f.camera.as_deref() == Some(camera)
+            && f.x == Some(d.center_x)
+            && f.y == Some(d.center_y)
+    };
+    if let Some(i) = s.training_flags.iter().position(same) {
+        s.training_flags.remove(i);
+        log::info!("Training frames: unflagged a false positive at frame {frame}");
+    } else {
+        let fps = s.playback.fps();
+        let (hw, hh) = (d.width / 2.0, d.height / 2.0);
+        s.training_flags.push(edit_file::TrainingFlag {
+            frame,
+            secs: if fps > 0.0 { frame as f64 / fps } else { 0.0 },
+            camera: Some(camera.into()),
+            x: Some(d.center_x),
+            y: Some(d.center_y),
+            kind: Some("false_positive".into()),
+            bbox: Some([
+                d.center_x - hw,
+                d.center_y - hh,
+                d.center_x + hw,
+                d.center_y + hh,
+            ]),
+        });
+        s.training_flags.sort_by_key(|f| f.frame);
+        log::info!("Training frames: flagged a false positive at frame {frame} ({camera} camera)");
+    }
+    s.edit.dirty_since.set(Some(Instant::now()));
+    sync_review_overlay(s, app);
+    sync_picked_flag(s, app);
+}
+
+/// Whether the picked ball is flagged as a false positive.
+#[cfg(feature = "autocam")]
+fn sync_picked_flag(s: &AppState, app: &RecoApp) {
+    let flagged = s.review_selected.is_some_and(|p| {
+        s.training_flags.iter().any(|f| {
+            f.kind() == "false_positive"
+                && f.x == Some(p.x)
+                && f.y == Some(p.y)
+                && (f.secs - p.secs).abs() < 0.5
+        })
+    });
+    app.set_review_selected_flagged(flagged);
+}
+
+/// Export the flagged training frames to a folder the user picks, on a
+/// worker thread; a second call stops a running export.
+#[cfg(feature = "autocam")]
+fn export_training_frames(s: &mut AppState, app: &RecoApp) {
+    if let Some(cancel) = s.training_export_cancel.take() {
+        cancel.store(true, Ordering::Relaxed);
+        app.set_review_flag_status("Stopping...".into());
+        return;
+    }
+    if s.training_flags.is_empty() {
+        app.set_status_text(
+            "No frames flagged: press T over a frame where the ball was missed.".into(),
+        );
+        return;
+    }
+    let (Some(left), Some(right)) = (s.left_input.clone(), s.right_input.clone()) else {
+        return;
+    };
+    let mut dialog = rfd::FileDialog::new().set_title("Export flagged frames to");
+    if let Some(dir) = &s.user_settings.training_frames_folder {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(folder) = dialog.pick_folder() else {
+        return;
+    };
+    s.user_settings.training_frames_folder = Some(folder.clone());
+    s.user_settings.save();
+    let offset = s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0);
+    let (cache, models) = s.review_source.clone().unwrap_or_default();
+    let req = training_frames::ExportRequest {
+        left,
+        right,
+        sync: recording_sync::plan(offset, &s.recording_sync),
+        flags: s
+            .training_flags
+            .iter()
+            .map(|f| (f.clone(), flag_context(s, f)))
+            .collect(),
+        cache,
+        models,
+        folder: folder.clone(),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.training_export_cancel = Some(Arc::clone(&cancel));
+    app.set_review_flag_exporting(true);
+    app.set_review_flag_status("Exporting flagged frames...".into());
+    log::info!(
+        "Training frames: exporting {} flag(s) to {}",
+        req.flags.len(),
+        folder.display()
+    );
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let progress_weak = weak.clone();
+        let result = training_frames::export(&req, &cancel, |done, total| {
+            let weak = progress_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_review_flag_status(
+                        format!("Exporting flagged frames: {done} of {total}...").into(),
+                    );
+                }
+            });
+        });
+        let text = match result {
+            Ok(r) => {
+                let mut text = format!("{} image(s) saved to {}", r.written, req.folder.display());
+                if r.skipped > 0 {
+                    text += &format!(", {} already there", r.skipped);
+                }
+                if !r.failed.is_empty() {
+                    text += &format!(", {} failed (see reco-gui.log)", r.failed.len());
+                }
+                if r.cancelled {
+                    text += " (stopped)";
+                }
+                text + "."
+            }
+            Err(e) => format!("Flagged frames not exported: {e}"),
+        };
+        log::info!("Training frames: {text}");
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_review_flag_exporting(false);
+                app.set_review_flag_status(text.clone().into());
+                app.set_status_text(text.into());
+                app.invoke_review_flag_export_done();
+            }
+        });
+    });
 }
 
 /// The marks changed: save them with the match and rebuild the review.
@@ -8217,7 +8594,8 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        let s = state_ref.borrow();
+        let mut s = state_ref.borrow_mut();
+        s.review_hover = ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y));
         let tip = review::hit(&s.review_boxes, x, y).unwrap_or("");
         if app.get_review_tip() != tip {
             app.set_review_tip(tip.into());
@@ -8234,6 +8612,35 @@ fn register_review_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         let pick = review::pick(&s.review_boxes, x, y);
         select_review_ball(&mut s, &app, pick);
         sync_review_overlay(&mut s, &app);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_flag_frame(move |at_pointer| {
+        if let Some(app) = app_weak.upgrade() {
+            toggle_training_flag(&mut state_ref.borrow_mut(), &app, at_pointer);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_export_flags(move || {
+        if let Some(app) = app_weak.upgrade() {
+            export_training_frames(&mut state_ref.borrow_mut(), &app);
+        }
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_review_flag_false_positive(move || {
+        if let Some(app) = app_weak.upgrade() {
+            flag_false_positive(&mut state_ref.borrow_mut(), &app);
+        }
+    });
+
+    let state_ref = Rc::clone(state);
+    app.on_review_flag_export_done(move || {
+        state_ref.borrow_mut().training_export_cancel = None;
     });
 
     let app_weak = app.as_weak();

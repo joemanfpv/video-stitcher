@@ -196,6 +196,45 @@ pub struct EditFile {
     /// [`CheckedMoment`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checked_moments: Vec<CheckedMoment>,
+    /// Frames flagged in the camera review as training images (the ball
+    /// missed), see [`TrainingFlag`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub training_flags: Vec<TrainingFlag>,
+}
+
+/// A frame flagged as a training image: where in the match, and, when
+/// the user pointed at it, where the ball is (camera and normalized
+/// point in that camera's image).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainingFlag {
+    /// Match frame (the timeline's frame number).
+    pub frame: u64,
+    /// Match time, seconds (frame / the source's nominal rate).
+    pub secs: f64,
+    /// `"left"` or `"right"`, when the ball's position was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<String>,
+    /// The ball, normalized in that camera's image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    /// See `x`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    /// `false_positive` for a detection that wasn't the ball; `None` for
+    /// a missed ball.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The flagged detection's box `[x1, y1, x2, y2]`, normalized in that
+    /// camera's image (false positives).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[f32; 4]>,
+}
+
+impl TrainingFlag {
+    /// The flag type: `missed_ball` unless set.
+    pub fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or("missed_ball")
+    }
 }
 
 /// A camera review moment (the camera away from most players) checked
@@ -698,6 +737,26 @@ mod tests {
                 start: 30.0,
                 end: 34.5,
             }],
+            training_flags: vec![
+                TrainingFlag {
+                    frame: 46846,
+                    secs: 794.0,
+                    camera: Some("left".into()),
+                    x: Some(0.4),
+                    y: Some(0.6),
+                    kind: Some("false_positive".into()),
+                    bbox: Some([0.39, 0.59, 0.41, 0.61]),
+                },
+                TrainingFlag {
+                    frame: 100,
+                    secs: 100.0 / 59.0,
+                    camera: None,
+                    x: None,
+                    y: None,
+                    kind: None,
+                    bbox: None,
+                },
+            ],
             duration_secs: 100.0,
             start_secs: 5.0,
             end_secs: 95.0,
