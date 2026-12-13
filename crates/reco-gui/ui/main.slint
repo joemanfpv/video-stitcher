@@ -2693,10 +2693,11 @@ export component RecoApp inherits Window {
                 // chosen it shrinks one axis to maintain that ratio,
                 // centered within the outer Rectangle.
                 preview-box := Rectangle {
-                    // While framing, the preview takes the export's shape
-                    // so the framed view is exactly what gets exported.
+                    // While framing, and in the review's camera view, the
+                    // preview takes the export's shape (letterboxed) so it
+                    // shows exactly what gets exported.
                     property <float> ratio:
-                        root.framing-mode && root.export-height > 0 ? (root.export-width / root.export-height)
+                        (root.framing-mode || (root.review-mode && root.review-camera-view)) && root.export-height > 0 ? (root.export-width / root.export-height)
                       : root.preview-aspect == "16:9" ? (16.0 / 9.0)
                       : root.preview-aspect == "4:3"  ? (4.0 / 3.0)
                       : root.preview-aspect == "21:9" ? (21.0 / 9.0)
