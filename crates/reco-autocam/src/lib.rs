@@ -905,16 +905,16 @@ fn field_end_yaws(
     let idx = main_mask(&schedule, times);
     let roi = &schedule[idx].roi;
     let map = panorama_map(calibration);
-    // Each point as (the low end, the high end) it makes.
+    // Each point as (the low end, the high end) it makes; NaN for an end
+    // it can't make. A point no aim puts on the frame's edge is one by
+    // the cameras' feet (nearly under the rig, where its yaw means
+    // nothing), not a field end.
     let yaw = |cam: CameraId, x: f64, y: f64| {
         map(cam, x as f32, y as f32).map(|(yaw, pitch)| match fit {
-            Some(f) => {
-                let raw = f64::from(yaw).to_degrees();
-                (
-                    f.edge_yaw(yaw, pitch, false).unwrap_or(raw),
-                    f.edge_yaw(yaw, pitch, true).unwrap_or(raw),
-                )
-            }
+            Some(f) => (
+                f.edge_yaw(yaw, pitch, false).unwrap_or(f64::NAN),
+                f.edge_yaw(yaw, pitch, true).unwrap_or(f64::NAN),
+            ),
             None => {
                 let d = f64::from(yaw).to_degrees();
                 (d, d)
@@ -937,6 +937,7 @@ fn field_end_yaws(
             };
             yaw(cam, g.x, g.y)
         })
+        .filter(|g| g.0.is_finite() && g.1.is_finite())
         .collect();
     let from = format!(
         "mask from {:.1} s{}",
@@ -949,6 +950,8 @@ fn field_end_yaws(
     );
     match field_ends(&corners, &goals, inset) {
         Some(((lo, hi), how)) => (vec![lo, hi], format!("{how}, {from}")),
+        // Nothing measurable in the frame: the plain panorama yaws.
+        None if fit.is_some() => field_end_yaws(calibration, config, times, inset, None),
         None => (Vec::new(), String::new()),
     }
 }
@@ -1059,7 +1062,8 @@ fn main_mask(schedule: &[reco_core::calibration::FieldRoiChange], times: &[f64])
 
 /// The field ends (low, high yaw, degrees) from a mask's corners and its
 /// marked goals, each given as (the low end, the high end) it makes (see
-/// [`EndFit::edge_yaw`]; the same yaw twice without one), and how they
+/// [`EndFit::edge_yaw`]; the same yaw twice without one; NaN for an end a
+/// corner can't make, which the other corners then set), and how they
 /// were found: two goals give both ends, moved `inset` outward; one goal
 /// replaces the nearer corner end; without goals the outermost corners.
 /// `None` when there is not enough.
@@ -1069,12 +1073,10 @@ fn field_ends(
     inset: f64,
 ) -> Option<((f64, f64), &'static str)> {
     let span = |v: &[(f64, f64)]| {
-        (v.len() >= 2).then(|| {
-            (
-                v.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-                v.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-            )
-        })
+        // `min` and `max` pass over NaN.
+        let lo = v.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let hi = v.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        (v.len() >= 2 && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     };
     let ends = match (span(goals), span(corners), goals) {
         (Some((lo, hi)), _, _) => ((lo - inset, hi + inset), "marked goals"),
@@ -1708,6 +1710,11 @@ mod tests {
         // low-edge yaw, the high end its high-edge yaw.
         let fitted = [(-85.0, -75.0), (60.0, 72.0)];
         assert_eq!(field_ends(&fitted, &[], 0.0).unwrap().0, (-85.0, 72.0));
+        // A corner that makes no end (by the cameras' feet) is passed over.
+        let nan = f64::NAN;
+        let feet = [(-85.0, -75.0), (nan, nan), (60.0, 72.0), (nan, 50.0)];
+        assert_eq!(field_ends(&feet, &[], 0.0).unwrap().0, (-85.0, 72.0));
+        assert_eq!(field_ends(&[(nan, nan), (nan, nan)], &[], 0.0), None);
     }
 
     #[test]

@@ -122,7 +122,8 @@ pub struct PlannerConfig {
     /// already past midcourt or spread over both halves, or the ball is
     /// lost - so the camera leads the ball carrier toward the waiting
     /// players (or follows the players over) instead of holding the empty
-    /// half. `0` turns it off.
+    /// half. With the ball lost the half is held until the players start
+    /// back. `0` turns it off.
     pub half_court_release_secs: f64,
     /// While the half is let go: the players' rule weight (in place of
     /// [`player_weight`](Self::player_weight) when higher), so the
@@ -698,6 +699,11 @@ fn build_grid(
 /// band) spans at least this share of the court.
 const SPREAD_SHARE: f64 = 0.3;
 
+/// Players are still moving into a half while the middle of the group
+/// gets more than this much further into it before play leaves (degrees;
+/// less is detection jitter).
+const STILL_ARRIVING_DEG: f64 = 2.0;
+
 fn half_court_ends(
     ball: &[f64],
     band: &[Option<(f64, f64)>],
@@ -748,6 +754,11 @@ fn half_court_ends(
             next_switch[k + 1]
         };
     }
+    // How far the middle of a player band is into the half.
+    let depth = |(lo, hi): (f64, f64), high: bool| {
+        let d = (lo + hi) * 0.5 - mid;
+        if high { d } else { -d }
+    };
     let mut last_band = None;
     for k in 0..n {
         if band[k].is_some() {
@@ -766,9 +777,18 @@ fn half_court_ends(
         let ahead = if high { middle < mid } else { middle > mid };
         let spread = lo < mid && hi > mid && hi - lo >= SPREAD_SHARE * (ends.1 - ends.0);
         // With the ball unknown the players are what moves play across:
-        // follow them over as soon as the switch is coming.
+        // follow them over once they have started back, not while they
+        // are still moving into this half (a short visit would never get
+        // its half-court view).
+        let here = depth((lo, hi), high);
+        let leaving = || {
+            !band[k + 1..next_switch[k]]
+                .iter()
+                .flatten()
+                .any(|&b| depth(b, high) > here + STILL_ARRIVING_DEG)
+        };
         let lost = !ball[k].is_finite();
-        if ahead || spread || lost {
+        if ahead || spread || (lost && leaving()) {
             sides[k] = None;
             lead[k] = true;
         }
@@ -1641,6 +1661,36 @@ mod tests {
             ..cfg
         };
         assert!(released(&bring_up(false), &off).is_empty());
+    }
+
+    #[test]
+    fn half_court_holds_a_short_visit_with_the_ball_lost() {
+        // Everyone runs from the low half into the high one (there from
+        // about 10 s), is furthest in at 13 s and back over midcourt by
+        // 16 s; the ball is lost right after it comes in.
+        let s: Vec<PlanSample> = (0..300)
+            .map(|i| {
+                let t = i as f64 * 0.1;
+                let team = if t < 13.0 {
+                    (-40.0 + (t - 5.0).max(0.0) * 10.0).min(40.0)
+                } else {
+                    (40.0 - (t - 13.0) * 14.0).max(-40.0)
+                };
+                PlanSample {
+                    secs: 100.0 + t,
+                    ball_yaw_deg: (!(10.5..16.5).contains(&t)).then_some(team),
+                    players_yaw_deg: Some((0..10).map(|p| team - 9.0 + 2.0 * p as f64).collect()),
+                }
+            })
+            .collect();
+        let (_, cfg) = half_court();
+        let lead = released(&s, &cfg);
+        let before = lead.iter().filter(|t| (10.6..12.7).contains(*t)).count();
+        assert_eq!(before, 0, "let go while still arriving: {lead:?}");
+        assert!(
+            lead.iter().any(|t| (13.2..15.0).contains(t)),
+            "never let go on the way back: {lead:?}"
+        );
     }
 
     #[test]
