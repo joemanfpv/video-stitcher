@@ -193,17 +193,25 @@ pub fn choose(
         for (p, f) in &files {
             let Ok(f) = f else { continue };
             if f.header.settings.replay_mismatch(&want).is_none() && covers(f) {
-                let filtered = f.header.settings.mismatch(&want).is_some();
+                let saved = &f.header.settings;
+                let filtered = saved.ball_confidence < want.ball_confidence
+                    || saved.player_confidence < want.player_confidence;
                 return choice(
                     p,
                     true,
                     format!(
                         "Saved detections{} fit this export ({} frames){}: the AI step will be \
-                         skipped.",
+                         skipped.{}",
                         which(p),
                         thousands(f.frame_count()),
                         if filtered {
                             ", leaving out those below this export's higher confidence"
+                        } else {
+                            ""
+                        },
+                        if saved.lacks_hoops(&want) {
+                            " They were saved without the high balls around the hoops: turn on \
+                             \"Re-run AI\" to include them."
                         } else {
                             ""
                         }
@@ -264,6 +272,9 @@ pub fn choose(
         Some((_, Ok(f))) => {
             let why = match f.header.settings.replay_mismatch(&want) {
                 Some(why) => format!("were {why}"),
+                None if f.header.settings.lacks_hoops(&want) => {
+                    "were saved without the high balls around the hoops".into()
+                }
                 None => "don't cover all of this export".into(),
             };
             choice(
@@ -374,6 +385,54 @@ mod tests {
         assert_eq!(c.cache.path, path_for(&left));
         assert!(c.text.contains("601 frames"), "{}", c.text);
         assert!(c.text.contains("kept as the backup"), "{}", c.text);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn detections_without_the_hoops_replay_and_say_so() {
+        use reco_core::calibration::{FieldMark, FieldRoi, FieldRoiChange, MarkCamera};
+        let (model, left, right) = saved_match("hoops", 0.25, 3000);
+        let mut with_hoops = config(&model, 0.25).with_hoop_areas(true);
+        with_hoops.field_roi_changes = vec![FieldRoiChange {
+            start_secs: 0.0,
+            roi: FieldRoi {
+                left: vec![[0.1, 0.5], [0.9, 0.5], [0.5, 0.9]],
+                right: Vec::new(),
+                goals: vec![FieldMark {
+                    camera: MarkCamera::Left,
+                    x: 0.3,
+                    y: 0.3,
+                }],
+            },
+        }];
+        let ranges = [(10.0, 60.0)];
+        // Saved without a field mask, they hold every ball.
+        let c = choose(&with_hoops, &left, &right, 30.0, &ranges, false);
+        assert!(c.replay && !c.text.contains("hoops"), "{}", c.text);
+        // Saved with the mask but not the hoops: used, with the hint.
+        let path = path_for(&left);
+        let videos = [left.first_path(), right.first_path()].map(|p| p.to_path_buf());
+        let want = DetectionSettings::for_config(&with_hoops, &videos, 30.0).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let masks = serde_json::to_string(&want.field_masks).unwrap();
+        let masked = text.replacen(
+            "\"field_masks\":\"[]\"",
+            &format!("\"field_masks\":{masks}"),
+            1,
+        );
+        assert_ne!(text, masked);
+        std::fs::write(&path, masked).unwrap();
+        let c = choose(&with_hoops, &left, &right, 30.0, &ranges, false);
+        assert!(
+            c.replay && c.text.contains("around the hoops"),
+            "{}",
+            c.text
+        );
+        assert!(!c.text.contains("higher confidence"), "{}", c.text);
+        // Running the AI again starts a new file.
+        let c = choose(&with_hoops, &left, &right, 30.0, &ranges, true);
+        assert!(!c.replay && c.warning, "{}", c.text);
+        assert!(c.text.contains("without the high balls"), "{}", c.text);
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 

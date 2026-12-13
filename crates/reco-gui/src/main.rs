@@ -2774,8 +2774,8 @@ fn main() -> anyhow::Result<()> {
             sync_field_masks(&mut s, &app);
             let goals = match goal_count {
                 0 => "No goals marked: the AI camera frames the field's far corners.".to_string(),
-                1 => "1 goal marked.".to_string(),
-                n => format!("{n} goals marked."),
+                1 => "1 goal or hoop marked.".to_string(),
+                n => format!("{n} goals or hoops marked."),
             };
             let detail = if count > 1 {
                 format!(
@@ -5464,6 +5464,7 @@ fn planned_ui(app: &RecoApp) -> crate::export::PlannedUi {
         goal_ahead: app.get_export_goal_ahead(),
         ball_margin_deg: app.get_export_ball_margin_deg(),
         half_court: app.get_export_half_court(),
+        hoop_areas: app.get_export_hoop_areas(),
     }
 }
 
@@ -5482,6 +5483,7 @@ fn apply_planned_ui(app: &RecoApp, p: &crate::export::PlannedUi) {
     app.set_export_goal_ahead(p.goal_ahead);
     app.set_export_ball_margin_deg(p.ball_margin_deg.clamp(0.0, 15.0));
     app.set_export_half_court(p.half_court);
+    app.set_export_hoop_areas(p.hoop_areas);
 }
 
 /// Show the match's planned-camera framing next to the preview and in the
@@ -8100,7 +8102,10 @@ fn start_review_build(s: &mut AppState, app: &RecoApp) {
             inputs.aspect,
             inputs.fps,
         )
-        .map(|r| review::ReviewData::new(r, &inputs.calibration, &inputs.masks));
+        .map(|r| {
+            let hoops = inputs.config.hoop_areas;
+            review::ReviewData::new(r, &inputs.calibration, &inputs.masks, hoops)
+        });
         log::info!(
             "Camera review: built in {:.1} s",
             t0.elapsed().as_secs_f64()
@@ -8276,6 +8281,7 @@ fn flag_context(s: &AppState, flag: &edit_file::TrainingFlag) -> training_frames
                 BallFate::Chosen => "chosen",
                 BallFate::OutsideStill { .. } => "outside_still",
                 BallFate::OutsideUnlinked => "outside_unlinked",
+                BallFate::HoopUnlinked => "hoop_unlinked",
                 BallFate::MarkedNotBall { .. } => "marked_not_ball",
                 BallFate::NotChosen { .. } => "not_chosen",
             }),

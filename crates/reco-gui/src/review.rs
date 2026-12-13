@@ -186,9 +186,29 @@ impl ReviewData {
         self.map.to_camera(yaw, pitch)
     }
 
-    /// Wrap `review`, tracing the field masks' outlines with `calibration`.
-    pub fn new(review: Review, calibration: &MatchCalibration, masks: &[FieldRoiChange]) -> Self {
+    /// Wrap `review`, tracing the field masks' outlines with `calibration`,
+    /// and with `hoops` the areas around the hoops marked on them.
+    pub fn new(
+        review: Review,
+        calibration: &MatchCalibration,
+        masks: &[FieldRoiChange],
+        hoops: bool,
+    ) -> Self {
         let map = PanoMap::new(calibration);
+        let aspect = f64::from(calibration.left.width) / f64::from(calibration.left.height.max(1));
+        let circle = |m: &reco_core::calibration::FieldMark| -> Vec<(f32, f32)> {
+            let cam = match m.camera {
+                reco_core::calibration::MarkCamera::Left => CameraId::Left,
+                reco_core::calibration::MarkCamera::Right => CameraId::Right,
+            };
+            (0..=48)
+                .filter_map(|i| {
+                    let (s, c) = (f64::from(i) / 48.0 * std::f64::consts::TAU).sin_cos();
+                    let r = reco_autocam::HOOP_RADIUS;
+                    map.map(cam, (m.x + r * c / aspect) as f32, (m.y + r * s) as f32)
+                })
+                .collect()
+        };
         let masks = masks
             .iter()
             .map(|m| {
@@ -216,6 +236,7 @@ impl ReviewData {
                     }
                     line
                 })
+                .chain(m.roi.goals.iter().filter(|_| hoops).map(&circle))
                 .collect();
                 (m.start_secs, lines)
             })
@@ -785,6 +806,11 @@ pub fn why(data: &ReviewData, secs: f64) -> String {
         if !ignored.is_empty() {
             lines.push(format!("Other ball detections: {}.", ignored.join("; ")));
         }
+    }
+    if let Some(why) = review.hoop_note {
+        lines.push(format!(
+            "Note: the ball isn't followed around the hoops: {why}."
+        ));
     }
     if let Some(why) = &review.stale {
         lines.push(format!(

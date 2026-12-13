@@ -38,7 +38,7 @@
 
 use std::collections::HashMap;
 
-use reco_core::calibration::{FieldRoi, FieldRoiChange, active_field_roi};
+use reco_core::calibration::{FieldMark, FieldRoi, FieldRoiChange, MarkCamera, active_field_roi};
 use reco_core::detect::detector::{
     CameraId, Detection, DetectorError, DetectorFrame, UnifiedDetector,
 };
@@ -84,6 +84,75 @@ impl Default for OutsideBand {
             above: 0.15,
             around: 0.05,
         }
+    }
+}
+
+/// How far around a marked hoop a ball counts as near it, as a fraction
+/// of the camera frame's height: the backboard and the arc of a shot.
+pub const HOOP_RADIUS: f64 = 0.20;
+
+/// The circle around each marked hoop (a [`FieldRoi`]'s goal marks).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoopCircle {
+    /// Radius as a fraction of the frame height.
+    pub radius: f64,
+    /// Camera frame width / height, so the circle is round in the image.
+    pub aspect: f64,
+}
+
+impl HoopCircle {
+    /// [`HOOP_RADIUS`] on camera frames of `aspect` (width / height).
+    pub fn for_aspect(aspect: f64) -> Self {
+        Self {
+            radius: HOOP_RADIUS,
+            aspect,
+        }
+    }
+
+    /// Whether normalized point `p` of `camera` is near one of `hoops`.
+    pub fn contains(&self, hoops: &[FieldMark], camera: CameraId, p: [f64; 2]) -> bool {
+        hoops.iter().any(|h| {
+            let on = match h.camera {
+                MarkCamera::Left => CameraId::Left,
+                MarkCamera::Right => CameraId::Right,
+            };
+            on == camera && ((p[0] - h.x) * self.aspect).hypot(p[1] - h.y) <= self.radius
+        })
+    }
+}
+
+/// Re-label `from` detections near a hoop that the mask would drop.
+#[derive(Debug, Clone, Copy)]
+struct HoopRelabel {
+    from: u16,
+    to: u16,
+    circle: HoopCircle,
+}
+
+/// The areas around the hoops marked on a schedule of field masks.
+#[derive(Debug, Clone)]
+pub struct HoopAreas {
+    schedule: Vec<FieldRoiChange>,
+    circle: HoopCircle,
+}
+
+impl HoopAreas {
+    /// The hoops marked on `schedule`, or `None` when none are.
+    pub fn new(mut schedule: Vec<FieldRoiChange>, circle: HoopCircle) -> Option<Self> {
+        schedule.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        schedule
+            .iter()
+            .any(|c| !c.roi.goals.is_empty())
+            .then_some(Self { schedule, circle })
+    }
+
+    /// Whether normalized point (`x`, `y`) of `camera` is near a hoop
+    /// marked on the mask in effect at `secs`.
+    pub fn contains(&self, secs: f64, camera: CameraId, x: f32, y: f32) -> bool {
+        active_field_roi(&self.schedule, secs).is_some_and(|(_, roi)| {
+            self.circle
+                .contains(&roi.goals, camera, [f64::from(x), f64::from(y)])
+        })
     }
 }
 
@@ -184,6 +253,7 @@ struct Policy {
     /// Allowance outside the outline, normalized frame units.
     tolerance: f64,
     outside: Option<OutsideRelabel>,
+    hoop: Option<HoopRelabel>,
 }
 
 /// Filter detections by field ROI polygon using a per-class anchor
@@ -207,9 +277,16 @@ fn filter_by_roi(detections: Vec<Detection>, roi: &FieldRoi, policy: &Policy) ->
             if anchor.passes(&d, polygon, policy.tolerance) {
                 return Some(d);
             }
-            match policy.outside {
-                Some(o) if o.from == d.class_id && in_band(anchor.point(&d), polygon, o.band) => {
+            let point = anchor.point(&d);
+            match (policy.outside, policy.hoop) {
+                (Some(o), _) if o.from == d.class_id && in_band(point, polygon, o.band) => {
                     d.class_id = o.to;
+                    Some(d)
+                }
+                (_, Some(h))
+                    if h.from == d.class_id && h.circle.contains(&roi.goals, d.camera, point) =>
+                {
+                    d.class_id = h.to;
                     Some(d)
                 }
                 _ => None,
@@ -277,6 +354,20 @@ impl FieldMask {
     pub fn with_outside_class(mut self, from: u16, to: u16, band: OutsideBand) -> Self {
         self.policy.outside = Some(OutsideRelabel { from, to, band });
         self
+    }
+
+    /// Keep `from` detections that fall outside the field (and the
+    /// [outside class's](Self::with_outside_class) band) but within
+    /// `circle` of a hoop marked on the mask, re-labelled as class `to`,
+    /// instead of dropping them. Chainable.
+    pub fn with_hoop_class(mut self, from: u16, to: u16, circle: HoopCircle) -> Self {
+        self.policy.hoop = Some(HoopRelabel { from, to, circle });
+        self
+    }
+
+    /// The class detections near a hoop are re-labelled to, if any.
+    pub fn hoop_class(&self) -> Option<u16> {
+        self.policy.hoop.map(|h| h.to)
     }
 
     /// Override the default anchor for classes without an explicit
@@ -381,6 +472,14 @@ impl RoiFilteredDetector {
     /// Index of the mask currently in effect.
     pub fn active_mask(&self) -> usize {
         self.active
+    }
+
+    /// Name a class the mask re-labels detections to. Chainable.
+    pub fn with_class_name(mut self, class_id: u16, name: &str) -> Self {
+        if let Some(names) = self.names.as_mut() {
+            name_class(names, class_id, name);
+        }
+        self
     }
 
     /// Override the anchor for a specific class id. Chainable.
@@ -765,5 +864,44 @@ mod tests {
         // Seeking back (lookahead / re-export) switches back.
         det.set_frame_time(10.0);
         assert_eq!(count(&mut det), 1);
+    }
+
+    #[test]
+    fn balls_near_a_marked_hoop_are_kept_as_their_own_class() {
+        let roi = FieldRoi {
+            left: vec![[0.2, 0.6], [0.9, 0.6], [0.9, 0.9], [0.2, 0.9]],
+            right: Vec::new(),
+            goals: vec![FieldMark {
+                camera: MarkCamera::Left,
+                x: 0.3,
+                y: 0.3,
+            }],
+        };
+        let circle = HoopCircle::for_aspect(2.0);
+        let mask = FieldMask::new(roi.clone())
+            .with_outside_class(0, 2, OutsideBand::default())
+            .with_hoop_class(0, 3, circle);
+        let class = |class: u16, x: f32, y: f32| {
+            let mut d = make_detection(CameraId::Left, x, y, 0.02, 0.02);
+            d.class_id = class;
+            mask.filter(0, vec![d]).first().map(|d| d.class_id)
+        };
+        assert_eq!(class(0, 0.5, 0.7), Some(0), "in the field");
+        assert_eq!(class(0, 0.3, 0.48), Some(2), "the band comes first");
+        assert_eq!(class(0, 0.3, 0.15), Some(3), "above the hoop");
+        assert_eq!(class(0, 0.39, 0.3), Some(3), "0.18 heights beside it");
+        assert_eq!(class(0, 0.45, 0.3), None, "0.3 heights beside it");
+        assert_eq!(class(1, 0.3, 0.3), None, "players are not kept");
+
+        let at = |start_secs, roi: &FieldRoi| FieldRoiChange {
+            start_secs,
+            roi: roi.clone(),
+        };
+        assert!(HoopAreas::new(vec![at(0.0, &roi.outline())], circle).is_none());
+        // The second mask has no hoop.
+        let areas = HoopAreas::new(vec![at(60.0, &roi.outline()), at(0.0, &roi)], circle).unwrap();
+        assert!(areas.contains(30.0, CameraId::Left, 0.3, 0.2));
+        assert!(!areas.contains(30.0, CameraId::Right, 0.3, 0.2));
+        assert!(!areas.contains(61.0, CameraId::Left, 0.3, 0.2));
     }
 }

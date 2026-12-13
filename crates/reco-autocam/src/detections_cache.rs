@@ -108,6 +108,10 @@ pub struct DetectionSettings {
     pub static_spot_secs: f64,
     /// The field masks in effect (as JSON).
     pub field_masks: String,
+    /// The marked hoops around which balls were kept (as JSON, with when
+    /// each mask starts); empty when none were.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hoops: String,
     /// Camera sync per recording (`frame:offset,...`; empty when one
     /// offset holds for the whole match).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -144,7 +148,8 @@ impl DetectionSettings {
         if let Some(p) = set(&config.ball_crop_model_path) {
             models.push(stamp("crop", &p)?);
         }
-        // Goal marks don't change what the masks let through.
+        // Goal marks don't change what the masks let through; hoops are
+        // noted apart.
         let masks: Vec<reco_core::calibration::FieldRoiChange> = crate::field_mask_schedule(config)
             .into_iter()
             .map(|c| reco_core::calibration::FieldRoiChange {
@@ -152,6 +157,15 @@ impl DetectionSettings {
                 roi: c.roi.outline(),
             })
             .collect();
+        let hoops: Vec<_> = if config.hoop_areas {
+            crate::field_mask_schedule(config)
+                .into_iter()
+                .filter(|c| !c.roi.goals.is_empty())
+                .map(|c| (c.start_secs, c.roi.goals))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             videos: videos.iter().map(|v| file_name(v)).collect(),
             fps: (fps * 1000.0).round() / 1000.0,
@@ -165,6 +179,11 @@ impl DetectionSettings {
             player_interval: config.player_interval,
             static_spot_secs: config.static_spot_secs,
             field_masks: serde_json::to_string(&masks).unwrap_or_default(),
+            hoops: if hoops.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&hoops).unwrap_or_default()
+            },
             sync: config
                 .sync_changes
                 .iter()
@@ -179,7 +198,8 @@ impl DetectionSettings {
     /// detections saved at a lower confidence fit too (the replay leaves
     /// out those below `want`'s, see [`CacheFile::keep_confident`]), and
     /// so do detections saved without field masks (the replay applies
-    /// `want`'s, see [`CacheFile::apply_field_mask`]).
+    /// `want`'s, see [`CacheFile::apply_field_mask`]). Ones saved for other
+    /// hoops fit as well, see [`Self::lacks_hoops`].
     pub fn replay_mismatch(&self, want: &Self) -> Option<String> {
         let mut want = want.clone();
         if self.ball_confidence <= want.ball_confidence
@@ -191,7 +211,15 @@ impl DetectionSettings {
         if self.field_masks == NO_FIELD_MASKS {
             want.field_masks = NO_FIELD_MASKS.into();
         }
+        want.hoops = self.hoops.clone();
         self.mismatch(&want)
+    }
+
+    /// Whether `want` keeps balls around hoops that detections made with
+    /// `self` left out: they can be replayed, but high balls near those
+    /// hoops are missing until the models run again.
+    pub fn lacks_hoops(&self, want: &Self) -> bool {
+        !want.hoops.is_empty() && self.hoops != want.hoops && self.field_masks != NO_FIELD_MASKS
     }
 
     /// Why detections made with `self` don't fit an export with `want`
@@ -251,6 +279,9 @@ impl DetectionSettings {
         }
         if self.field_masks != want.field_masks {
             return Some("made with other field masks".into());
+        }
+        if self.hoops != want.hoops {
+            return Some("made for other marked hoops".into());
         }
         if self.sync != want.sync {
             return Some("made with another camera sync per recording".into());
@@ -442,6 +473,13 @@ impl CacheFile {
                 &mut self.header.class_names,
                 outside_class,
                 outside_name,
+            );
+        }
+        if let Some(class) = mask.hoop_class() {
+            crate::roi_filter::name_class(
+                &mut self.header.class_names,
+                class,
+                crate::BALL_HOOP_NAME,
             );
         }
         dropped
@@ -672,14 +710,18 @@ impl CacheFile {
     /// camera point (normalized) in a source frame into panorama (yaw,
     /// pitch); detections it can't map are left out. `ball` and `outside`
     /// are the ball classes (in the field, outside it), `player` the
-    /// player class.
+    /// player class. With `hoops`, outside balls near one are marked so,
+    /// and those saved as [`BALL_HOOP_CLASS`](crate::BALL_HOOP_CLASS) are
+    /// candidates too; without, they are left out.
     pub fn ball_steps(
         &self,
         map: impl Fn(u64, CameraId, f32, f32) -> Option<(f32, f32)>,
         ball: u16,
         outside: u16,
         player: u16,
+        hoops: Option<&crate::HoopAreas>,
     ) -> BallSteps {
+        use crate::hindsight::HoopBall;
         let fps = self.header.settings.fps.max(1.0) as f64;
         let mut steps = Vec::with_capacity(self.frames.len());
         let mut origin = Vec::with_capacity(self.frames.len());
@@ -696,13 +738,26 @@ impl CacheFile {
                     else {
                         continue;
                     };
-                    if d.class_id == ball || d.class_id == outside {
+                    let near_hoop = || {
+                        hoops.is_some_and(|h| {
+                            h.contains(step.t, cam_of(ci as u8), d.center_x, d.center_y)
+                        })
+                    };
+                    let hoop_only = d.class_id == crate::BALL_HOOP_CLASS;
+                    if d.class_id == ball || d.class_id == outside || (hoop_only && near_hoop()) {
+                        let hoop = match d.class_id {
+                            c if c == ball => HoopBall::No,
+                            _ if hoop_only => HoopBall::HoopOnly,
+                            _ if near_hoop() => HoopBall::NearField,
+                            _ => HoopBall::No,
+                        };
                         step.cands.push(crate::hindsight::PathCand {
                             yaw,
                             pitch,
                             conf: d.confidence,
-                            outside: d.class_id == outside,
+                            outside: d.class_id != ball,
                             rejected: None,
+                            hoop,
                         });
                         from.push((ci, k));
                     } else if d.class_id == player {
@@ -907,6 +962,7 @@ mod tests {
             player_interval: 6,
             static_spot_secs: 20.0,
             field_masks: "[]".into(),
+            hoops: String::new(),
             sync: String::new(),
         }
     }
@@ -1182,5 +1238,25 @@ mod tests {
         let mut d = a.clone();
         d.videos[0] = "other.mp4".into();
         assert!(a.mismatch(&d).unwrap().contains("other videos"));
+    }
+
+    #[test]
+    fn detections_saved_without_hoops_replay_but_lack_them() {
+        let saved = DetectionSettings {
+            field_masks: r#"[{"start_secs":0.0}]"#.into(),
+            ..settings(2)
+        };
+        let want = DetectionSettings {
+            hoops: "[[0.0,[]]]".into(),
+            ..saved.clone()
+        };
+        assert!(saved.replay_mismatch(&want).is_none());
+        assert!(want.replay_mismatch(&saved).is_none());
+        assert!(saved.mismatch(&want).unwrap().contains("hoops"));
+        assert!(saved.lacks_hoops(&want) && !want.lacks_hoops(&saved));
+        assert!(!want.lacks_hoops(&want));
+        // Saved without any mask, nothing was left out.
+        let raw = settings(2);
+        assert!(!raw.lacks_hoops(&want));
     }
 }

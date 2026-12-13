@@ -77,9 +77,12 @@ pub use reco_detect::OrtGpuDetector;
 pub use reco_detect::TrtGpuDetector;
 
 pub use class_roles::{
-    BALL_CLASS, BALL_OUTSIDE_CLASS, ClassRoleDetector, PLAYER_CLASS, effective_player_interval,
+    BALL_CLASS, BALL_HOOP_CLASS, BALL_OUTSIDE_CLASS, ClassRoleDetector, PLAYER_CLASS,
+    effective_player_interval,
 };
-pub use roi_filter::{FieldMask, OutsideBand, RoiAnchor, RoiFilteredDetector};
+pub use roi_filter::{
+    FieldMask, HOOP_RADIUS, HoopAreas, HoopCircle, OutsideBand, RoiAnchor, RoiFilteredDetector,
+};
 pub use static_spots::{DEFAULT_STATIC_SPOT_SECS, StaticSpotConfig, StaticSpotFilter};
 pub mod wgpu_detector;
 pub use wgpu_detector::WgpuPreprocessingDetector;
@@ -212,6 +215,13 @@ pub struct AutocamConfig {
     /// [`ball_hindsight`](Self::ball_hindsight)) each one and its track
     /// are left out of the ball path.
     pub not_ball: Vec<hindsight::NotBallMark>,
+    /// The field masks' goal marks are basketball hoops: keep balls
+    /// around them ([`HOOP_RADIUS`]), where shots and rebounds are outside
+    /// the field outline, for the hindsight ball path to follow when they
+    /// are connected to play (see [`hindsight::link_hoop_balls`]). The
+    /// live tracker ignores them. The marks then don't set the ends the
+    /// planned camera frames; the mask's corners do.
+    pub hoop_areas: bool,
 }
 
 /// Default [`AutocamConfig::ball_confidence`] in field (and sweep) mode:
@@ -275,6 +285,7 @@ impl AutocamConfig {
             sway_corrections: None,
             sync_changes: Vec::new(),
             not_ball: Vec::new(),
+            hoop_areas: false,
         }
     }
 
@@ -352,6 +363,13 @@ impl AutocamConfig {
     /// [`static_spot_secs`](Self::static_spot_secs)).
     pub fn with_static_spot_secs(mut self, secs: f64) -> Self {
         self.static_spot_secs = secs;
+        self
+    }
+
+    /// Treat the field masks' goal marks as basketball hoops (see
+    /// [`hoop_areas`](Self::hoop_areas)).
+    pub fn with_hoop_areas(mut self, on: bool) -> Self {
+        self.hoop_areas = on;
         self
     }
 
@@ -680,6 +698,7 @@ fn hindsight_replay(
     file: detections_cache::CacheFile,
     sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
     not_ball: &[hindsight::NotBallMark],
+    hoops: Option<&HoopAreas>,
 ) -> (
     detections_cache::Replay,
     detections_cache::BallSteps,
@@ -692,7 +711,7 @@ fn hindsight_replay(
         );
     }
     let t0 = std::time::Instant::now();
-    let steps = hindsight_replay_steps(calibration, &file, sway, not_ball);
+    let steps = hindsight_replay_steps(calibration, &file, sway, not_ball, hoops);
     let path = hindsight::choose_ball_path(&steps.steps, &hindsight::BallPathConfig::default());
     let on_path = path.iter().filter(|p| p.is_some()).count();
     let cands: usize = steps.steps.iter().map(|s| s.cands.len()).sum();
@@ -705,7 +724,7 @@ fn hindsight_replay(
     let replay = detections_cache::Replay::new(file).with_ball_path(
         &steps,
         &path,
-        vec![BALL_CLASS, BALL_OUTSIDE_CLASS],
+        vec![BALL_CLASS, BALL_OUTSIDE_CLASS, BALL_HOOP_CLASS],
         BALL_CLASS,
     );
     (replay, steps, path)
@@ -713,12 +732,13 @@ fn hindsight_replay(
 
 /// The saved detections laid out as hindsight steps in panorama angles,
 /// with the tripod sway (when given) taken out and the `not_ball` marks'
-/// tracks marked rejected.
+/// tracks marked rejected, and the balls near `hoops` linked to play.
 fn hindsight_replay_steps(
     calibration: &reco_core::calibration::MatchCalibration,
     file: &detections_cache::CacheFile,
     sway: Option<&std::collections::BTreeMap<u64, [f32; 3]>>,
     not_ball: &[hindsight::NotBallMark],
+    hoops: Option<&HoopAreas>,
 ) -> detections_cache::BallSteps {
     let base = panorama_map(calibration);
     let unsway = reco_core::stabilize::Unsway::from_calibration(calibration);
@@ -728,7 +748,7 @@ fn hindsight_replay_steps(
             None => (yaw, pitch),
         })
     };
-    let mut steps = file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS);
+    let mut steps = file.ball_steps(map, BALL_CLASS, BALL_OUTSIDE_CLASS, PLAYER_CLASS, hoops);
     if !not_ball.is_empty() {
         // Each mark in the step's own (sway-corrected) angles; one that
         // can't be placed stays (as nowhere) to keep the marks' indices.
@@ -755,6 +775,10 @@ fn hindsight_replay_steps(
             "Autocam: {} \"not the ball\" marks leave out {n} ball detections",
             not_ball.len()
         );
+    }
+    if hoops.is_some() {
+        let n = hindsight::link_hoop_balls(&mut steps.steps, &hindsight::BallPathConfig::default());
+        log::info!("Autocam: {n} ball detections near the hoops are connected to play");
     }
     steps
 }
@@ -902,8 +926,9 @@ fn field_end_yaws(
         .flat_map(|(cam, pts)| pts.iter().map(move |p| (cam, p)))
         .filter_map(|(cam, p)| yaw(cam, p[0], p[1]))
         .collect();
-    let goals: Vec<(f64, f64)> = roi
-        .goals
+    // Hoops hang inside the court's ends, so the corners set the ends.
+    let marks: &[_] = if config.hoop_areas { &[] } else { &roi.goals };
+    let goals: Vec<(f64, f64)> = marks
         .iter()
         .filter_map(|g| {
             let cam = match g.camera {
@@ -1069,18 +1094,53 @@ fn field_ends(
 
 /// The name of [`BALL_OUTSIDE_CLASS`] in the detector's class names.
 const BALL_OUTSIDE_NAME: &str = "ball_outside";
+/// The name of [`BALL_HOOP_CLASS`] in the detector's class names.
+pub(crate) const BALL_HOOP_NAME: &str = "ball_hoop";
 
 /// How detections are tested against the field masks `schedule` (not
 /// empty), live or on saved detections. Players count when their feet
 /// are on the field (far-side bodies rise above the outline). The ball
 /// is tested at its center; outside the field but near it (a high ball,
 /// a throw-in) it is kept as [`BALL_OUTSIDE_CLASS`], which the tracker
-/// only uses to continue a track.
-fn field_mask(schedule: Vec<reco_core::calibration::FieldRoiChange>) -> FieldMask {
-    FieldMask::scheduled(schedule)
+/// only uses to continue a track. With `hoops`, one near a marked hoop
+/// is kept as [`BALL_HOOP_CLASS`].
+fn field_mask(
+    schedule: Vec<reco_core::calibration::FieldRoiChange>,
+    hoops: Option<HoopCircle>,
+) -> FieldMask {
+    let mask = FieldMask::scheduled(schedule)
         .with_class_anchor(PLAYER_CLASS, RoiAnchor::Feet)
         .with_edge_tolerance(ROI_EDGE_TOLERANCE)
-        .with_outside_class(BALL_CLASS, BALL_OUTSIDE_CLASS, OutsideBand::default())
+        .with_outside_class(BALL_CLASS, BALL_OUTSIDE_CLASS, OutsideBand::default());
+    match hoops {
+        Some(circle) => mask.with_hoop_class(BALL_CLASS, BALL_HOOP_CLASS, circle),
+        None => mask,
+    }
+}
+
+/// The circle to keep balls in around marked hoops, when `config` asks
+/// for it; `aspect` is the camera frames' width / height.
+fn hoop_circle(config: &AutocamConfig, aspect: f64) -> Option<HoopCircle> {
+    config.hoop_areas.then(|| HoopCircle::for_aspect(aspect))
+}
+
+/// Camera frame width / height of `calibration`.
+pub(crate) fn camera_aspect(calibration: &reco_core::calibration::MatchCalibration) -> f64 {
+    f64::from(calibration.left.width) / f64::from(calibration.left.height.max(1))
+}
+
+/// The hoops `config` follows the ball around, or `None` when that is
+/// off or none are marked (with a warning).
+pub(crate) fn hoop_areas(config: &AutocamConfig, aspect: f64) -> Option<HoopAreas> {
+    let circle = hoop_circle(config, aspect)?;
+    let areas = HoopAreas::new(field_mask_schedule(config), circle);
+    if areas.is_none() {
+        log::warn!(
+            "Autocam: following the ball around the hoops is on, but no hoops are marked on \
+             the field mask"
+        );
+    }
+    areas
 }
 
 /// Make saved detections `file` what an export with `config` (detecting
@@ -1092,7 +1152,14 @@ pub(crate) fn fit_replay(
     file: &mut detections_cache::CacheFile,
     want: &detections_cache::DetectionSettings,
     config: &AutocamConfig,
+    aspect: f64,
 ) {
+    if file.header.settings.lacks_hoops(want) {
+        log::warn!(
+            "Autocam: these detections were saved without the balls around the marked hoops; \
+             run the AI again to include them"
+        );
+    }
     let dropped = file.keep_confident(want.ball_confidence, want.player_confidence);
     if dropped > 0 {
         log::info!(
@@ -1104,13 +1171,17 @@ pub(crate) fn fit_replay(
     if file.header.settings.field_masks != want.field_masks {
         let schedule = field_mask_schedule(config);
         if !schedule.is_empty() {
-            let dropped =
-                file.apply_field_mask(&field_mask(schedule), BALL_OUTSIDE_CLASS, BALL_OUTSIDE_NAME);
+            let dropped = file.apply_field_mask(
+                &field_mask(schedule, hoop_circle(config, aspect)),
+                BALL_OUTSIDE_CLASS,
+                BALL_OUTSIDE_NAME,
+            );
             log::info!(
                 "Autocam: saved detections were made without the field mask;                  applied it now ({dropped} outside the field left out)"
             );
         }
         file.header.settings.field_masks = want.field_masks.clone();
+        file.header.settings.hoops = want.hoops.clone();
     }
 }
 
@@ -1239,7 +1310,9 @@ pub fn setup_autocam(
                 )
                 .into());
             }
-            fit_replay(&mut file, &want, config);
+            let camera_aspect = camera_aspect(target.pipeline().calibration());
+            let hoops = hoop_areas(config, camera_aspect);
+            fit_replay(&mut file, &want, config, camera_aspect);
             log::info!(
                 "Autocam: replaying saved detections from {} ({} frames) - no models are run",
                 cache.path.display(),
@@ -1256,6 +1329,7 @@ pub fn setup_autocam(
                     file,
                     config.sway_corrections.as_deref(),
                     &config.not_ball,
+                    hoops.as_ref(),
                 );
                 let aspect = target.pipeline().view_aspect_ratio();
                 plan = Some(plan_inputs(
@@ -1273,6 +1347,7 @@ pub fn setup_autocam(
                     file,
                     config.sway_corrections.as_deref(),
                     &config.not_ball,
+                    hoops.as_ref(),
                 )
                 .0
             } else {
@@ -1396,15 +1471,19 @@ pub fn setup_autocam(
             } else {
                 log::info!("Autocam: field ROI filtering enabled");
             }
-            Box::new(
-                RoiFilteredDetector::with_mask(Box::new(detector), field_mask(schedule))
+            let hoops = hoop_circle(config, camera_aspect(target.pipeline().calibration()));
+            let mut filtered =
+                RoiFilteredDetector::with_mask(Box::new(detector), field_mask(schedule, hoops))
                     .with_outside_class(
                         BALL_CLASS,
                         BALL_OUTSIDE_CLASS,
                         BALL_OUTSIDE_NAME,
                         OutsideBand::default(),
-                    ),
-            )
+                    );
+            if hoops.is_some() {
+                filtered = filtered.with_class_name(BALL_HOOP_CLASS, BALL_HOOP_NAME);
+            }
+            Box::new(filtered)
         };
         let detector: Box<dyn reco_core::detect::detector::UnifiedDetector> =
             if config.static_spot_secs > 0.0 {
@@ -1414,7 +1493,7 @@ pub fn setup_autocam(
                 );
                 Box::new(StaticSpotFilter::new(
                     detector,
-                    &[BALL_CLASS, BALL_OUTSIDE_CLASS],
+                    &[BALL_CLASS, BALL_OUTSIDE_CLASS, BALL_HOOP_CLASS],
                     StaticSpotConfig {
                         min_secs: config.static_spot_secs,
                         ..StaticSpotConfig::default()

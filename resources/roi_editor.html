@@ -29,7 +29,7 @@ canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: conta
   </select>
   <select id="mode">
     <option value="outline">Draw: field outline</option>
-    <option value="goals">Mark: goals</option>
+    <option value="goals">Mark: goals / hoops</option>
   </select>
   <button onclick="undo()">Undo</button>
   <button onclick="clearPoints()">Clear</button>
@@ -43,7 +43,7 @@ canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: conta
 </div>
 
 <div class="instructions">
-  Field outline: click to add boundary points. Goals: click the basket in each camera's image (one per camera; click again to move it); the AI camera frames them instead of the far corners. Right-click to undo. Copy ROI, then Paste ROI in Reco. Applies from {{FRAME_TIME}} until the next mask change.
+  Field outline: click to add boundary points. Goals: click the basket in each camera's image (one per camera; click again to move it); the AI camera frames them instead of the far corners, or follows the ball around them with &quot;Follow the ball around the hoops&quot; on in the export settings. Right-click to undo. Copy ROI, then Paste ROI in Reco. Applies from {{FRAME_TIME}} until the next mask change.
 </div>
 
 <script>

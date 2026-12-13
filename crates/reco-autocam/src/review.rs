@@ -56,6 +56,8 @@ pub enum BallFate {
     },
     /// Outside the field mask with no play near it.
     OutsideUnlinked,
+    /// Near a hoop, away from the field, and not connected to play.
+    HoopUnlinked,
     /// Marked "not the ball" by the user (it or its track).
     MarkedNotBall {
         /// The index of the mark (in [`AutocamConfig::not_ball`]).
@@ -82,7 +84,10 @@ impl BallFate {
     pub fn still_secs(&self) -> f64 {
         match *self {
             Self::OutsideStill { still_secs } | Self::NotChosen { still_secs, .. } => still_secs,
-            Self::Chosen | Self::OutsideUnlinked | Self::MarkedNotBall { .. } => 0.0,
+            Self::Chosen
+            | Self::OutsideUnlinked
+            | Self::HoopUnlinked
+            | Self::MarkedNotBall { .. } => 0.0,
         }
     }
 
@@ -94,6 +99,7 @@ impl BallFate {
                 "ignored: outside the field mask and still for {still_secs:.0} s (a spare ball)"
             ),
             Self::OutsideUnlinked => "ignored: outside the field mask with no play near it".into(),
+            Self::HoopUnlinked => "ignored: near the hoop but not connected to play".into(),
             Self::MarkedNotBall { .. } => "ignored: marked not the ball".into(),
             Self::NotChosen {
                 score,
@@ -166,6 +172,9 @@ pub struct Review {
     /// Why the saved detections no longer fit the settings (other
     /// models, thresholds or masks), if they don't.
     pub stale: Option<String>,
+    /// Why balls around the hoops are not followed although
+    /// [`AutocamConfig::hoop_areas`] is on, if they aren't.
+    pub hoop_note: Option<&'static str>,
     level: RigLevel,
 }
 
@@ -381,11 +390,21 @@ pub fn review(
     // export that used them did what they say), but the next export would
     // not use them. Ones saved at a lower confidence are reviewed as the
     // export would replay them.
+    let aspect_of_camera = crate::camera_aspect(calibration);
+    let hoops = crate::hoop_areas(config, aspect_of_camera);
+    let mut hoop_note =
+        (config.hoop_areas && hoops.is_none()).then_some("no hoops are marked on the field mask");
     let stale = match DetectionSettings::for_config(config, &cache.videos, fps) {
         Ok(want) => {
             let why = file.header.settings.replay_mismatch(&want);
             if why.is_none() {
-                crate::fit_replay(&mut file, &want, config);
+                if file.header.settings.lacks_hoops(&want) {
+                    hoop_note = Some(
+                        "these detections were saved without the high balls around the hoops; \
+                         run the AI again to include them",
+                    );
+                }
+                crate::fit_replay(&mut file, &want, config, aspect_of_camera);
             }
             why
         }
@@ -398,6 +417,7 @@ pub fn review(
         &file,
         config.sway_corrections.as_deref(),
         &config.not_ball,
+        hoops.as_ref(),
     );
     let cfg = BallPathConfig::default();
     let path = choose_ball_path(&steps.steps, &cfg);
@@ -441,6 +461,7 @@ pub fn review(
                             BallFate::OutsideStill { still_secs }
                         }
                         Assessment::OutsideUnlinked => BallFate::OutsideUnlinked,
+                        Assessment::HoopUnlinked => BallFate::HoopUnlinked,
                         Assessment::Rejected { mark } => BallFate::MarkedNotBall { mark },
                         Assessment::Scored {
                             score,
@@ -503,6 +524,7 @@ pub fn review(
         level_pitch_rad: inputs.level_pitch_rad,
         goals_deg: inputs.goals_deg,
         stale,
+        hoop_note,
         level,
     })
 }
@@ -600,6 +622,7 @@ mod tests {
                 player_interval: 15,
                 static_spot_secs: 20.0,
                 field_masks: "[]".into(),
+                hoops: String::new(),
                 sync: String::new(),
             },
             class_names: vec!["ball".into(), "person".into(), "ball_out".into()],

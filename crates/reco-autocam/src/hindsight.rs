@@ -18,7 +18,10 @@
 //!   sitting next to it. Nor is one that never links to play: outside
 //!   detections only count when a ball in the field is seen close by
 //!   just before or after them (a ball held for an inbound, a high ball
-//!   over the mask's edge).
+//!   over the mask's edge). Near a marked hoop a looser rule also admits
+//!   a ball that is joined to one in the field by a chain of sightings
+//!   (see [`link_hoop_balls`]): a shot or rebound can be outside for
+//!   seconds.
 //! - **Moves**: between two candidates up to
 //!   [`max_gap_secs`](BallPathConfig::max_gap_secs) apart the ball may
 //!   move at most [`max_speed_rad_s`](BallPathConfig::max_speed_rad_s)
@@ -46,6 +49,26 @@ pub struct PathCand {
     /// Marked "not the ball" by the user: the index of the mark covering
     /// it (see [`reject_tracks`]). Never on the path.
     pub rejected: Option<usize>,
+    /// For a detection outside the field mask: whether it is near a
+    /// marked hoop, and what that makes of it.
+    pub hoop: HoopBall,
+}
+
+/// What being near a marked hoop makes of a detection outside the field
+/// mask (see [`link_hoop_balls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HoopBall {
+    /// Not near a hoop: the rules for outside detections apply.
+    #[default]
+    No,
+    /// Near a hoop and near the field: admitted when linked, else the
+    /// rules for outside detections apply.
+    NearField,
+    /// Near a hoop but away from the field: admitted only when linked.
+    HoopOnly,
+    /// Near a hoop and joined to a ball in the field by a chain of
+    /// sightings: may be the ball.
+    Linked,
 }
 
 /// One detection step: its time, ball candidates and player positions.
@@ -99,6 +122,18 @@ pub struct BallPathConfig {
     pub outside_link_secs: f64,
     /// ...and within this distance of it, radians.
     pub outside_link_rad: f32,
+    /// Near a hoop: the longest time between sightings (seconds) that
+    /// still joins them in a chain, see [`link_hoop_balls`].
+    pub hoop_link_secs: f64,
+    /// Near a hoop: the farthest apart two joined sightings may be,
+    /// radians, however fast the ball.
+    pub hoop_link_rad: f32,
+    /// Near a hoop: a spot that has a ball for more than this many
+    /// seconds in all within [`hoop_spot_window_secs`](Self::hoop_spot_window_secs)
+    /// is not the ball (a spare ball, the hoop itself).
+    pub hoop_spot_max_secs: f64,
+    /// Time before and after a sighting over which its spot is judged.
+    pub hoop_spot_window_secs: f64,
 }
 
 impl Default for BallPathConfig {
@@ -119,6 +154,10 @@ impl Default for BallPathConfig {
             outside_still_gap_secs: 5.0,
             outside_link_secs: 1.0,
             outside_link_rad: 15.0_f32.to_radians(),
+            hoop_link_secs: 1.0,
+            hoop_link_rad: 25.0_f32.to_radians(),
+            hoop_spot_max_secs: 5.0,
+            hoop_spot_window_secs: 60.0,
         }
     }
 }
@@ -186,6 +225,113 @@ fn links_to_play(
     before || after
 }
 
+/// Find the balls near a hoop that are connected to play, and mark them
+/// [`HoopBall::Linked`].
+///
+/// A ball in the field is connected. An outside sighting is connected
+/// when a connected one is within
+/// [`hoop_link_secs`](BallPathConfig::hoop_link_secs) of it, before or
+/// after, no farther away than a ball can travel in that time - so a whole
+/// shot and rebound is connected through its sightings, however long it
+/// lasts. A spot that keeps having a ball (see
+/// [`hoop_spot_max_secs`](BallPathConfig::hoop_spot_max_secs)) and a
+/// detection marked "not the ball" never connect. Sightings away from the
+/// hoop can carry the chain but are not themselves admitted by it.
+///
+/// Returns how many were linked.
+pub fn link_hoop_balls(steps: &mut [PathStep], cfg: &BallPathConfig) -> usize {
+    let hoop = |c: &PathCand| matches!(c.hoop, HoopBall::NearField | HoopBall::HoopOnly);
+    if !steps.iter().any(|s| s.cands.iter().any(hoop)) {
+        return 0;
+    }
+    // How long one sighting stands for: the usual time between steps.
+    let mut gaps: Vec<f64> = steps.windows(2).map(|w| w[1].t - w[0].t).collect();
+    gaps.sort_by(f64::total_cmp);
+    let step_secs = gaps.get(gaps.len() / 2).copied().unwrap_or(0.0);
+
+    /// What a candidate is to the chain.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Link {
+        Never,
+        Open,
+        Joined,
+    }
+    let pos = |c: &PathCand| (c.yaw, c.pitch);
+    let crowded = |i: usize, c: &PathCand| {
+        let from = steps.partition_point(|s| s.t < steps[i].t - cfg.hoop_spot_window_secs);
+        let seen = steps[from..]
+            .iter()
+            .take_while(|s| s.t <= steps[i].t + cfg.hoop_spot_window_secs)
+            .filter(|s| {
+                s.cands
+                    .iter()
+                    .any(|d| dist(pos(d), pos(c)) <= cfg.still_radius_rad)
+            })
+            .count();
+        seen as f64 * step_secs > cfg.hoop_spot_max_secs
+    };
+    let mut links: Vec<Vec<Link>> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.cands
+                .iter()
+                .map(|c| {
+                    if c.rejected.is_some() {
+                        Link::Never
+                    } else if !c.outside {
+                        Link::Joined
+                    } else if crowded(i, c) {
+                        Link::Never
+                    } else {
+                        Link::Open
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // A pass joins chains that reach play on one side in time; the third
+    // catches those that turn around (out with one ball's track, back with
+    // another sighting of it).
+    for forward in [true, false, true] {
+        for n in 0..steps.len() {
+            let i = if forward { n } else { steps.len() - 1 - n };
+            for k in 0..steps[i].cands.len() {
+                if links[i][k] != Link::Open {
+                    continue;
+                }
+                let joins = |j: usize| {
+                    let dt = (steps[j].t - steps[i].t).abs();
+                    let reach = (cfg.max_speed_rad_s * dt as f32 + cfg.still_radius_rad)
+                        .min(cfg.hoop_link_rad);
+                    steps[j].cands.iter().zip(&links[j]).any(|(d, l)| {
+                        *l == Link::Joined && dist(pos(d), pos(&steps[i].cands[k])) <= reach
+                    })
+                };
+                let near = |j: &usize| (steps[*j].t - steps[i].t).abs() <= cfg.hoop_link_secs;
+                let joined = if forward {
+                    (0..i).rev().take_while(near).any(joins)
+                } else {
+                    (i + 1..steps.len()).take_while(near).any(joins)
+                };
+                if joined {
+                    links[i][k] = Link::Joined;
+                }
+            }
+        }
+    }
+    let mut linked = 0;
+    for (s, l) in steps.iter_mut().zip(&links) {
+        for (c, l) in s.cands.iter_mut().zip(l) {
+            if hoop(c) && *l == Link::Joined {
+                c.hoop = HoopBall::Linked;
+                linked += 1;
+            }
+        }
+    }
+    linked
+}
+
 /// How [`choose_ball_path`] sees one candidate before choosing the path.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Assessment {
@@ -204,6 +350,9 @@ pub enum Assessment {
     /// Outside the field mask with no ball in the field seen near it just
     /// before or after: never the ball.
     OutsideUnlinked,
+    /// Near a marked hoop but away from the field, and not joined to a
+    /// ball in the field (see [`link_hoop_balls`]): never the ball.
+    HoopUnlinked,
     /// A candidate the path may use, with what it adds to a path.
     Scored {
         /// Confidence above the offset, less the stillness penalty.
@@ -222,14 +371,19 @@ pub fn assess(steps: &[PathStep], i: usize, c: &PathCand, cfg: &BallPathConfig) 
     if let Some(mark) = c.rejected {
         return Assessment::Rejected { mark };
     }
-    let gap = if c.outside {
+    if c.outside && c.hoop == HoopBall::HoopOnly {
+        return Assessment::HoopUnlinked;
+    }
+    // A ball near the hoop joined to play counts like one in the field.
+    let outside = c.outside && c.hoop != HoopBall::Linked;
+    let gap = if outside {
         cfg.outside_still_gap_secs
     } else {
         1.0
     };
     let run = still_run(steps, i, c, cfg.still_radius_rad, gap);
     let still = steps[run.1].t - steps[run.0].t;
-    if c.outside {
+    if outside {
         if still > cfg.outside_still_max_secs {
             return Assessment::OutsideStill { still_secs: still };
         }
@@ -246,7 +400,7 @@ pub fn assess(steps: &[PathStep], i: usize, c: &PathCand, cfg: &BallPathConfig) 
         if player_near {
             penalty *= 0.5;
         }
-        if c.outside {
+        if outside {
             penalty *= cfg.still_outside_factor;
         }
     }
@@ -496,6 +650,7 @@ mod tests {
             conf,
             outside: false,
             rejected: None,
+            hoop: HoopBall::No,
         }
     }
 
@@ -731,5 +886,80 @@ mod tests {
         assert_eq!(reject_tracks(&mut s, &[(0.0, (deg(30.0), 0.0))]), 0);
         assert_eq!(reject_tracks(&mut s, &[(5.0, (0.0, 0.0))]), 0);
         assert_eq!(reject_tracks(&mut s, &[(0.0, (f32::NAN, f32::NAN))]), 0);
+    }
+
+    /// A ball `yaw_deg` / `pitch_deg` from the hoop's middle, outside.
+    fn high(yaw_deg: f32, pitch_deg: f32, hoop: HoopBall) -> PathCand {
+        PathCand {
+            pitch: deg(pitch_deg),
+            outside: true,
+            hoop,
+            ..cand(yaw_deg, 0.8)
+        }
+    }
+
+    #[test]
+    fn a_long_shot_near_the_hoop_is_followed_only_through_its_chain() {
+        // On the court to 2 s, 4 s in the air round the hoop, back down.
+        let shot = |hoop: HoopBall| {
+            steps(120, move |i| {
+                let t = i as f64 * DT;
+                if (2.0..6.0).contains(&t) {
+                    let a = (t - 2.0) as f32 * 3.0;
+                    vec![high(4.0 * a.cos(), 8.0 + 3.0 * a.sin(), hoop)]
+                } else {
+                    vec![cand(3.0 + (i % 7) as f32, 0.8)]
+                }
+            })
+        };
+        let cfg = BallPathConfig::default();
+        let in_air = |s: &[PathStep]| {
+            let path = choose_ball_path(s, &cfg);
+            (31..89).filter(|&i| path[i].is_some()).count()
+        };
+        let mut s = shot(HoopBall::HoopOnly);
+        assert_eq!(in_air(&s), 0, "not linked yet");
+        assert_eq!(link_hoop_balls(&mut s, &cfg), 60);
+        assert_eq!(in_air(&s), 58, "the whole shot");
+        // Away from a hoop nothing is linked.
+        assert_eq!(link_hoop_balls(&mut shot(HoopBall::No), &cfg), 0);
+    }
+
+    #[test]
+    fn balls_near_the_hoop_without_play_never_count() {
+        let cfg = BallPathConfig::default();
+        // Play is 60 deg away: someone tosses a ball at the other basket.
+        let mut s = steps(90, |i| {
+            vec![
+                cand(60.0 + (i % 5) as f32, 0.5),
+                high((i % 9) as f32, 8.0, HoopBall::HoopOnly),
+            ]
+        });
+        assert_eq!(link_hoop_balls(&mut s, &cfg), 0);
+        assert_eq!(
+            assess(&s, 40, &s[40].cands[1], &cfg),
+            Assessment::HoopUnlinked
+        );
+        assert!(choose_ball_path(&s, &cfg).iter().all(|c| *c == Some(0)));
+        // The net is taken for a ball for most of the time, with play
+        // right below it: a spot that always has one is not the ball.
+        let mut s = steps(150, |i| {
+            vec![
+                cand((i % 5) as f32, 0.5),
+                high(0.0, 8.0, HoopBall::HoopOnly),
+            ]
+        });
+        assert_eq!(link_hoop_balls(&mut s, &cfg), 0);
+        // A marked one does not link either.
+        let mut s = steps(30, |i| {
+            vec![
+                cand((i % 5) as f32, 0.5),
+                PathCand {
+                    rejected: Some(0),
+                    ..high((i % 9) as f32, 8.0, HoopBall::NearField)
+                },
+            ]
+        });
+        assert_eq!(link_hoop_balls(&mut s, &cfg), 0);
     }
 }

@@ -246,6 +246,9 @@ pub struct PlannedUi {
     /// Rest on the half-court view of the half where play is and only
     /// follow the ball across (basketball). Needs a field mask.
     pub half_court: bool,
+    /// The field mask's goal marks are basketball hoops: follow the ball
+    /// around them too, above the outline (two-pass camera).
+    pub hoop_areas: bool,
 }
 
 impl Default for PlannedUi {
@@ -260,6 +263,7 @@ impl Default for PlannedUi {
             goal_ahead: true,
             ball_margin_deg: 6.0,
             half_court: false,
+            hoop_areas: false,
         }
     }
 }
@@ -529,7 +533,8 @@ pub fn autocam_config(
         .with_detection_interval(ac.detection_interval as u64)
         .with_player_interval(ac.player_interval as u64)
         .with_confidence(ac.ball_confidence, ac.player_confidence)
-        .with_10bit(is_10bit);
+        .with_10bit(is_10bit)
+        .with_hoop_areas(ac.planned.hoop_areas);
     if !ac.player_model_path.is_empty() {
         config = config.with_player_model(&ac.player_model_path);
     }

@@ -35,6 +35,11 @@ pub const PLAYER_CLASS: u16 = 1;
 /// [`RoiFilteredDetector::with_outside_class`](crate::RoiFilteredDetector::with_outside_class).
 /// The ball tracker uses it only to continue a track.
 pub const BALL_OUTSIDE_CLASS: u16 = 2;
+/// Class id of a ball near a marked hoop but farther outside the field
+/// mask than [`BALL_OUTSIDE_CLASS`] reaches (a shot, a rebound), assigned
+/// by [`FieldMask::with_hoop_class`](crate::FieldMask::with_hoop_class).
+/// Only the hindsight ball path uses it; the live tracker ignores it.
+pub const BALL_HOOP_CLASS: u16 = 3;
 
 /// Label names that mean "ball", tried in order.
 const BALL_NAMES: &[&str] = &["ball", "sports ball", "soccer ball", "football"];
