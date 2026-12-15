@@ -221,7 +221,7 @@ pub fn phone_ms_at(recs: &[Recording], secs: f64) -> Option<i64> {
     recs.iter().find_map(|r| {
         let phone = r.phone_ms?;
         (secs >= r.start_secs && secs <= r.start_secs + r.secs)
-            .then(|| (phone + (secs - r.start_secs) * 1000.0).round() as i64)
+            .then(|| (phone + r.real_ms_to(secs)).round() as i64)
     })
 }
 
@@ -600,6 +600,7 @@ mod tests {
         Recording {
             start_secs,
             secs,
+            real_secs: None,
             clock_ms: None,
             tones: vec![],
             phone_ms: Some(phone_ms),

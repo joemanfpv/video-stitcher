@@ -229,8 +229,14 @@ pub struct HeardTone {
 pub struct Recording {
     /// Where it starts on the timeline, seconds.
     pub start_secs: f64,
-    /// Its length, seconds.
+    /// Its length on the timeline, seconds.
     pub secs: f64,
+    /// Its length in real time, seconds. The timeline counts frames at the
+    /// rate the camera declares; one running off it makes the two differ
+    /// by seconds over a game, and the phone's clock is real time. `None`
+    /// in logs saved before this was measured (see [`fit_real_time`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_secs: Option<f64>,
     /// When it started by the camera's clock, Unix ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock_ms: Option<f64>,
@@ -246,8 +252,31 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// Timeline seconds per real second (1 when not measured).
+    fn rate(&self) -> f64 {
+        match self.real_secs {
+            Some(r) if r > 0.0 && self.secs > 0.0 => self.secs / r,
+            _ => 1.0,
+        }
+    }
+
+    /// Real milliseconds from its start to timeline `secs`.
+    pub fn real_ms_to(&self, secs: f64) -> f64 {
+        (secs - self.start_secs) / self.rate() * 1000.0
+    }
+
+    /// Timeline seconds `real_ms` real milliseconds after its start.
+    pub fn timeline_at(&self, real_ms: f64) -> f64 {
+        self.start_secs + real_ms / 1000.0 * self.rate()
+    }
+
+    /// Its real length, ms.
+    fn real_ms(&self) -> f64 {
+        self.secs / self.rate() * 1000.0
+    }
+
     fn end_ms(&self) -> Option<f64> {
-        self.phone_ms.map(|p| p + self.secs * 1000.0)
+        self.phone_ms.map(|p| p + self.real_ms())
     }
 
     /// What the user sees about it.
@@ -305,7 +334,7 @@ pub fn place(log: &GameLog, recs: &mut [Recording]) {
             }
             let mut v = vec![None];
             if let Some(best) = r.tones.iter().max_by(|a, b| a.score.total_cmp(&b.score)) {
-                let into = (best.secs - r.start_secs) * 1000.0;
+                let into = r.real_ms_to(best.secs);
                 v.extend(tones.iter().map(|t| Some(t - into)));
             }
             v
@@ -393,7 +422,7 @@ fn score_placement(tones: &[f64], recs: &[Recording], starts: &[Option<f64>]) ->
             if *s < last_end - OVERLAP_SLACK_MS {
                 return None;
             }
-            last_end = s + r.secs * 1000.0;
+            last_end = s + r.real_ms();
             used.push(*s);
         }
     }
@@ -403,7 +432,7 @@ fn score_placement(tones: &[f64], recs: &[Recording], starts: &[Option<f64>]) ->
     for (r, s) in recs.iter().zip(starts) {
         let Some(s) = s else { continue };
         for h in &r.tones {
-            let at = s + (h.secs - r.start_secs) * 1000.0;
+            let at = s + r.real_ms_to(h.secs);
             if tones.iter().any(|t| (t - at).abs() <= CONFIRM_MS) {
                 confirmed += 1.0;
             }
@@ -423,7 +452,7 @@ fn score_placement(tones: &[f64], recs: &[Recording], starts: &[Option<f64>]) ->
         .zip(starts)
         .filter_map(|(r, s)| {
             let p = s.or_else(|| Some(r.clock_ms? + delta?))?;
-            Some((p, p + r.secs * 1000.0))
+            Some((p, p + r.real_ms()))
         })
         .collect();
     let explained = tones
@@ -448,9 +477,38 @@ fn score_placement(tones: &[f64], recs: &[Recording], starts: &[Option<f64>]) ->
 /// running then.
 pub fn timeline_secs(recs: &[Recording], ms: f64) -> Option<f64> {
     recs.iter().find_map(|r| {
-        let off = (ms - r.phone_ms?) / 1000.0;
-        (0.0..=r.secs).contains(&off).then_some(r.start_secs + off)
+        let off = ms - r.phone_ms?;
+        (0.0..=r.real_ms())
+            .contains(&off)
+            .then(|| r.timeline_at(off))
     })
+}
+
+/// Measure recordings of a log saved before [`Recording::real_secs`] was
+/// known, on the left input they were found in. Returns how far the log
+/// was off at worst, timeline seconds (0 when nothing was missing).
+pub fn fit_real_time(recs: &mut [Recording], left: &InputPath) -> f64 {
+    if recs.iter().all(|r| r.real_secs.is_some()) {
+        return 0.0;
+    }
+    match reco_io::ffmpeg::frame_clock::FrameClock::open(left) {
+        Ok(clock) => fit_to(recs, |secs| clock.to_real(secs)),
+        Err(e) => {
+            log::warn!("Game log: can't measure the recordings' real length: {e}");
+            0.0
+        }
+    }
+}
+
+/// [`fit_real_time`] with `to_real` turning timeline into real seconds.
+fn fit_to(recs: &mut [Recording], to_real: impl Fn(f64) -> f64) -> f64 {
+    let mut worst = 0.0f64;
+    for r in recs.iter_mut().filter(|r| r.real_secs.is_none()) {
+        let real = to_real(r.start_secs + r.secs) - to_real(r.start_secs);
+        worst = worst.max((r.secs - real).abs());
+        r.real_secs = Some(real);
+    }
+    worst
 }
 
 /// Line the recording at timeline `secs` up so that phone time `ms` falls
@@ -460,7 +518,7 @@ pub fn line_up(recs: &mut [Recording], secs: f64, ms: f64) -> Option<usize> {
         .iter()
         .position(|r| secs >= r.start_secs && secs <= r.start_secs + r.secs)?;
     let r = &mut recs[i];
-    r.phone_ms = Some(ms - (secs - r.start_secs) * 1000.0);
+    r.phone_ms = Some(ms - r.real_ms_to(secs));
     r.placed = Placed::Manual;
     Some(i)
 }
@@ -580,8 +638,8 @@ pub fn edit(log: &GameLog, recs: &[Recording], pad: &Padding) -> LogEdit {
             let (ca, cb) = (a.max(ra), b.min(rb));
             if (cb - ca) / 1000.0 >= MIN_CUT_SECS {
                 out.cuts.push(CutEntry {
-                    start: rec.start_secs + (ca - ra) / 1000.0,
-                    end: rec.start_secs + (cb - ra) / 1000.0,
+                    start: rec.timeline_at(ca - ra),
+                    end: rec.timeline_at(cb - ra),
                 });
                 any = true;
             }
@@ -667,6 +725,7 @@ pub fn start_scan(
                     .map(|r| Recording {
                         start_secs: r.start_secs,
                         secs: r.secs,
+                        real_secs: Some(r.real_secs),
                         clock_ms: r.clock_start_ms,
                         tones: r
                             .tones
@@ -728,6 +787,7 @@ mod tests {
         Recording {
             start_secs: start,
             secs,
+            real_secs: None,
             clock_ms: Some(T0 as f64 + (phone + clock_off) * 1000.0),
             tones: heard
                 .iter()
@@ -739,6 +799,47 @@ mod tests {
             phone_ms: None,
             placed: Placed::No,
         }
+    }
+
+    /// A 59 fps camera that really runs at 59.15: the timeline gains on
+    /// real time, and the log has to follow it.
+    #[test]
+    fn a_camera_off_its_declared_rate_keeps_the_log_in_place() {
+        let stretch = 59.15 / 59.0;
+        let log = log(vec![
+            ev(20.0, "tone"),
+            ev(60.0, "start"),
+            ev(2400.0, "pause"),
+            ev(2460.0, "resume"),
+            ev(2700.0, "end"),
+        ]);
+        let mut recs = vec![rec(0.0, 2710.0 * stretch, 0.0, 0.0, &[])];
+        recs[0].tones.push(HeardTone {
+            secs: 20.0 * stretch,
+            score: 0.8,
+        });
+        // As saved by an older version: the length in real time is missing.
+        place(&log, &mut recs);
+        let pad = Padding {
+            after_pause_secs: 0.0,
+            before_resume_secs: 0.0,
+            min_stoppage_secs: 4.0,
+        };
+        assert!((edit(&log, &recs, &pad).cuts[0].start - 2400.0).abs() < 0.1);
+        // Measured, the cut lands on the stoppage's frames.
+        let off = fit_to(&mut recs, |t| t / stretch);
+        assert!((off - 2710.0 * (stretch - 1.0)).abs() < 1e-6, "{off}");
+        assert_eq!(fit_to(&mut recs, |_| 0.0), 0.0);
+        place(&log, &mut recs);
+        let made = edit(&log, &recs, &pad);
+        assert!((made.cuts[0].start - 2400.0 * stretch).abs() < 0.01);
+        assert!((made.cuts[0].end - 2460.0 * stretch).abs() < 0.01);
+        assert!((made.end_secs.unwrap() - 2700.0 * stretch).abs() < 0.01);
+        // Lining up by hand late in the game holds at the start too.
+        let ms = (T0 + 2_400_000) as f64;
+        line_up(&mut recs, 2400.0 * stretch, ms).unwrap();
+        let start = timeline_secs(&recs, (T0 + 60_000) as f64).unwrap();
+        assert!((start - 60.0 * stretch).abs() < 0.01, "{start}");
     }
 
     #[test]

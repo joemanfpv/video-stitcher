@@ -16,6 +16,7 @@ use reco_core::source::YuvFrame;
 use thiserror::Error;
 
 use super::decoder::{DecodeError, VideoDecoder};
+use super::frame_clock::FrameClock;
 
 /// Errors from calibration I/O operations. `Clone + Send + Sync`
 /// so they can cross the calibration-worker-thread boundary.
@@ -45,9 +46,10 @@ pub struct VideoProbe {
     pub width: u32,
     /// Frame height in pixels.
     pub height: u32,
-    /// Frames per second.
+    /// Frames per second frames really come at, which turns measured
+    /// times (a sync offset) into frames. Not always the declared rate.
     pub fps: f64,
-    /// Estimated total frame count (from duration * fps).
+    /// Total frame count.
     pub total_frames: u64,
 }
 
@@ -58,11 +60,13 @@ pub struct VideoProbe {
 /// reading width/height/fps/duration, and immediately dropping it.
 pub fn probe_video(path: &Path) -> Result<VideoProbe, CalibrationIoError> {
     let decoder = VideoDecoder::open(path)?;
-    let fps = decoder.fps();
-    let total_frames = decoder
-        .duration_secs()
-        .map(|d| (d * fps) as u64)
-        .unwrap_or((fps * 60.0) as u64);
+    let (fps, total_frames) = match FrameClock::open(&path.into()) {
+        Ok(clock) => (clock.real_fps(), clock.frames()),
+        Err(_) => {
+            let fps = decoder.fps();
+            (fps, decoder.frame_count().unwrap_or((fps * 60.0) as u64))
+        }
+    };
 
     Ok(VideoProbe {
         width: decoder.width(),
@@ -74,8 +78,8 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, CalibrationIoError> {
 
 /// Extract YUV420P frames from a video at specific frame indices.
 ///
-/// Seeks to each frame index (converted to seconds via the video's
-/// frame rate) and decodes a single frame. Returns frames in the
+/// Seeks to each frame index (at the time that frame is really shown)
+/// and decodes a single frame. Returns frames in the
 /// order of the given indices.
 ///
 /// This is the I/O complement to
@@ -86,10 +90,13 @@ pub fn extract_frames(
 ) -> Result<Vec<YuvFrame>, CalibrationIoError> {
     let mut decoder = VideoDecoder::open(video_path)?;
     let fps = decoder.fps();
+    let clock = FrameClock::open(&video_path.into()).ok();
     let mut frames = Vec::with_capacity(frame_indices.len());
 
     for &target_idx in frame_indices {
-        let target_secs = target_idx as f64 / fps;
+        let target_secs = clock
+            .as_ref()
+            .map_or(target_idx as f64 / fps, |c| c.secs(target_idx));
         decoder.seek_to_secs(target_secs)?;
 
         let mut last_frame = None;

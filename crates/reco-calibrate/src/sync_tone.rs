@@ -331,6 +331,9 @@ mod io {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use reco_io::ffmpeg::frame_clock::FrameClock;
+    use reco_io::stitch_job::InputPath;
+
     use super::{MIN_SCORE, RATE, STRICT_SCORE, ToneFinder, ToneHit};
     use crate::recording_sync::{Recording, file_facts, group_recordings};
 
@@ -345,14 +348,18 @@ mod io {
     pub struct TonedRecording {
         /// The recording's files and first frames.
         pub recording: Recording,
-        /// Where it starts on the joined left input, seconds.
+        /// Where it starts on the joined left input, timeline seconds
+        /// (frame number over the declared rate).
         pub start_secs: f64,
-        /// Its length, seconds.
+        /// Its length, timeline seconds.
         pub secs: f64,
+        /// Its length in real time, seconds. Cameras that run off their
+        /// declared rate make this differ from `secs` by seconds.
+        pub real_secs: f64,
         /// When it started by the left camera's clock (Unix ms), from the
         /// first file's modification time minus its length.
         pub clock_start_ms: Option<f64>,
-        /// Melodies heard, `secs` on the joined left input.
+        /// Melodies heard, `secs` in timeline seconds.
         pub tones: Vec<ToneHit>,
     }
 
@@ -372,10 +379,10 @@ mod io {
             .iter()
             .map(|p| file_facts(p))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut file_start = vec![0.0f64; facts.len() + 1];
-        for (i, f) in facts.iter().enumerate() {
-            file_start[i + 1] = file_start[i] + f.1;
-        }
+        // Sound is found in real seconds and reported on the timeline.
+        let clock =
+            FrameClock::open(&InputPath::Chained(left.to_vec())).map_err(|e| e.to_string())?;
+        let file_start: Vec<f64> = (0..=left.len()).map(|i| clock.file_start_secs(i)).collect();
         let finder = ToneFinder::new();
         let total = recordings.len().max(1) as f32;
         let mut out = Vec::new();
@@ -409,9 +416,14 @@ mod io {
                 )?;
             }
             let first = files.start;
+            for t in &mut tones {
+                t.secs = clock.to_timeline(t.secs);
+            }
+            let (tl_start, tl_end) = (clock.to_timeline(start), clock.to_timeline(end));
             out.push(TonedRecording {
-                start_secs: start,
-                secs: end - start,
+                start_secs: tl_start,
+                secs: tl_end - tl_start,
+                real_secs: end - start,
                 clock_start_ms: facts[first].2.map(|m| (m - facts[first].1) * 1000.0),
                 recording: rec,
                 tones,

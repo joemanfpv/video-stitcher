@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use reco_io::ffmpeg::decoder::VideoDecoder;
+use reco_io::ffmpeg::frame_clock::FrameClock;
 
 use crate::stream_sync::{BandMotion, LagEstimate, audio_lag, motion_lag};
 
@@ -72,13 +73,18 @@ pub struct RecordingSync {
     pub note: String,
 }
 
-/// Frame count and modification time (seconds) of a video file.
+/// Frame count, real length (seconds) and modification time (seconds) of
+/// a video file.
 pub(crate) fn file_facts(path: &Path) -> Result<(u64, f64, Option<f64>), String> {
     let dec = VideoDecoder::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let frames = dec
         .frame_count()
         .ok_or_else(|| format!("{}: unknown frame count", path.display()))?;
-    let secs = frames as f64 / dec.fps().max(1.0);
+    // Not frames over the declared rate, which can be seconds off.
+    let secs = FrameClock::open(&path.into()).map_or_else(
+        |_| frames as f64 / dec.fps().max(1.0),
+        |c| c.duration_secs(),
+    );
     let mtime = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -180,7 +186,11 @@ pub fn measure_recordings(
             file_name(rp)
         );
         progress(k as f32 / total, &msg);
-        let fps = VideoDecoder::open(lp).map_err(|e| e.to_string())?.fps();
+        // Lags are measured in seconds: count them in frames at the rate
+        // frames really come.
+        let fps = FrameClock::open(&lp.as_path().into())
+            .map_err(|e| e.to_string())?
+            .real_fps();
         let (dur_l, dur_r) = (file_facts(lp)?.1, file_facts(rp)?.1);
         // Sound first, at a few points of the first files (clear of
         // start-up noise): cheap, and usually enough. Only when it is

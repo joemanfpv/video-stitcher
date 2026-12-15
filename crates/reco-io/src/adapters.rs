@@ -177,7 +177,18 @@ impl FfmpegFileSource {
             (Some(d), None) | (None, Some(d)) => Some(d),
             (None, None) => None,
         };
-        let total_frame_count = effective_dur.map(|dur| (dur * fps) as u64);
+        // Count frames rather than multiply the length by the declared
+        // rate: a camera running faster than it declares has more.
+        let count = |input| {
+            ffmpeg::frame_clock::FrameClock::open(input)
+                .map_err(|e| log::warn!("No frame times, estimating the length: {e}"))
+                .ok()
+                .map(|c| c.frames())
+        };
+        let total_frame_count = match (count(left), count(right)) {
+            (Some(l), Some(r)) => Some(l.min(r)),
+            _ => effective_dur.map(|dur| (dur * fps) as u64),
+        };
         let info = SourceInfo {
             width: probe.width(),
             height: probe.height(),
@@ -337,9 +348,10 @@ impl FfmpegFileSource {
                     }
                 };
                 if let Some(frame) = seek_frame {
-                    // The frame's own time, at the rate frames really
-                    // come (see VideoDecoder::frame_secs).
-                    let secs = dec.frame_secs(frame);
+                    // The frame's own time, which is not its number over
+                    // the declared rate (see FrameClock).
+                    let secs = ffmpeg::frame_clock::FrameClock::open(&input)
+                        .map_or_else(|_| frame as f64 / dec.fps().max(1.0), |c| c.secs(frame));
                     if let Err(e) = dec.seek_to_secs(secs) {
                         log::error!("{label} seek to {secs:.1}s failed: {e}");
                         return;

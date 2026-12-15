@@ -132,6 +132,30 @@ impl CutList {
         }
     }
 
+    /// Remove the cuts that still are the `made` ones: both edges where a
+    /// made cut put them. Made cuts that touched were merged, so the two
+    /// edges may come from different made cuts. Cuts changed since stay.
+    /// Returns how many were removed.
+    pub fn remove_unchanged(&mut self, made: &[(f32, f32)]) -> usize {
+        const SAME: f32 = 0.05;
+        let before = self.cuts.len();
+        self.cuts.retain(|&(s, e)| {
+            !(made.iter().any(|m| (m.0 - s).abs() < SAME)
+                && made.iter().any(|m| (m.1 - e).abs() < SAME))
+        });
+        before - self.cuts.len()
+    }
+
+    /// Remove every cut that overlaps a `made` one, also when it was
+    /// changed or merged with another cut since. Returns how many were
+    /// removed.
+    pub fn remove_overlapping(&mut self, made: &[(f32, f32)]) -> usize {
+        let before = self.cuts.len();
+        self.cuts
+            .retain(|&(s, e)| !made.iter().any(|m| s < m.1 && e > m.0));
+        before - self.cuts.len()
+    }
+
     /// What is at time `t`: an edge within `tolerance` seconds (the closer
     /// edge wins), otherwise the body of a cut containing `t`.
     pub fn hit(&self, t: f32, tolerance: f32) -> Option<CutHit> {
@@ -218,6 +242,27 @@ mod tests {
         let mut l = list(&[(10.0, 20.0), (30.0, 40.0), (60.0, 70.0)]);
         assert_eq!(l.add(15.0, 30.0, 100.0, FRAME), Some(0));
         assert_eq!(l.as_slice(), &[(10.0, 40.0), (60.0, 70.0)]);
+    }
+
+    #[test]
+    fn unchanged_made_cuts_go_and_changed_ones_stay() {
+        let made = [(10.0, 20.0), (20.0, 25.0), (40.0, 50.0), (60.0, 70.0)];
+        let mut l = list(&made); // the first two touch: merged
+        l.move_edge(1, 1, 55.0, 100.0, FRAME);
+        l.add(80.0, 90.0, 100.0, FRAME);
+        assert_eq!(l.remove_unchanged(&made), 2);
+        assert_eq!(l.as_slice(), &[(40.0, 55.0), (80.0, 90.0)]);
+    }
+
+    #[test]
+    fn removing_made_cuts_takes_changed_and_merged_ones() {
+        let made = [(10.0, 20.0), (40.0, 50.0), (60.0, 70.0)];
+        let mut l = list(&made);
+        l.move_edge(0, 0, 12.0, 100.0, FRAME);
+        l.add(45.0, 55.0, 100.0, FRAME);
+        l.add(70.5, 90.0, 100.0, FRAME); // made by hand, next to a made one
+        assert_eq!(l.remove_overlapping(&made), 3);
+        assert_eq!(l.as_slice(), &[(70.5, 90.0)]);
     }
 
     #[test]

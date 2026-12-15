@@ -79,8 +79,11 @@ impl Playback {
         let info = source.info();
         let fps = info.fps;
         self.total_frames = source.total_frames();
+        // Play at the speed frames really came, not the declared rate.
+        let real_fps =
+            reco_io::ffmpeg::frame_clock::FrameClock::open(left).map_or(fps, |c| c.real_fps());
         self.frame_duration = if fps > 0.0 {
-            Duration::from_secs_f64(1.0 / fps)
+            Duration::from_secs_f64(1.0 / real_fps)
         } else {
             Duration::from_millis(33)
         };
@@ -248,6 +251,15 @@ impl Playback {
 
     pub fn total_frames(&self) -> Option<u64> {
         self.total_frames
+    }
+
+    /// The declared frame rate as `(numerator, denominator)`.
+    pub fn fps_rational(&self) -> (i32, i32) {
+        self.info
+            .as_ref()
+            .and_then(|i| i.fps_rational)
+            .filter(|r| r.0 > 0 && r.1 > 0)
+            .unwrap_or((30, 1))
     }
 
     pub fn fps(&self) -> f64 {

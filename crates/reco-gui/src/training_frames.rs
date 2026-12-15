@@ -14,11 +14,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::edit_file::TrainingFlag;
+use reco_io::ffmpeg::frame_clock::FrameClock;
 use reco_io::stitch_job::InputPath;
 
 /// The JSON's schema name.
@@ -289,7 +291,11 @@ pub fn export(
 ) -> Result<ExportSummary, String> {
     std::fs::create_dir_all(&req.folder)
         .map_err(|e| format!("can't create {}: {e}", req.folder.display()))?;
-    let files = [segments(&req.left)?, segments(&req.right)?];
+    let input = |input: &InputPath| -> Result<_, String> {
+        let clock = FrameClock::open(input).map_err(|e| e.to_string())?;
+        Ok((input.all_paths(), clock))
+    };
+    let inputs = [input(&req.left)?, input(&req.right)?];
     let jobs: Vec<Job> = req
         .flags
         .iter()
@@ -328,7 +334,7 @@ pub fn export(
             );
         }
         let dec = decoders[side].as_mut().expect("opened above");
-        match write_job(job, dec, &files[side], &common, &req.folder) {
+        match write_job(job, dec, &inputs[side], &common, &req.folder) {
             Ok(true) => summary.written += 1,
             Ok(false) => summary.skipped += 1,
             Err(e) => {
@@ -340,58 +346,6 @@ pub fn export(
     }
     write_index(&req.folder)?;
     Ok(summary)
-}
-
-/// A recording of an input: its file, frame count and duration (the
-/// container's, as the playback chains them).
-#[derive(Debug, Clone, PartialEq)]
-struct Segment {
-    path: PathBuf,
-    frames: u64,
-    secs: f64,
-}
-
-/// Each recording of `input`.
-fn segments(input: &InputPath) -> Result<Vec<Segment>, String> {
-    let paths = match input {
-        InputPath::Single(p) => vec![p.clone()],
-        InputPath::Chained(ps) => ps.clone(),
-    };
-    paths
-        .into_iter()
-        .map(|p| {
-            let dec = reco_io::ffmpeg::decoder::VideoDecoder::open(&p)
-                .map_err(|e| format!("can't open {}: {e}", p.display()))?;
-            let frames = dec
-                .frame_count()
-                .ok_or_else(|| format!("{} has no frame count", p.display()))?;
-            let secs = dec
-                .duration_secs()
-                .ok_or_else(|| format!("{} has no duration", p.display()))?;
-            Ok(Segment {
-                path: p,
-                frames,
-                secs,
-            })
-        })
-        .collect()
-}
-
-/// The recording holding time `secs` of a chained input (each file
-/// starting where the one before ends), the time within it, and roughly
-/// its frame there (at the file's average rate).
-fn locate(files: &[Segment], secs: f64) -> Option<(&Path, f64, u64)> {
-    let mut start = 0.0;
-    for (i, s) in files.iter().enumerate() {
-        let last = i + 1 == files.len();
-        if secs < start + s.secs || last {
-            let local = (secs - start).max(0.0);
-            let rate = s.frames as f64 / s.secs.max(1e-9);
-            return Some((&s.path, local, (local * rate).round() as u64));
-        }
-        start += s.secs;
-    }
-    None
 }
 
 /// The images for `flag`: the camera its point is in, else both.
@@ -597,21 +551,23 @@ fn record(
 fn write_job(
     job: &Job,
     dec: &mut reco_io::ffmpeg::decoder::VideoDecoder,
-    files: &[Segment],
+    (files, clock): &(Vec<PathBuf>, Arc<FrameClock>),
     common: &Common,
     folder: &Path,
 ) -> Result<bool, String> {
     let full_range = dec.is_full_range();
     let fps = dec.fps();
-    let frame = decode_frame(dec, job.frame)
+    let frame = decode_frame(dec, clock, job.frame)
         .map_err(|e| format!("{} camera frame {}: {e}", job.camera, job.frame))?;
-    // The picture's time in the whole input says which recording it is
-    // from and when in it: frame times can drift from frame number / rate,
-    // and the name should say which picture it is.
-    let (video, secs, local_frame) = locate(files, frame.timestamp_us as f64 / 1e6)
+    // Which recording it is from, and its real time there: frame times
+    // drift from frame number / rate.
+    let (file, local_frame) = clock.file_of(job.frame);
+    let video = files
+        .get(file)
         .ok_or_else(|| format!("{} camera: no recordings", job.camera))?;
+    let secs = (frame.timestamp_us as f64 / 1e6 - clock.file_start_secs(file)).max(0.0);
     let job = &Job {
-        video: video.to_path_buf(),
+        video: video.clone(),
         frame: local_frame,
         ..job.clone()
     };
@@ -671,9 +627,10 @@ fn write_index(folder: &Path) -> Result<(), String> {
 /// within half a frame of it (as the playback source does).
 fn decode_frame(
     dec: &mut reco_io::ffmpeg::decoder::VideoDecoder,
+    clock: &FrameClock,
     index: u64,
 ) -> Result<reco_core::source::YuvFrame, String> {
-    let secs = dec.frame_secs(index);
+    let secs = clock.secs(index);
     dec.seek_to_secs(secs).map_err(|e| e.to_string())?;
     let target_us = ((secs - 0.5 / dec.fps().max(1.0)) * 1e6) as i64;
     loop {
@@ -742,23 +699,6 @@ mod tests {
             image_name(Path::new("C:/videos/REC-1.mp4"), "left", 3.0),
             "DL-REC-1_t0003.00"
         );
-    }
-
-    #[test]
-    fn chained_times_find_their_recording() {
-        let seg = |p: &str, frames, secs| Segment {
-            path: PathBuf::from(p),
-            frames,
-            secs,
-        };
-        // a: 100 frames in 2 s (50/s), b: 60 frames in 1 s.
-        let files = vec![seg("a.mp4", 100, 2.0), seg("b.mp4", 60, 1.0)];
-        assert_eq!(locate(&files, 0.0), Some((Path::new("a.mp4"), 0.0, 0)));
-        assert_eq!(locate(&files, 1.0), Some((Path::new("a.mp4"), 1.0, 50)));
-        assert_eq!(locate(&files, 2.5), Some((Path::new("b.mp4"), 0.5, 30)));
-        // Past the end stays in the last file.
-        assert_eq!(locate(&files, 3.5), Some((Path::new("b.mp4"), 1.5, 90)));
-        assert_eq!(locate(&[], 1.0), None);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use crate::ffmpeg::frame_clock::FrameClock;
 use crate::output::{AudioMode, Bitrate, Codec, Format, Quality};
 use crate::segments::{self, SegmentedSource, TimeRange};
 use reco_core::session::StitchSession;
@@ -201,21 +202,26 @@ fn audio_sync_skip_frames(audio: &AudioMode, sync_offset: i64) -> u64 {
     }
 }
 
-/// Audio passthrough ranges (source seconds) matching the video frame
-/// ranges, shifted by the audio source's sync skip.
+/// Audio passthrough ranges (real source seconds, by `real_secs` of a
+/// frame number) matching the video frame ranges, shifted by the audio
+/// source's sync skip in frames.
 ///
 /// Returns an empty list (copy all audio) when the video is unwindowed
 /// and no sync skip applies.
-fn audio_ranges(frame_ranges: &[std::ops::Range<u64>], fps: f64, sync_secs: f64) -> Vec<TimeRange> {
+fn audio_ranges(
+    frame_ranges: &[std::ops::Range<u64>],
+    real_secs: impl Fn(u64) -> f64,
+    sync_skip: u64,
+) -> Vec<TimeRange> {
     let whole_source = frame_ranges.len() == 1 && frame_ranges[0] == (0..u64::MAX);
-    if whole_source && sync_secs <= 0.0 {
+    if whole_source && sync_skip == 0 {
         return Vec::new();
     }
     let secs = |frame: u64| {
         if frame == u64::MAX {
             f64::INFINITY
         } else {
-            frame as f64 / fps + sync_secs
+            real_secs(frame.saturating_add(sync_skip))
         }
     };
     frame_ranges
@@ -889,7 +895,34 @@ impl StitchJob {
             AudioMode::Disabled => None,
         };
         let audio_sync_skip = audio_sync_skip_frames(&self.audio, effective_sync);
-        let audio_ranges = audio_ranges(&frame_ranges, fps, audio_sync_skip as f64 / fps);
+        // Sound runs in real time, frame numbers at the declared rate: a
+        // camera that runs slightly off it would pull the copied sound
+        // seconds away from the picture over a game (see FrameClock).
+        let clock_of = |input: &InputPath| {
+            FrameClock::open(input)
+                .map_err(|e| log::warn!("No frame times for {:?}: {e}", input.first_path()))
+                .ok()
+        };
+        let audio_clock = match &self.audio {
+            AudioMode::CopyFrom(1) => clock_of(&self.right),
+            _ => clock_of(&self.left),
+        };
+        let audio_ranges = audio_ranges(
+            &frame_ranges,
+            |f| audio_clock.as_ref().map_or(f as f64 / fps, |c| c.secs(f)),
+            audio_sync_skip,
+        );
+        // Play the kept frames in the time they really took.
+        let real_rate = audio_clock
+            .as_ref()
+            .and_then(|c| c.playback_rate(&frame_ranges));
+        if let Some((n, d)) = real_rate {
+            log::info!(
+                "Output plays at the camera's real {:.4} fps (declared {fps:.3})",
+                f64::from(n) / f64::from(d)
+            );
+        }
+        let fps_rational = real_rate.unwrap_or(fps_rational);
         if audio_sync_skip > 0 {
             log::info!(
                 "Audio sync: skipping {audio_sync_skip} frames ({:.3}s) from the selected audio source",
@@ -1207,7 +1240,7 @@ mod tests {
         let r = resolve_frame_ranges(None, None, None, 30.0, Some(900)).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0], 0..u64::MAX);
-        assert!(audio_ranges(&r, 30.0, 0.0).is_empty());
+        assert!(audio_ranges(&r, |f| f as f64 / 30.0, 0).is_empty());
     }
 
     #[test]
@@ -1226,7 +1259,7 @@ mod tests {
         let r = resolve_frame_ranges(Some(&segs), None, None, 30.0, Some(900)).unwrap();
         assert_eq!(r, vec![0..60, 300..375]);
         // Audio follows the video cuts, shifted by the sync skip.
-        let a = audio_ranges(&r, 30.0, 0.5);
+        let a = audio_ranges(&r, |f| f as f64 / 30.0, 15);
         assert_eq!(
             a,
             vec![TimeRange::new(0.5, 2.5), TimeRange::new(10.5, 13.0)]

@@ -7,6 +7,7 @@
 pub mod calibration_io;
 pub mod decoder;
 pub mod encoder;
+pub mod frame_clock;
 mod hw_upload;
 
 use std::sync::Once;

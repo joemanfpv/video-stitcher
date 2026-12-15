@@ -1013,8 +1013,7 @@ impl AppState {
         let (w, h) = bridge.viewport_size();
         let rec_w = w & !3;
         let rec_h = h & !1;
-        let fps = self.playback.fps();
-        let fps_r = (fps.round() as i32, 1);
+        let fps_r = self.playback.fps_rational();
 
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1139,7 +1138,8 @@ impl AppState {
         if recording {
             let bridge = self.bridge.as_mut().unwrap();
             let (w, h) = bridge.viewport_size();
-            let fps = self.playback.fps();
+            let (num, den) = self.playback.fps_rational();
+            let fps = f64::from(num) / f64::from(den.max(1));
 
             // NV12 readback for the encoder on every frame. This is the
             // only stitch render per frame - no separate display render.
@@ -4332,17 +4332,15 @@ fn main() -> anyhow::Result<()> {
         let Some(app) = app_weak.upgrade() else {
             return;
         };
-        if s.game_log.take().is_none() {
+        let Some(entry) = s.game_log.take() else {
             return;
-        }
+        };
+        let detail = undo_game_log(&s, &app, &entry);
+        log::info!("Game log {} removed: {detail}", entry.file);
         s.edit.dirty_since.set(Some(Instant::now()));
         sync_game_log_ui(&s, &app);
         app.set_game_log_note(slint::SharedString::new());
-        s.toasts.push(
-            Severity::Info,
-            "Game log removed",
-            "The cuts it made stay; remove them on the timeline if you don't want them.",
-        );
+        s.toasts.push(Severity::Info, "Game log removed", detail);
         crate::toast::sync_to_ui(&s.toasts, &app);
     });
 
@@ -5058,8 +5056,16 @@ fn main() -> anyhow::Result<()> {
                             job.file,
                             recordings.len()
                         );
-                        // Cuts made from a log imported before are replaced.
-                        let old_cuts = s.game_log.take().map(|g| g.cuts).unwrap_or_default();
+                        // Cuts made from a log imported before are replaced;
+                        // the same log again keeps the ones changed by hand.
+                        let old_cuts = match s.game_log.take() {
+                            Some(old) if old.log.created_ms == job.log.created_ms => old.cuts,
+                            Some(old) => {
+                                undo_game_log(&s, &app, &old);
+                                Vec::new()
+                            }
+                            None => Vec::new(),
+                        };
                         let padding = s.user_settings.game_log_padding.unwrap_or_default();
                         s.game_log = Some(game_log::GameLogEntry {
                             file: job.file,
@@ -5598,18 +5604,11 @@ fn apply_game_log(s: &mut AppState, app: &RecoApp) {
         app.set_export_end_secs((end as f32).clamp(start, clip));
     }
     let removed_secs: f64 = made.cuts.iter().map(|c| c.end - c.start).sum();
+    let kept;
     {
         let mut cuts = s.cuts.borrow_mut();
-        let old: Vec<(f32, f32)> = cuts.as_slice().to_vec();
-        for (i, c) in old.iter().enumerate().rev() {
-            let made_before = entry
-                .cuts
-                .iter()
-                .any(|g| (g.start as f32 - c.0).abs() < 0.05 && (g.end as f32 - c.1).abs() < 0.05);
-            if made_before {
-                cuts.remove(i);
-            }
-        }
+        cuts.remove_unchanged(&cut_ranges(&entry.cuts));
+        kept = cuts.len();
         for c in &made.cuts {
             cuts.add(c.start as f32, c.end as f32, clip, frame_secs(app));
         }
@@ -5629,6 +5628,12 @@ fn apply_game_log(s: &mut AppState, app: &RecoApp) {
     if made.start_secs.is_some() || made.end_secs.is_some() {
         detail.push_str("; start and end set from the game");
     }
+    if kept > 0 {
+        detail.push_str(&format!(
+            ". {kept} other cut(s) were already there and stay (the × next to 'Keep' under the \
+             timeline clears all cuts)"
+        ));
+    }
     if unsure > 0 {
         detail.push_str(&format!(
             ". {unsure} recording(s) had no sync tone: check the cuts there"
@@ -5646,6 +5651,38 @@ fn apply_game_log(s: &mut AppState, app: &RecoApp) {
     sync_game_log_ui(s, app);
     s.toasts.push(Severity::Info, "Game log applied", detail);
     crate::toast::sync_to_ui(&s.toasts, app);
+}
+
+/// A game log's cuts as the timeline's `(start, end)` ranges.
+fn cut_ranges(cuts: &[edit_file::CutEntry]) -> Vec<(f32, f32)> {
+    cuts.iter()
+        .map(|c| (c.start as f32, c.end as f32))
+        .collect()
+}
+
+/// Take back what a game log did to the timeline: its cuts, also those
+/// changed by hand since, and the start and end where they are still the
+/// log's. Returns what was done, for the user.
+fn undo_game_log(s: &AppState, app: &RecoApp, entry: &game_log::GameLogEntry) -> String {
+    let clip = app.get_clip_duration_secs();
+    let made = game_log::edit(&entry.log, &entry.recordings, &entry.padding);
+    let from_log = |set: Option<f64>, now: f32| {
+        set.is_some_and(|t| ((t as f32).clamp(0.0, clip) - now).abs() < 0.05)
+    };
+    if from_log(made.start_secs, app.get_export_start_secs()) {
+        app.set_export_start_secs(0.0);
+    }
+    if from_log(made.end_secs, app.get_export_end_secs()) {
+        app.set_export_end_secs(clip);
+    }
+    let mut cuts = s.cuts.borrow_mut();
+    let removed = cuts.remove_overlapping(&cut_ranges(&entry.cuts));
+    sync_cuts(app, &cuts);
+    let mut detail = format!("{removed} cut(s) removed with it");
+    if !cuts.is_empty() {
+        detail.push_str(&format!("; {} cut(s) that aren't from it stay", cuts.len()));
+    }
+    detail
 }
 
 /// Show the match's camera sync per recording in the Stitching section.
@@ -5988,11 +6025,7 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let end = if file.end_secs > 0.0 {
-        file.end_secs.min(clip_secs)
-    } else {
-        clip_secs
-    };
+    let end = file.trim_end(clip_secs);
     let start = file.start_secs.clamp(0.0, end);
     app.set_export_start_secs(start as f32);
     app.set_export_end_secs(end as f32);
@@ -6041,6 +6074,21 @@ fn apply_edit(s: &mut AppState, app: &RecoApp, file: &edit_file::EditFile, path:
         s.apply_recording_sync();
     }
     s.game_log = file.game_log.clone();
+    let log_off = match (s.game_log.as_mut(), s.left_input.as_ref()) {
+        (Some(entry), Some(left)) => game_log::fit_real_time(&mut entry.recordings, left),
+        _ => 0.0,
+    };
+    if log_off > 0.5 {
+        log::info!("Game log: placed up to {log_off:.1}s off before; recordings re-measured");
+        s.toasts.push(
+            Severity::Warn,
+            "Game log timing corrected",
+            format!(
+                "Its cuts were made up to {log_off:.0} s early late in the game. Use 'Redo cuts' \
+                 to place them again; cuts you changed by hand stay."
+            ),
+        );
+    }
     sync_game_log_ui(s, app);
     s.set_image_adjust(
         file.image

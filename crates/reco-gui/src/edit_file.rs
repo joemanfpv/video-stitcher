@@ -360,6 +360,18 @@ impl EditFile {
             && self.end_secs >= self.duration_secs
     }
 
+    /// Where the trim ends on a clip `clip_secs` long: an end at the
+    /// clip's end stays there when the same clip is now measured longer.
+    pub fn trim_end(&self, clip_secs: f64) -> f64 {
+        let whole = self.duration_secs > 0.0 && self.end_secs >= self.duration_secs - 0.05;
+        let same_clip = (self.duration_secs - clip_secs).abs() <= 0.005 * clip_secs;
+        if self.end_secs <= 0.0 || (whole && same_clip) {
+            clip_secs
+        } else {
+            self.end_secs.min(clip_secs)
+        }
+    }
+
     /// Check the file was made for these inputs. Returns a user-facing
     /// reason when it was not.
     /// How this file fits the loaded inputs (file names, clip length).
@@ -409,7 +421,10 @@ impl EditFile {
                 self.right.join(", ")
             ));
         }
-        if (self.duration_secs - duration_secs).abs() > DURATION_TOLERANCE_SECS {
+        // Clip lengths were once estimated from the declared frame rate,
+        // up to a few tenths of a percent short.
+        let tolerance = DURATION_TOLERANCE_SECS.max(0.005 * duration_secs);
+        if (self.duration_secs - duration_secs).abs() > tolerance {
             return Err(format!(
                 "it was saved for a {:.0} s clip, but this one is {:.0} s",
                 self.duration_secs, duration_secs
@@ -961,6 +976,21 @@ mod tests {
         f.start_secs = 0.0;
         f.end_secs = 100.0;
         assert!(f.is_untrimmed());
+    }
+
+    #[test]
+    fn edits_saved_with_the_old_clip_length_still_fit() {
+        // Saved when a 2726 s clip was estimated at 2718.3 s.
+        let mut saved = sample();
+        (saved.duration_secs, saved.end_secs) = (2718.3, 2718.3);
+        assert_eq!(saved.fit(&saved.left, &saved.right, 2726.0), Fit::Exact);
+        // An untouched end follows the clip; a set one stays.
+        assert_eq!(saved.trim_end(2726.0), 2726.0);
+        saved.end_secs = 2706.9;
+        assert_eq!(saved.trim_end(2726.0), 2706.9);
+        // A really different clip doesn't fit, nor move the end.
+        assert_ne!(saved.fit(&saved.left, &saved.right, 2800.0), Fit::Exact);
+        assert_eq!(saved.trim_end(1000.0), 1000.0);
     }
 
     #[test]
