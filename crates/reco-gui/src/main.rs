@@ -25,6 +25,7 @@ mod export_queue;
 mod export_worker;
 mod field_masks;
 mod game_log;
+mod mask_edit;
 mod playback;
 mod preview;
 mod profiles;
@@ -356,8 +357,6 @@ struct AppState {
     lens_preview_side: String,
     /// Lens correction amount for the preview (0.0 = raw, 1.0 = full).
     lens_correction_amount: f32,
-    /// Set by the ROI editor thread. Timer tick reloads calibration when true.
-    roi_reload_pending: Option<Arc<AtomicBool>>,
     /// Session reload offered in the reload dialog, awaiting an answer.
     pending_reload: Option<PendingReload>,
     /// Field masks for the loaded match, sorted by start time; saved in
@@ -395,9 +394,10 @@ struct AppState {
     /// The export panel was filled from the saved settings this session;
     /// later opens keep it as the user left it.
     export_panel_seeded: bool,
-    /// Clip time of the frame the ROI editor was opened on; the pasted
-    /// mask applies from there.
-    roi_edit_secs: Option<f64>,
+    /// The field mask being edited in the mask editor.
+    mask_editor: Option<MaskEditor>,
+    /// Frames for the mask editor, being decoded.
+    mask_frames_rx: Option<std::sync::mpsc::Receiver<MaskFrames>>,
     /// Index of the mask the preview overlay shows, to redraw it only
     /// when playback crosses a mask change.
     shown_mask: Option<usize>,
@@ -666,7 +666,6 @@ impl AppState {
             lens_preview_active: false,
             lens_preview_side: "left".into(),
             lens_correction_amount: 1.0,
-            roi_reload_pending: None,
             pending_reload: None,
             field_masks: Vec::new(),
             not_ball: Vec::new(),
@@ -681,7 +680,8 @@ impl AppState {
             cal_export_ok: false,
             profile_base: None,
             export_panel_seeded: false,
-            roi_edit_secs: None,
+            mask_editor: None,
+            mask_frames_rx: None,
             shown_mask: None,
             toasts: ToastManager::default(),
             telemetry: None,
@@ -1646,6 +1646,385 @@ fn effective_roi(
         .map(|roi| (None, roi))
 }
 
+/// A mask being edited in the mask editor (see [`mask_edit`]).
+struct MaskEditor {
+    /// Clip time it applies from: the frame it was opened on.
+    start_secs: f64,
+    /// The mask in effect when the editor opened, if any.
+    opened_with: Option<reco_core::calibration::FieldRoi>,
+    draft: mask_edit::MaskDraft,
+    /// Image width / height, left and right.
+    aspect: [f64; 2],
+    /// The outline points shown, left and right; updated row by row so
+    /// a point being dragged keeps its touch area.
+    points: [Rc<slint::VecModel<MaskPoint>>; 2],
+}
+
+/// The two cameras' frames for the mask editor, decoded off the UI
+/// thread: RGB and its size, or why it failed.
+type MaskFrames = [Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>, String>; 2];
+
+fn mask_camera(left: bool) -> reco_core::calibration::MarkCamera {
+    if left {
+        reco_core::calibration::MarkCamera::Left
+    } else {
+        reco_core::calibration::MarkCamera::Right
+    }
+}
+
+/// Decode one camera's frame as RGB for the mask editor.
+fn mask_frame(
+    located: Option<(PathBuf, u64)>,
+) -> Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>, String> {
+    let (video, idx) = located.ok_or("can't find the frame at the playhead")?;
+    let frames = reco_io::ffmpeg::calibration_io::extract_frames(&video, &[idx])
+        .map_err(|e| format!("{}: {e}", video.display()))?;
+    let yuv = frames
+        .first()
+        .ok_or_else(|| format!("no frame decoded from {}", video.display()))?;
+    let (w, h) = (yuv.width as usize, yuv.height as usize);
+    let uv_w = w / 2;
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(yuv.width, yuv.height);
+    let px = buf.make_mut_slice();
+    for row in 0..h {
+        for col in 0..w {
+            let yi = row * w + col;
+            let uvi = (row / 2) * uv_w + (col / 2);
+            let y = f32::from(yuv.y[yi]);
+            let u = f32::from(yuv.u[uvi]) - 128.0;
+            let v = f32::from(yuv.v[uvi]) - 128.0;
+            px[yi] = slint::Rgb8Pixel {
+                r: (y + 1.402 * v).clamp(0.0, 255.0) as u8,
+                g: (y - 0.344 * u - 0.714 * v).clamp(0.0, 255.0) as u8,
+                b: (y + 1.772 * u).clamp(0.0, 255.0) as u8,
+            };
+        }
+    }
+    Ok(buf)
+}
+
+/// The frames are decoded: open the editor on them.
+fn show_mask_editor(s: &mut AppState, app: &RecoApp, frames: MaskFrames) {
+    app.set_mask_loading(false);
+    if s.mask_editor.is_none() {
+        return;
+    }
+    let errors: Vec<&String> = frames.iter().filter_map(|f| f.as_ref().err()).collect();
+    if errors.len() == 2 {
+        log::warn!("Mask editor: no frames ({errors:?})");
+        s.mask_editor = None;
+        s.toasts.push(
+            Severity::Error,
+            "Can't open the mask editor",
+            format!(
+                "The frames at the playhead could not be read: {}",
+                errors[0]
+            ),
+        );
+        crate::toast::sync_to_ui(&s.toasts, app);
+        return;
+    }
+    for e in &errors {
+        log::warn!("Mask editor: {e}");
+    }
+    let [left, right] = frames;
+    let image = |f: Result<slint::SharedPixelBuffer<slint::Rgb8Pixel>, String>| match f {
+        Ok(buf) => {
+            let aspect = f64::from(buf.width()) / f64::from(buf.height().max(1));
+            (slint::Image::from_rgb8(buf), aspect)
+        }
+        Err(_) => (slint::Image::default(), 16.0 / 9.0),
+    };
+    let (li, la) = image(left);
+    let (ri, ra) = image(right);
+    let Some(ed) = s.mask_editor.as_mut() else {
+        return;
+    };
+    ed.aspect = [la, ra];
+    app.set_mask_left_image(li);
+    app.set_mask_right_image(ri);
+    app.set_mask_left_aspect(la as f32);
+    app.set_mask_right_aspect(ra as f32);
+    app.set_mask_left_points(ed.points[0].clone().into());
+    app.set_mask_right_points(ed.points[1].clone().into());
+    app.set_mask_hoop_mode(false);
+    app.set_mask_title(format!("Field mask from {}", format_clock(ed.start_secs)).into());
+    sync_mask_editor(ed, app);
+    app.set_mask_editor_open(true);
+}
+
+/// Show the mask being edited.
+fn sync_mask_editor(ed: &MaskEditor, app: &RecoApp) {
+    use slint::Model;
+    for (i, left) in [(0usize, true), (1, false)] {
+        let cam = mask_camera(left);
+        let pts: Vec<MaskPoint> = ed
+            .draft
+            .points(cam)
+            .iter()
+            .map(|p| MaskPoint {
+                x: p[0] as f32,
+                y: p[1] as f32,
+            })
+            .collect();
+        let model = &ed.points[i];
+        if model.row_count() == pts.len() {
+            for (r, p) in pts.into_iter().enumerate() {
+                if model.row_data(r) != Some(p.clone()) {
+                    model.set_row_data(r, p);
+                }
+            }
+        } else {
+            model.set_vec(pts);
+        }
+        let outline: slint::SharedString =
+            mask_edit::path_commands(ed.draft.points(cam), ed.aspect[i]).into();
+        let hoop = ed
+            .draft
+            .hoop(cam)
+            .map_or(MaskHoop::default(), |h| MaskHoop {
+                on: true,
+                x: h[0] as f32,
+                y: h[1] as f32,
+            });
+        if left {
+            app.set_mask_left_outline(outline);
+            app.set_mask_left_hoop(hoop);
+        } else {
+            app.set_mask_right_outline(outline);
+            app.set_mask_right_hoop(hoop);
+        }
+    }
+    app.set_mask_can_undo(ed.draft.can_undo());
+    app.set_mask_problem(ed.draft.problem().unwrap_or_default().into());
+}
+
+fn close_mask_editor(s: &mut AppState, app: &RecoApp) {
+    s.mask_editor = None;
+    s.mask_frames_rx = None;
+    app.set_mask_loading(false);
+    app.set_mask_editor_open(false);
+    app.set_mask_left_image(slint::Image::default());
+    app.set_mask_right_image(slint::Image::default());
+}
+
+/// Use `roi` as the match's field mask from `start` on.
+fn apply_field_mask(
+    s: &mut AppState,
+    app: &RecoApp,
+    roi: reco_core::calibration::FieldRoi,
+    start: f64,
+) {
+    let point_count = roi.left.len() + roi.right.len();
+    let goal_count = roi.goals.len();
+    let default = s.calibration.as_ref().and_then(|c| c.field_roi.clone());
+    // The first mask also becomes the calibration's default, for later
+    // matches with this rig (and the CLI without --field-masks).
+    if default.is_none()
+        && let Some(cal) = s.calibration.as_mut()
+    {
+        cal.field_roi = Some(roi.clone());
+        if let Err(e) = s.save_calibration() {
+            log::error!("Failed to save calibration with ROI: {e}");
+        }
+    }
+    let index = field_masks::set_mask(&mut s.field_masks, start, roi, default.as_ref());
+    let count = s.field_masks.len();
+    let start_secs = s.field_masks[index].start_secs;
+    log::info!(
+        "Field mask {} of {count} set from {start_secs:.2}s ({point_count} points, {goal_count} goals marked)",
+        index + 1
+    );
+    s.edit.dirty_since.set(Some(Instant::now()));
+    sync_field_masks(s, app);
+    let goals = match goal_count {
+        0 => "No hoops marked: the AI camera frames the court's far corners.".to_string(),
+        1 => "1 hoop marked.".to_string(),
+        n => format!("{n} hoops marked."),
+    };
+    let detail = if count > 1 {
+        format!(
+            "Applies from {} ({count} masks in this match). {goals} Saved with the match's cuts.",
+            format_clock(start_secs)
+        )
+    } else {
+        format!("{point_count} points. {goals} Saved with the match's cuts.")
+    };
+    s.toasts.push(Severity::Info, "Field mask set", detail);
+    crate::toast::sync_to_ui(&s.toasts, app);
+}
+
+/// The mask editor's callbacks.
+fn mask_editor_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_mask_edit_open(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        if s.mask_frames_rx.is_some() {
+            return;
+        }
+        let (Some(left), Some(right)) = (s.left_input.clone(), s.right_input.clone()) else {
+            s.toasts.push(
+                Severity::Error,
+                "Can't edit the mask",
+                "Load the left and right videos first.",
+            );
+            crate::toast::sync_to_ui(&s.toasts, &app);
+            return;
+        };
+        // The frame under the playhead, from the right file of a split
+        // recording and shifted by the sync, as the preview shows it.
+        let frame_index = s.playback.frame_index();
+        let secs = playhead_secs(&s);
+        let sync = recording_sync::plan(
+            s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0),
+            &s.recording_sync,
+        );
+        let opened_with = effective_roi(&s, secs).map(|(_, roi)| roi.clone());
+        s.mask_editor = Some(MaskEditor {
+            start_secs: secs,
+            draft: mask_edit::MaskDraft::new(opened_with.clone().unwrap_or_default()),
+            opened_with,
+            aspect: [16.0 / 9.0; 2],
+            points: [
+                Rc::new(slint::VecModel::default()),
+                Rc::new(slint::VecModel::default()),
+            ],
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.mask_frames_rx = Some(rx);
+        app.set_mask_loading(true);
+        log::info!("Mask editor: opening at {secs:.2}s (frame {frame_index})");
+        std::thread::spawn(move || {
+            let frames_in = |p: &Path| {
+                reco_io::ffmpeg::calibration_io::probe_video(p)
+                    .ok()
+                    .map(|v| v.total_frames)
+            };
+            let frame = |input: &reco_io::stitch_job::InputPath, left: bool| {
+                mask_frame(field_masks::locate_frame(
+                    input,
+                    field_masks::camera_frame(frame_index, &sync, left),
+                    frames_in,
+                ))
+            };
+            let _ = tx.send([frame(&left, true), frame(&right, false)]);
+        });
+    });
+
+    // Every edit: change the draft, then show it.
+    let edit = {
+        let app_weak = app.as_weak();
+        let state_ref = Rc::clone(state);
+        move |f: &dyn Fn(&mut MaskEditor, &RecoApp)| {
+            let (Some(app), Ok(mut s)) = (app_weak.upgrade(), state_ref.try_borrow_mut()) else {
+                return;
+            };
+            if let Some(ed) = s.mask_editor.as_mut() {
+                f(ed, &app);
+                sync_mask_editor(ed, &app);
+            }
+        }
+    };
+    let index = |i: i32| usize::try_from(i).unwrap_or(usize::MAX);
+    app.on_mask_add({
+        let edit = edit.clone();
+        move |left, x, y| {
+            edit(&|ed, app| {
+                let (cam, x, y) = (mask_camera(left), f64::from(x), f64::from(y));
+                if app.get_mask_hoop_mode() {
+                    ed.draft.checkpoint();
+                    ed.draft.set_hoop(cam, x, y);
+                } else {
+                    let aspect = ed.aspect[usize::from(!left)];
+                    ed.draft.add_point(cam, x, y, aspect);
+                }
+            })
+        }
+    });
+    app.on_mask_begin({
+        let edit = edit.clone();
+        move || edit(&|ed, _| ed.draft.checkpoint())
+    });
+    app.on_mask_move_point({
+        let edit = edit.clone();
+        move |left, i, x, y| {
+            edit(&|ed, _| {
+                ed.draft
+                    .move_point(mask_camera(left), index(i), f64::from(x), f64::from(y));
+            })
+        }
+    });
+    app.on_mask_remove_point({
+        let edit = edit.clone();
+        move |left, i| {
+            edit(&|ed, _| {
+                ed.draft.remove_point(mask_camera(left), index(i));
+            })
+        }
+    });
+    app.on_mask_move_hoop({
+        let edit = edit.clone();
+        move |left, x, y| {
+            edit(&|ed, _| {
+                ed.draft
+                    .set_hoop(mask_camera(left), f64::from(x), f64::from(y))
+            })
+        }
+    });
+    app.on_mask_remove_hoop({
+        let edit = edit.clone();
+        move |left| {
+            edit(&|ed, _| {
+                ed.draft.remove_hoop(mask_camera(left));
+            })
+        }
+    });
+    app.on_mask_clear({
+        let edit = edit.clone();
+        move |left| edit(&|ed, _| ed.draft.clear_outline(mask_camera(left)))
+    });
+    app.on_mask_undo(move || {
+        edit(&|ed, _| {
+            ed.draft.undo();
+        })
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_mask_save(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let Some(ed) = s.mask_editor.take() else {
+            return;
+        };
+        if ed.draft.problem().is_some() {
+            s.mask_editor = Some(ed);
+            return;
+        }
+        close_mask_editor(&mut s, &app);
+        // Unchanged: no new mask (it would also make the AI run again).
+        if ed.opened_with.as_ref() == Some(&ed.draft.roi) {
+            log::info!("Mask editor: saved without changes");
+            return;
+        }
+        apply_field_mask(&mut s, &app, ed.draft.roi, ed.start_secs);
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_mask_cancel(move || {
+        if let Some(app) = app_weak.upgrade() {
+            close_mask_editor(&mut state_ref.borrow_mut(), &app);
+        }
+    });
+}
+
 /// Push the mask list to the timeline markers and the ROI panel.
 fn sync_field_masks(state: &mut AppState, app: &RecoApp) {
     let times: Vec<f32> = state
@@ -2489,307 +2868,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_launch_roi_editor(move || {
-        let paths = {
-            let s = state_ref.borrow();
-            match (
-                s.left_path.clone(),
-                s.right_path.clone(),
-                s.calibration_path.clone(),
-            ) {
-                (Some(l), Some(r), Some(c)) => Some((l, r, c)),
-                _ => None,
-            }
-        };
-        let Some((_, _, cal_path)) = paths else {
-            let mut s = state_ref.borrow_mut();
-            if let Some(app) = app_weak.upgrade() {
-                s.toasts.push(
-                    crate::toast::Severity::Error,
-                    "Cannot set ROI",
-                    "Need left video, right video, and calibration loaded.",
-                );
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-            return;
-        };
-
-        // Use $HOME/.cache/reco instead of /tmp because snap-packaged
-        // browsers (Firefox) can't access /tmp due to sandboxing.
-        let cache_base = std::env::var("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".cache")))
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let tmp_dir = cache_base.join("reco").join("roi");
-        if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-            log::error!("Failed to create ROI temp dir {}: {e}", tmp_dir.display());
-            let mut s = state_ref.borrow_mut();
-            if let Some(app) = app_weak.upgrade() {
-                s.toasts.push(
-                    crate::toast::Severity::Error,
-                    "ROI editor",
-                    format!("Cannot create temp dir: {e}"),
-                );
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-            return;
-        }
-        let left_png = tmp_dir.join("left.png");
-        let right_png = tmp_dir.join("right.png");
-
-        // The frame under the playhead, from the right file of a split
-        // recording and shifted by the sync offset, as the preview shows it.
-        let (frame_secs, left_frame, right_frame, mask_json) = {
-            let mut s = state_ref.borrow_mut();
-            let frame_index = s.playback.frame_index();
-            let secs = playhead_secs(&s);
-            let sync = recording_sync::plan(
-                s.calibration.as_ref().map(|c| c.sync_offset).unwrap_or(0),
-                &s.recording_sync,
-            );
-            let frames_in = |p: &std::path::Path| {
-                reco_io::ffmpeg::calibration_io::probe_video(p)
-                    .ok()
-                    .map(|v| v.total_frames)
-            };
-            let locate = |input: Option<&reco_io::stitch_job::InputPath>, left: bool| {
-                input.and_then(|i| {
-                    field_masks::locate_frame(
-                        i,
-                        field_masks::camera_frame(frame_index, &sync, left),
-                        frames_in,
-                    )
-                })
-            };
-            let left_frame = locate(s.left_input.as_ref(), true);
-            let right_frame = locate(s.right_input.as_ref(), false);
-            // Pre-fill the editor with the mask in effect at this frame.
-            let mask_json = serde_json::json!({
-                "field_roi": effective_roi(&s, secs).map(|(_, roi)| roi.clone())
-            })
-            .to_string();
-            s.roi_edit_secs = Some(secs);
-            (secs, left_frame, right_frame, mask_json)
-        };
-        let extract_frame = |located: Option<(PathBuf, u64)>, out: &std::path::Path| {
-            let Some((video, idx)) = located else {
-                log::warn!("ROI editor: could not locate the playhead frame");
-                return;
-            };
-            log::info!(
-                "ROI editor: frame {idx} of {} for the mask at {frame_secs:.2}s",
-                video.display()
-            );
-            let video = video.as_path();
-            match reco_io::ffmpeg::calibration_io::extract_frames(video, &[idx]) {
-                Ok(frames) if !frames.is_empty() => {
-                    let yuv = &frames[0];
-                    let w = yuv.width as usize;
-                    let h = yuv.height as usize;
-                    let uv_w = w / 2;
-                    let mut rgb = vec![0u8; w * h * 3];
-                    for row in 0..h {
-                        for col in 0..w {
-                            let yi = row * w + col;
-                            let uvi = (row / 2) * uv_w + (col / 2);
-                            let y = yuv.y[yi] as f32;
-                            let u = yuv.u[uvi] as f32;
-                            let v = yuv.v[uvi] as f32;
-                            let r = y + 1.402 * (v - 128.0);
-                            let g = y - 0.344 * (u - 128.0) - 0.714 * (v - 128.0);
-                            let b = y + 1.772 * (u - 128.0);
-                            let pi = yi * 3;
-                            rgb[pi] = r.clamp(0.0, 255.0) as u8;
-                            rgb[pi + 1] = g.clamp(0.0, 255.0) as u8;
-                            rgb[pi + 2] = b.clamp(0.0, 255.0) as u8;
-                        }
-                    }
-                    if let Err(e) =
-                        image::save_buffer(out, &rgb, w as u32, h as u32, image::ColorType::Rgb8)
-                    {
-                        log::warn!("Failed to save ROI frame {}: {e}", out.display());
-                    }
-                }
-                Ok(_) => log::warn!("No frame decoded from {}", video.display()),
-                Err(e) => log::error!("Frame extraction failed for {}: {e}", video.display()),
-            }
-        };
-        extract_frame(left_frame, &left_png);
-        extract_frame(right_frame, &right_png);
-        log::info!(
-            "ROI frame extraction: left={} right={}",
-            left_png.exists(),
-            right_png.exists()
-        );
-
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD;
-
-        let left_data = std::fs::read(&left_png)
-            .ok()
-            .map(|bytes| format!("data:image/png;base64,{}", b64.encode(&bytes)))
-            .unwrap_or_default();
-        let right_data = std::fs::read(&right_png)
-            .ok()
-            .map(|bytes| format!("data:image/png;base64,{}", b64.encode(&bytes)))
-            .unwrap_or_default();
-
-        let frame_time = format_clock(frame_secs);
-
-        // Template is embedded at compile time so deployed binaries work
-        // without needing the source tree.
-        let template = include_str!("../../../resources/roi_editor.html");
-        let html = template
-            .replace("'{{LEFT_IMAGE_DATA}}'", &format!("'{left_data}'"))
-            .replace("'{{RIGHT_IMAGE_DATA}}'", &format!("'{right_data}'"))
-            .replace("{{CAL_JSON}}", &mask_json)
-            .replace("{{FRAME_TIME}}", &frame_time)
-            .replace("'{{CAL_PATH}}'", &format!("'{}'", cal_path.display()));
-
-        let out_html = tmp_dir.join("roi_editor.html");
-        if let Err(e) = std::fs::write(&out_html, &html) {
-            log::error!("Failed to write ROI editor HTML: {e}");
-            let mut s = state_ref.borrow_mut();
-            if let Some(app) = app_weak.upgrade() {
-                s.toasts.push(
-                    crate::toast::Severity::Error,
-                    "ROI editor",
-                    format!("Cannot write temp file: {e}"),
-                );
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-            return;
-        }
-        log::info!(
-            "ROI editor: wrote {} bytes to {}, opening in browser",
-            html.len(),
-            out_html.display()
-        );
-
-        let open_result = open::that(out_html.as_os_str());
-        if let Err(e) = open_result {
-            log::error!("Failed to open ROI editor: {e}");
-            let mut s = state_ref.borrow_mut();
-            if let Some(app) = app_weak.upgrade() {
-                s.toasts.push(
-                    crate::toast::Severity::Error,
-                    "Cannot open browser",
-                    e.to_string(),
-                );
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-        } else {
-            let mut s = state_ref.borrow_mut();
-            if let Some(app) = app_weak.upgrade() {
-                s.toasts.push(
-                    crate::toast::Severity::Info,
-                    "ROI editor opened in browser",
-                    format!(
-                        "Draw the field as seen at {frame_time}, click Save ROI, then come back \
-                         here and click Paste ROI. The mask applies from {frame_time}."
-                    ),
-                );
-                crate::toast::sync_to_ui(&s.toasts, &app);
-            }
-        }
-    });
-
-    let app_weak = app.as_weak();
-    let state_ref = Rc::clone(&state);
-    app.on_paste_roi(move || {
-        let mut s = state_ref.borrow_mut();
-        // Try manual JSON input first, then clipboard
-        let manual = app_weak
-            .upgrade()
-            .map(|a| {
-                let t = a.get_roi_manual_json().to_string();
-                a.set_roi_manual_json("".into());
-                t
-            })
-            .unwrap_or_default();
-        let clipboard_text = if !manual.trim().is_empty() {
-            manual
-        } else {
-            match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                Ok(t) => t,
-                Err(e) => {
-                    log::warn!("Clipboard read failed: {e}");
-                    if let Some(app) = app_weak.upgrade() {
-                        s.toasts.push(
-                            crate::toast::Severity::Error,
-                            "Paste ROI",
-                            "Could not read clipboard. Paste JSON in the text field instead.",
-                        );
-                        crate::toast::sync_to_ui(&s.toasts, &app);
-                    }
-                    return;
-                }
-            }
-        };
-
-        let roi: reco_core::calibration::FieldRoi = match serde_json::from_str(&clipboard_text) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("Clipboard is not valid ROI JSON: {e}");
-                if let Some(app) = app_weak.upgrade() {
-                    s.toasts.push(
-                        crate::toast::Severity::Error,
-                        "Paste ROI",
-                        "Clipboard doesn't contain valid ROI JSON. Save ROI in the browser editor first.",
-                    );
-                    crate::toast::sync_to_ui(&s.toasts, &app);
-                }
-                return;
-            }
-        };
-
-        let point_count = roi.left.len() + roi.right.len();
-        let goal_count = roi.goals.len();
-        // The mask applies from the frame the editor was opened on (or
-        // the playhead, for JSON pasted without the editor).
-        let start = s.roi_edit_secs.take().unwrap_or_else(|| playhead_secs(&s));
-        let default = s.calibration.as_ref().and_then(|c| c.field_roi.clone());
-        // The first mask also becomes the calibration's default, for
-        // later matches with this rig (and the CLI without --field-masks).
-        if default.is_none()
-            && let Some(cal) = s.calibration.as_mut()
-        {
-            cal.field_roi = Some(roi.clone());
-            if let Err(e) = s.save_calibration() {
-                log::error!("Failed to save calibration with ROI: {e}");
-            }
-        }
-        let index = field_masks::set_mask(&mut s.field_masks, start, roi, default.as_ref());
-        let count = s.field_masks.len();
-        let start_secs = s.field_masks[index].start_secs;
-        log::info!(
-            "Field mask {} of {count} set from {start_secs:.2}s ({point_count} points, {goal_count} goals marked)",
-            index + 1
-        );
-        s.edit.dirty_since.set(Some(Instant::now()));
-
-        if let Some(app) = app_weak.upgrade() {
-            sync_field_masks(&mut s, &app);
-            let goals = match goal_count {
-                0 => "No goals marked: the AI camera frames the field's far corners.".to_string(),
-                1 => "1 goal or hoop marked.".to_string(),
-                n => format!("{n} goals or hoops marked."),
-            };
-            let detail = if count > 1 {
-                format!(
-                    "Applies from {} ({count} masks in this match). {goals} Saved with the match's cuts.",
-                    format_clock(start_secs)
-                )
-            } else {
-                format!("{point_count} points. {goals} Saved with the match's cuts.")
-            };
-            s.toasts
-                .push(crate::toast::Severity::Info, "Field mask set", detail);
-            crate::toast::sync_to_ui(&s.toasts, &app);
-        }
-    });
+    mask_editor_callbacks(&app, &state);
 
     let app_weak = app.as_weak();
     let state_ref = Rc::clone(&state);
@@ -5037,6 +5116,14 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
+            // Mask editor frames decoded?
+            if let Some(frames) = s.mask_frames_rx.as_ref().and_then(|rx| rx.try_recv().ok())
+                && let Some(app) = app_weak.upgrade()
+            {
+                s.mask_frames_rx = None;
+                show_mask_editor(&mut s, &app, frames);
+            }
+
             // Game log: tone search finished?
             let finished = s
                 .game_log_job
@@ -5291,34 +5378,6 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            // Check if ROI editor finished and reload calibration.
-            if let Some(ref flag) = s.roi_reload_pending
-                && flag.load(Ordering::Relaxed)
-            {
-                s.roi_reload_pending = None;
-                if let Some(cal_path) = s.calibration_path.as_ref()
-                    && let Ok(cal) = MatchCalibration::from_file(cal_path)
-                {
-                    let has_roi = cal
-                        .field_roi
-                        .as_ref()
-                        .is_some_and(|r| !r.left.is_empty() || !r.right.is_empty());
-                    s.calibration = Some(cal);
-                    if let Some(app) = app_weak.upgrade() {
-                        sync_field_masks(&mut s, &app);
-                        s.toasts.push(
-                            Severity::Info,
-                            "Field ROI updated",
-                            if has_roi {
-                                "ROI loaded from calibration"
-                            } else {
-                                "No ROI points saved"
-                            },
-                        );
-                        crate::toast::sync_to_ui(&s.toasts, &app);
-                    }
-                }
-            }
 
             // Re-plan an open camera review when its settings change.
             #[cfg(feature = "autocam")]

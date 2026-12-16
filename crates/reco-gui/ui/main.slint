@@ -3,6 +3,7 @@
 
 import { Button, VerticalBox, HorizontalBox, Slider, ProgressIndicator, LineEdit, ComboBox, CheckBox, ScrollView, TabWidget, Palette, StyleMetrics } from "std-widgets.slint";
 import { Timeline, CutRange, MomentSpan } from "timeline.slint";
+import { MaskCanvas, MaskPoint, MaskHoop } from "mask_editor.slint";
 
 /// Square step button for `NumericSlider`: steps once on press, then
 /// repeats while held (after a short delay). A tooltip says how far one
@@ -1124,9 +1125,36 @@ export component RecoApp inherits Window {
     callback remove-field-mask(int);
     in-out property <[float]> roi-points-x: [];
     in-out property <[float]> roi-points-y: [];
-    callback launch-roi-editor();
-    callback paste-roi();
-    in-out property <string> roi-manual-json: "";
+    // Field mask editor (see mask_editor.slint): the frames of both
+    // cameras at the playhead with the mask in effect there.
+    in-out property <bool> mask-editor-open: false;
+    in-out property <bool> mask-loading: false;
+    in-out property <string> mask-title: "";
+    in-out property <bool> mask-hoop-mode: false;
+    in-out property <bool> mask-can-undo: false;
+    in-out property <string> mask-problem: "";
+    in-out property <image> mask-left-image;
+    in-out property <image> mask-right-image;
+    in-out property <float> mask-left-aspect: 16 / 9;
+    in-out property <float> mask-right-aspect: 16 / 9;
+    in-out property <[MaskPoint]> mask-left-points: [];
+    in-out property <[MaskPoint]> mask-right-points: [];
+    in-out property <string> mask-left-outline: "";
+    in-out property <string> mask-right-outline: "";
+    in-out property <MaskHoop> mask-left-hoop;
+    in-out property <MaskHoop> mask-right-hoop;
+    callback mask-edit-open();
+    // `left`: the left camera's image.
+    callback mask-add(bool, float, float);
+    callback mask-begin();
+    callback mask-move-point(bool, int, float, float);
+    callback mask-remove-point(bool, int);
+    callback mask-move-hoop(bool, float, float);
+    callback mask-remove-hoop(bool);
+    callback mask-clear(bool);
+    callback mask-undo();
+    callback mask-save();
+    callback mask-cancel();
 
     // Camera view state (kept in sync with Rust AppState).
     in-out property <float> yaw: 0.0;      // radians
@@ -2576,30 +2604,15 @@ export component RecoApp inherits Window {
                                     horizontal-stretch: 1;
                                 }
                                 InfoTip {
-                                    text: "Move to a frame where the camera is in place, then click Set mask. The mask applies from that time on; set another later (e.g. after half-time) if the camera moved. Blue flags on the timeline mark each one: click to jump there, right-click to remove. Players count when their feet are inside the mask; a ball already being tracked can be followed a little way outside it.";
+                                    text: "Move to a frame where the camera is in place, then click Edit mask. It opens the mask in effect there (or an empty one) on both cameras' frames; saving applies it from that time on. Set another later (e.g. after half-time) if the camera moved. Blue flags on the timeline mark each one: click to jump there, right-click to remove. Players count when their feet are inside the mask; a ball already being tracked can be followed a little way outside it.";
                                     y: (parent.height - self.height) / 2;
                                 }
                             }
 
-                            HorizontalLayout {
-                                spacing: 4px;
-                                Button {
-                                    text: "Set mask at " + root.current-time-text + "...";
-                                    horizontal-stretch: 1;
-                                    clicked => { root.launch-roi-editor(); }
-                                }
-                                Button {
-                                    text: "Paste ROI";
-                                    clicked => { root.paste-roi(); }
-                                }
-                            }
-
-                            LineEdit {
-                                placeholder-text: "Or paste ROI JSON here...";
-                                accepted(text) => {
-                                    root.roi-manual-json = text;
-                                    root.paste-roi();
-                                }
+                            Button {
+                                text: root.mask-loading ? "Opening..." : "Edit mask at " + root.current-time-text + "...";
+                                enabled: !root.mask-loading;
+                                clicked => { root.mask-edit-open(); }
                             }
                         }
 
@@ -3721,6 +3734,110 @@ export component RecoApp inherits Window {
             }
         }
         }  // close VerticalBox
+
+        // ── Field mask editor (modal) ──
+        if root.mask-editor-open: Rectangle {
+            background: #141414;
+            TouchArea {}
+            mask-keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(e) => {
+                    if (e.modifiers.control && (e.text == "z" || e.text == "Z")) {
+                        root.mask-undo();
+                        return accept;
+                    }
+                    if (e.text == Key.Escape) {
+                        root.mask-cancel();
+                        return accept;
+                    }
+                    return reject;
+                }
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: root.mask-title;
+                            color: #fff;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "Outline";
+                            checkable: true;
+                            checked: !root.mask-hoop-mode;
+                            clicked => { root.mask-hoop-mode = false; mask-keys.focus(); }
+                        }
+                        Button {
+                            text: "Place hoops";
+                            checkable: true;
+                            checked: root.mask-hoop-mode;
+                            clicked => { root.mask-hoop-mode = true; mask-keys.focus(); }
+                        }
+                        Rectangle { width: 12px; }
+                        Button {
+                            text: "Undo";
+                            enabled: root.mask-can-undo;
+                            clicked => { root.mask-undo(); mask-keys.focus(); }
+                        }
+                        Button {
+                            text: "Cancel";
+                            clicked => { root.mask-cancel(); }
+                        }
+                        Button {
+                            text: "Save mask";
+                            primary: true;
+                            enabled: root.mask-problem == "";
+                            clicked => { root.mask-save(); }
+                        }
+                    }
+                    Text {
+                        text: root.mask-problem != "" ? root.mask-problem
+                            : root.mask-hoop-mode
+                                ? "Click the hoop (basket) in each camera's image; drag it to move, right-click to remove. The AI camera frames the hoops, and follows the ball around them when that is on."
+                                : "Drag a point to move it. Click on the outline to add a point there, or away from it to add one after the last. Right-click a point to remove it. Ctrl+Z undoes, Esc cancels.";
+                        color: root.mask-problem != "" ? #e6c36a : #aaa;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        vertical-stretch: 1;
+                        for cam[ci] in [true, false]: VerticalLayout {
+                            spacing: 4px;
+                            horizontal-stretch: 1;
+                            MaskCanvas {
+                                vertical-stretch: 1;
+                                label: cam ? "Left camera" : "Right camera";
+                                picture: cam ? root.mask-left-image : root.mask-right-image;
+                                aspect: cam ? root.mask-left-aspect : root.mask-right-aspect;
+                                points: cam ? root.mask-left-points : root.mask-right-points;
+                                outline: cam ? root.mask-left-outline : root.mask-right-outline;
+                                hoop: cam ? root.mask-left-hoop : root.mask-right-hoop;
+                                hoop-mode: root.mask-hoop-mode;
+                                add(x, y) => { root.mask-add(cam, x, y); mask-keys.focus(); }
+                                begin => { root.mask-begin(); mask-keys.focus(); }
+                                move-point(i, x, y) => { root.mask-move-point(cam, i, x, y); }
+                                remove-point(i) => { root.mask-remove-point(cam, i); }
+                                move-hoop(x, y) => { root.mask-move-hoop(cam, x, y); }
+                                remove-hoop => { root.mask-remove-hoop(cam); }
+                            }
+                            HorizontalLayout {
+                                Rectangle { horizontal-stretch: 1; }
+                                Button {
+                                    text: "Clear outline";
+                                    enabled: (cam ? root.mask-left-points.length : root.mask-right-points.length) > 0;
+                                    clicked => { root.mask-clear(cam); mask-keys.focus(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // ── Edit scores dialog (modal) ──
         if root.sb-editor-open: Rectangle {

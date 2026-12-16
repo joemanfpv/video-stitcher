@@ -1,0 +1,165 @@
+// Field mask editor: one camera's frame with the court outline and the
+// hoop mark drawn over it. Points and the hoop are dragged to move them;
+// a click adds a point (into the outline's edge when it is near one) or,
+// in hoop mode, places the hoop; right-click removes a point or the hoop.
+// Rust keeps the mask (see src/mask_edit.rs) and sends it back here.
+
+/// A point on the image, `0..1` from the left / top edge.
+export struct MaskPoint {
+    x: float,
+    y: float,
+}
+
+/// The hoop mark on one camera's image.
+export struct MaskHoop {
+    on: bool,
+    x: float,
+    y: float,
+}
+
+export component MaskCanvas inherits Rectangle {
+    in property <image> picture;
+    // Image width / height.
+    in property <float> aspect: 16 / 9;
+    in property <[MaskPoint]> points;
+    // The outline in a 1000 * aspect by 1000 box.
+    in property <string> outline;
+    in property <MaskHoop> hoop;
+    in property <bool> hoop-mode;
+    in property <string> label;
+    callback add(float, float);
+    // A point or the hoop is about to be dragged.
+    callback begin();
+    callback move-point(int, float, float);
+    callback remove-point(int);
+    callback move-hoop(float, float);
+    callback remove-hoop();
+
+    background: #0c0c0c;
+    clip: true;
+
+    pic := Rectangle {
+        property <length> w: min(root.width, root.height * root.aspect);
+        width: self.w;
+        height: self.w / root.aspect;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.picture;
+            image-fit: fill;
+        }
+        TouchArea {
+            mouse-cursor: root.hoop-mode ? MouseCursor.pointer : MouseCursor.crosshair;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.add(self.mouse-x / self.width, self.mouse-y / self.height);
+                }
+            }
+        }
+        if root.outline != "": Path {
+            width: 100%;
+            height: 100%;
+            viewbox-width: 1000 * root.aspect;
+            viewbox-height: 1000;
+            commands: root.outline;
+            fill: #3cff3c1c;
+            stroke: #3cff3c;
+            stroke-width: 2px;
+        }
+
+        for p[i] in root.points: Rectangle {
+            x: p.x * pic.width - 8px;
+            y: p.y * pic.height - 8px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: pt.pressed || pt.has-hover ? #ffffff : #3cff3c;
+            border-width: 2px;
+            border-color: #000000;
+            pt := TouchArea {
+                mouse-cursor: move;
+                pointer-event(e) => {
+                    if (e.kind != PointerEventKind.down) { return; }
+                    if (e.button == PointerEventButton.right) {
+                        root.remove-point(i);
+                    } else if (e.button == PointerEventButton.left) {
+                        root.begin();
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.move-point(i,
+                            (parent.x + 8px + self.mouse-x - self.pressed-x) / pic.width,
+                            (parent.y + 8px + self.mouse-y - self.pressed-y) / pic.height);
+                    }
+                }
+            }
+            Text {
+                x: 18px;
+                y: -12px;
+                text: i + 1;
+                color: #ffffff;
+                font-size: 11px;
+            }
+        }
+
+        if root.hoop.on: Rectangle {
+            x: root.hoop.x * pic.width - 14px;
+            y: root.hoop.y * pic.height - 14px;
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            border-width: 3px;
+            border-color: hp.pressed || hp.has-hover ? #ffd27a : #ffa500;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: #ffa500;
+            }
+            hp := TouchArea {
+                mouse-cursor: move;
+                pointer-event(e) => {
+                    if (e.kind != PointerEventKind.down) { return; }
+                    if (e.button == PointerEventButton.right) {
+                        root.remove-hoop();
+                    } else if (e.button == PointerEventButton.left) {
+                        root.begin();
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.move-hoop(
+                            (parent.x + 14px + self.mouse-x - self.pressed-x) / pic.width,
+                            (parent.y + 14px + self.mouse-y - self.pressed-y) / pic.height);
+                    }
+                }
+            }
+            Text {
+                x: 30px;
+                y: -14px;
+                text: "Hoop";
+                color: #ffa500;
+                font-size: 12px;
+                font-weight: 700;
+            }
+        }
+    }
+
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: lbl.preferred-width + 12px;
+        height: lbl.preferred-height + 6px;
+        background: #000000a0;
+        border-radius: 4px;
+        lbl := Text {
+            text: root.label;
+            color: #dddddd;
+            font-size: 12px;
+        }
+    }
+}
