@@ -57,7 +57,6 @@ pub fn run_calibrate(
         fps: right_probe.fps,
         total_frames: right_probe.total_frames,
     };
-    let fps = left_info.fps;
 
     let config = CalibrationConfig {
         num_frames,
@@ -99,42 +98,15 @@ pub fn run_calibrate(
         eprintln!("  right: {}x{}", rp.width, rp.height);
     }
 
-    // Step 2: Sync - priority: IMU > audio > manual
-    if !no_auto_imu {
-        eprintln!("Extracting IMU telemetry...");
-        match pipeline.imu_sync() {
-            Ok(Some(frames)) => {
-                eprintln!("  IMU sync: {frames} frames @ {fps:.1}fps");
-            }
-            Ok(None) => {
-                eprintln!("  IMU telemetry available but sync failed, trying audio...");
-                try_audio_sync(&mut pipeline, left, right, fps, auto_sync, sync_offset)?;
-            }
-            Err(e) => {
-                eprintln!("  IMU extraction failed: {e}");
-                try_audio_sync(&mut pipeline, left, right, fps, auto_sync, sync_offset)?;
-            }
-        }
-    } else {
-        try_audio_sync(&mut pipeline, left, right, fps, auto_sync, sync_offset)?;
-    }
-
-    // Step 3: Frame indices (sync already applied by pipeline)
-    let (left_indices, right_indices) = pipeline.frame_indices();
-    log::info!(
-        "extracting {} frames (fps: {fps:.1}, sync_offset: {})",
-        left_indices.len(),
-        pipeline.sync_offset(),
-    );
-
-    // Step 4: Extract frames
-    eprintln!("Extracting frames from left video...");
-    let left_frames = calibration_io::extract_frames(Path::new(left), &left_indices)?;
-    eprintln!("Extracting frames from right video...");
-    let right_frames = calibration_io::extract_frames(Path::new(right), &right_indices)?;
-
-    let pair_count = left_frames.len().min(right_frames.len());
-    anyhow::ensure!(pair_count > 0, "no frames could be extracted from videos");
+    // Steps 2-4: sync, then extract the synchronized frame pairs.
+    let (left_frames, right_frames) = synced_frames(
+        &mut pipeline,
+        left,
+        right,
+        no_auto_imu,
+        auto_sync,
+        sync_offset,
+    )?;
 
     // Init GPU
     let gpu = GpuContext::new_blocking().map_err(|e| anyhow::anyhow!("GPU init failed: {e}"))?;
@@ -178,6 +150,154 @@ pub fn run_calibrate(
     }
 
     Ok(())
+}
+
+/// Run `reco calibrate --method direct`: sync, sample frame pairs, and fit
+/// a shared-viewpoint rig with upstream Reco's direct calibrator
+/// ([`reco_calibrate::direct`]). No lens profiles are needed.
+///
+/// A fit the held-out checks don't confirm is saved only with
+/// `accept_unconfirmed`. Rig tilt and roll are left at what the calibrator
+/// derived (0 without leveling data) and are reported so they can be set.
+#[allow(clippy::too_many_arguments)]
+pub fn run_calibrate_direct(
+    left: &str,
+    right: &str,
+    num_frames: usize,
+    no_auto_imu: bool,
+    auto_sync: bool,
+    sync_offset: i64,
+    skip_start: f64,
+    skip_end: f64,
+    accept_unconfirmed: bool,
+    output: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (2..=16).contains(&num_frames),
+        "--frames must be 2-16 for the direct method (one pair fits, the rest check), got {num_frames}"
+    );
+    reco_io::init();
+    let video_info = |path: &str| -> anyhow::Result<VideoInfo> {
+        let p = calibration_io::probe_video(Path::new(path))?;
+        Ok(VideoInfo {
+            path: path.into(),
+            width: p.width,
+            height: p.height,
+            fps: p.fps,
+            total_frames: p.total_frames,
+        })
+    };
+    let config = CalibrationConfig {
+        num_frames,
+        skip_start_secs: skip_start,
+        skip_end_secs: skip_end,
+        ..Default::default()
+    };
+    let mut pipeline = CalibrationPipeline::new(video_info(left)?, video_info(right)?, config);
+    let (left_frames, right_frames) = synced_frames(
+        &mut pipeline,
+        left,
+        right,
+        no_auto_imu,
+        auto_sync,
+        sync_offset,
+    )?;
+    let frame_pairs: Vec<(YuvFrame, YuvFrame)> =
+        left_frames.into_iter().zip(right_frames).collect();
+
+    eprintln!(
+        "Calibrating (direct) with {} frame pairs...",
+        frame_pairs.len()
+    );
+    let started = std::time::Instant::now();
+    let interrupted = std::sync::atomic::AtomicBool::new(false);
+    let result = reco_calibrate::direct::calibrate_direct(&frame_pairs, &interrupted)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let elapsed = started.elapsed().as_secs_f64();
+
+    let mut calibration = result.calibration;
+    calibration.sync_offset = pipeline.sync_offset();
+
+    eprintln!(
+        "Fit in {elapsed:.1}s on {} pair(s); checks on the others:",
+        result.frames_used
+    );
+    for (i, c) in result.checks.iter().enumerate() {
+        let px = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.2}"));
+        eprintln!(
+            "  check {}: {} matches, median {} px, p95 {} px",
+            i + 1,
+            c.matches,
+            px(c.median_pixels),
+            px(c.p95_pixels)
+        );
+    }
+    match &result.needs_review {
+        None => eprintln!("Result: confirmed"),
+        Some(reason) if accept_unconfirmed => {
+            eprintln!("Result: NOT confirmed ({reason}); saving because --accept-unconfirmed")
+        }
+        Some(reason) => anyhow::bail!(
+            "the fit was not confirmed: {reason} Try other moments (--skip-start) or more \
+             --frames; to save it anyway after checking it, add --accept-unconfirmed"
+        ),
+    }
+    calibration.to_file(Path::new(output))?;
+    eprintln!("Saved {output}");
+    eprintln!(
+        "  rig tilt {:.4} rad, roll {:.4} rad (set these to level the picture; \
+         the direct method only levels from IMU data or field corners)",
+        calibration.rig_tilt, calibration.rig_roll
+    );
+    eprintln!("  sync offset {} frames", calibration.sync_offset);
+    Ok(())
+}
+
+/// Sync the two videos (IMU, then audio, then `sync_offset`) and extract
+/// the pipeline's sampled frame pairs, left and right.
+fn synced_frames(
+    pipeline: &mut CalibrationPipeline,
+    left: &str,
+    right: &str,
+    no_auto_imu: bool,
+    auto_sync: bool,
+    sync_offset: i64,
+) -> anyhow::Result<(Vec<YuvFrame>, Vec<YuvFrame>)> {
+    let fps = pipeline.left_info().fps;
+    // Priority: IMU > audio > manual
+    if !no_auto_imu {
+        eprintln!("Extracting IMU telemetry...");
+        match pipeline.imu_sync() {
+            Ok(Some(frames)) => {
+                eprintln!("  IMU sync: {frames} frames @ {fps:.1}fps");
+            }
+            Ok(None) => {
+                eprintln!("  IMU telemetry available but sync failed, trying audio...");
+                try_audio_sync(pipeline, left, right, fps, auto_sync, sync_offset)?;
+            }
+            Err(e) => {
+                eprintln!("  IMU extraction failed: {e}");
+                try_audio_sync(pipeline, left, right, fps, auto_sync, sync_offset)?;
+            }
+        }
+    } else {
+        try_audio_sync(pipeline, left, right, fps, auto_sync, sync_offset)?;
+    }
+
+    // Frame indices (sync already applied by the pipeline)
+    let (left_indices, right_indices) = pipeline.frame_indices();
+    log::info!(
+        "extracting {} frames (fps: {fps:.1}, sync_offset: {})",
+        left_indices.len(),
+        pipeline.sync_offset(),
+    );
+    eprintln!("Extracting frames from left video...");
+    let left_frames = calibration_io::extract_frames(Path::new(left), &left_indices)?;
+    eprintln!("Extracting frames from right video...");
+    let right_frames = calibration_io::extract_frames(Path::new(right), &right_indices)?;
+    let pair_count = left_frames.len().min(right_frames.len());
+    anyhow::ensure!(pair_count > 0, "no frames could be extracted from videos");
+    Ok((left_frames, right_frames))
 }
 
 /// Try audio sync, falling back to manual offset.

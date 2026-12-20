@@ -641,9 +641,24 @@ enum Commands {
         #[arg(long)]
         right_profile: Option<String>,
 
-        /// Number of frame pairs to sample from the video.
-        #[arg(long, default_value_t = 2)]
-        frames: usize,
+        /// How to calibrate:
+        /// - features: match AKAZE features and fit the two-plane layout
+        ///   (needs lens profiles).
+        /// - direct: fit lenses and a shared-viewpoint rig from the image
+        ///   overlap itself (upstream Reco's calibrator, no lens profiles).
+        ///   Fits on the first frame pair and checks the fit on the others.
+        #[arg(long, default_value = "features", value_parser = ["features", "direct"], verbatim_doc_comment)]
+        method: String,
+
+        /// Number of frame pairs to sample from the video
+        /// (default: 2 for features, 8 for direct).
+        #[arg(long)]
+        frames: Option<usize>,
+
+        /// Direct method: save a fit its checks could not confirm (after
+        /// looking at it). Without this an unconfirmed fit is not saved.
+        #[arg(long, default_value_t = false)]
+        accept_unconfirmed: bool,
 
         /// Disable IMU telemetry extraction (sync offset, rig tilt/roll,
         /// rotation seeds). Use when IMU data is unavailable or unreliable.
@@ -1331,6 +1346,31 @@ fn main() -> anyhow::Result<()> {
         }
 
         Commands::Calibrate {
+            method,
+            accept_unconfirmed,
+            left,
+            right,
+            frames,
+            no_auto_imu,
+            auto_sync,
+            sync_offset,
+            skip_start,
+            skip_end,
+            output,
+            ..
+        } if method == "direct" => calibrate::run_calibrate_direct(
+            &left,
+            &right,
+            frames.unwrap_or(8),
+            no_auto_imu,
+            auto_sync,
+            sync_offset,
+            skip_start,
+            skip_end,
+            accept_unconfirmed,
+            &output,
+        ),
+        Commands::Calibrate {
             left,
             right,
             left_profile,
@@ -1352,12 +1392,13 @@ fn main() -> anyhow::Result<()> {
             seam_sigma,
             debug_dir,
             output,
+            ..
         } => calibrate::run_calibrate(
             &left,
             &right,
             left_profile.as_deref(),
             right_profile.as_deref(),
-            frames,
+            frames.unwrap_or(2),
             no_auto_imu,
             auto_sync,
             sync_offset,

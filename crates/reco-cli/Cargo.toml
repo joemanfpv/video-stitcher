@@ -49,7 +49,7 @@ reco-io = { path = "../reco-io", features = ["ffmpeg"] }
 # force ort on Jetson / tensorrt-native builds. reco-cli's default
 # feature set above re-enables ort for standard consumers.
 reco-autocam = { path = "../reco-autocam", optional = true, default-features = false }
-reco-calibrate = { path = "../reco-calibrate", features = ["io"] }
+reco-calibrate = { path = "../reco-calibrate", features = ["io", "direct"] }
 clap = { version = "4", features = ["derive"] }
 # M2 tracing migration (deep-review-2026-04-18): tracing-subscriber replaces
 # env_logger. tracing-log bridges existing `log::*` macro calls in

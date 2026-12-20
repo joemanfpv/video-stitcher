@@ -127,7 +127,7 @@ impl StitchPipeline {
 
         let output_format = output_format.into();
         let aspect = calibration.left.width as f32 / calibration.left.height as f32;
-        let scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        let scene = SceneGeometry::from_calibration(&calibration, aspect);
         let renderer = Renderer::new(
             &gpu,
             viewport.width,
@@ -289,7 +289,7 @@ impl StitchPipeline {
     /// No GPU pipeline recreation needed - only the uniform data changes.
     pub fn update_calibration(&mut self, calibration: MatchCalibration) {
         let aspect = calibration.left.width as f32 / calibration.left.height as f32;
-        self.scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        self.scene = SceneGeometry::from_calibration(&calibration, aspect);
         self.calibration = calibration;
         log::debug!("Pipeline calibration updated");
     }

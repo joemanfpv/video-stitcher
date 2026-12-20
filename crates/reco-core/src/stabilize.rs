@@ -786,7 +786,7 @@ impl Unsway {
     /// For the scene a calibration describes (as the pipeline builds it).
     pub fn from_calibration(calibration: &MatchCalibration) -> Self {
         let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
-        let scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        let scene = SceneGeometry::from_calibration(calibration, aspect);
         Self::new(&scene.camera_position)
     }
 
@@ -847,7 +847,7 @@ impl SwayStabilizer {
     /// A stabilizer for a rig with `calibration`, at `fps`.
     pub fn new(config: StabilizerConfig, calibration: MatchCalibration, fps: f64) -> Self {
         let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
-        let scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        let scene = SceneGeometry::from_calibration(&calibration, aspect);
         let filter = HighPass::new(&config);
         Self {
             config,
@@ -1736,6 +1736,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         };
         let mut stab = SwayStabilizer::new(StabilizerConfig::default(), cal, 30.0);
         // Full-res luma whose half-res is the test texture.
@@ -1923,6 +1924,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         };
         let cfg = StabilizerConfig::default();
         let a = SwaySettings::new(&[], &cal, &cfg, 30.0);

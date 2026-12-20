@@ -1,0 +1,1173 @@
+//! One-call calibration from video files.
+//!
+//! Available when the `io` feature is enabled. Wraps the full
+//! calibration pipeline with reco-io's FFmpeg-based I/O into a
+//! single function call.
+//!
+//! For live/in-memory calibration (Jetson cameras, mobile streams),
+//! use [`calibrate()`](crate::calibrate) directly with pre-extracted
+//! frame pairs instead.
+//!
+//! ```ignore
+//! use std::sync::atomic::AtomicBool;
+//! use reco_calibrate::video::{calibrate_videos, CalibrateVideosOptions};
+//!
+//! let interrupted = AtomicBool::new(false);
+//! let result = calibrate_videos(
+//!     "left.mp4".as_ref(),
+//!     "right.mp4".as_ref(),
+//!     CalibrateVideosOptions::default(),
+//!     &mut |p| eprintln!("{}: {}", p.step, p.detail),
+//!     &interrupted,
+//! )?;
+//! println!("Assessment: {:?}", result.assessment);
+//! ```
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use reco_core::calibration::{FieldCorners, Lens};
+use reco_core::projection::SourcePoint;
+use reco_io::ffmpeg::calibration_io::{self, CalibrationIoError};
+
+use crate::audio_sync::{self, DriftProbe};
+use crate::error::CalibrateError;
+use crate::field_corners::{FieldCornerConstraints, FramingOverride};
+use crate::pipeline::{CalibrationPipeline, VideoInfo};
+use crate::types::{CalibrationConfig, CalibrationProgress, CalibrationResult, CalibrationStep};
+
+/// Sample rate for GCC-PHAT-β audio sync (Nyquist 8 kHz comfortably covers the 300–5000 Hz passband).
+const AUDIO_SYNC_SAMPLE_RATE: u32 = 16_000;
+const INITIAL_LOCK_WINDOW_SECS: f64 = 60.0;
+const DRIFT_PROBE_WINDOW_SECS: f64 = 15.0;
+const LOW_SNR_RETRY_PSR: f64 = 12.0;
+
+/// One source-camera coordinate supplied to [`calibrate_videos`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SourceCoord {
+    /// Normalized `[0, 1]` texture coordinate.
+    Normalized(SourcePoint),
+    /// Full-resolution source pixel `(camera, [x, y])` converted via `[(x + 0.5) / w, (y + 0.5) / h]`.
+    Pixel {
+        /// Camera index (`0` = left, `1` = right).
+        camera: usize,
+        /// Pixel coordinates `[x, y]` in `[0, width) x [0, height)`.
+        pixel: [f64; 2],
+    },
+}
+
+impl SourceCoord {
+    fn resolve(self, label: &str, source_dims: &[[u32; 2]]) -> Result<SourcePoint, CalibrateError> {
+        match self {
+            Self::Normalized(pt) => {
+                crate::field_corners::validate_source_point(label, pt, source_dims.len())?;
+                Ok(pt)
+            }
+            Self::Pixel { camera, pixel } => {
+                crate::field_corners::pixel_to_source_point(label, camera, pixel, source_dims)
+            }
+        }
+    }
+}
+
+/// Optional field-corner coordinates for [`calibrate_videos`].
+///
+/// Corners are ordered `[far_left, far_right, near_right, near_left]` around any
+/// visible axis-aligned rectangle on the field plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoFieldCorners {
+    /// Four corners ordered `[far_left, far_right, near_right, near_left]`.
+    pub corners: [SourceCoord; 4],
+    /// Optional interior point along the far touchline (`far_left -> far_right`).
+    pub far_mid: Option<SourceCoord>,
+    /// Optional interior point along the near touchline (`near_left -> near_right`).
+    pub near_mid: Option<SourceCoord>,
+    /// Whether `corners` represent the full field perimeter (saved to `Calibration::field_corners`).
+    pub is_full_field: bool,
+}
+
+impl VideoFieldCorners {
+    fn resolve(&self, source_dims: &[[u32; 2]]) -> Result<FieldCornerConstraints, CalibrateError> {
+        let names = ["far_left", "far_right", "near_right", "near_left"];
+        let corners = [
+            self.corners[0].resolve(names[0], source_dims)?,
+            self.corners[1].resolve(names[1], source_dims)?,
+            self.corners[2].resolve(names[2], source_dims)?,
+            self.corners[3].resolve(names[3], source_dims)?,
+        ];
+        Ok(FieldCornerConstraints {
+            corners: FieldCorners { corners },
+            far_mid: self
+                .far_mid
+                .map(|c| c.resolve("far_mid", source_dims))
+                .transpose()?,
+            near_mid: self
+                .near_mid
+                .map(|c| c.resolve("near_mid", source_dims))
+                .transpose()?,
+            is_full_field: self.is_full_field,
+        })
+    }
+}
+
+impl From<FieldCornerConstraints> for VideoFieldCorners {
+    fn from(fc: FieldCornerConstraints) -> Self {
+        Self {
+            corners: fc.corners.corners.map(SourceCoord::Normalized),
+            far_mid: fc.far_mid.map(SourceCoord::Normalized),
+            near_mid: fc.near_mid.map(SourceCoord::Normalized),
+            is_full_field: fc.is_full_field,
+        }
+    }
+}
+
+/// Options for [`calibrate_videos`]. Missing optics are estimated from footage.
+/// A single supplied lens is preserved strictly; when both profiles are supplied,
+/// a bounded per-camera `(fx, k1, cy)` trim pass may absorb unit-to-unit tolerance
+/// when frame-0 photometric fit improves.
+#[derive(Debug, Clone, Default)]
+pub struct CalibrateVideosOptions {
+    /// Sampling config. Uses [`CalibrationConfig::default()`] if `None`.
+    pub config: Option<CalibrationConfig>,
+    /// Supplied left camera optics; `None` estimates them from image overlap.
+    pub left_params: Option<Lens>,
+    /// Supplied right camera optics; `None` estimates them from image overlap.
+    pub right_params: Option<Lens>,
+    /// Manual sync offset in frames. Auto-detects via audio (or native gyro fallback) if `None`.
+    pub sync_offset: Option<i64>,
+    /// Optional field-corner constraints for automatic rig leveling and blind optical refinement.
+    pub field_corners: Option<VideoFieldCorners>,
+    /// Optional manual framing overrides applied after field-corner / IMU leveling.
+    pub framing_override: FramingOverride,
+}
+
+/// Errors from [`calibrate_videos`]. `Clone + Send + Sync` so a
+/// calibration worker can post the typed result back to the UI
+/// thread through an mpsc channel without stringifying.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum CalibrateVideosError {
+    /// Video I/O error (probe, decode, audio extraction).
+    #[error("I/O: {0}")]
+    Io(#[from] CalibrationIoError),
+
+    /// Calibration error.
+    #[error("calibration: {0}")]
+    Calibrate(#[from] CalibrateError),
+
+    /// No calibration frame pairs could be selected after synchronizing the clips.
+    #[error("no overlapping calibration frames could be selected from the videos")]
+    NoFrames,
+
+    /// Neither audio nor IMU established an offset. Supply a matched pair to resume.
+    #[error("Timing needs a check. Match an event in both cameras, then continue.")]
+    TimingRequired,
+
+    /// Operation was cancelled via the interrupted flag.
+    #[error("calibration cancelled")]
+    Cancelled,
+}
+
+const _: fn() = || {
+    fn assert_clone_send_sync<T: Clone + Send + Sync + 'static>() {}
+    assert_clone_send_sync::<CalibrateVideosError>();
+    assert_clone_send_sync::<crate::error::CalibrateError>();
+};
+
+fn check_interrupted(interrupted: &AtomicBool) -> Result<(), CalibrateVideosError> {
+    if interrupted.load(Ordering::Relaxed) {
+        Err(CalibrateVideosError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+enum AudioProbeError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Probe one audio window pair (`left_start`, `right_start`, `duration_secs`) via GCC-PHAT-β.
+///
+/// Uses each extracted [`calibration_io::AudioWindow::start_secs`] (video-relative PTS of
+/// sample 0) so nonzero audio-track start PTS, nonzero video-track start PTS, and seek
+/// packet boundaries are accounted for exactly in the video timeline.
+#[allow(clippy::too_many_arguments)]
+fn probe_audio_window(
+    left_video: &Path,
+    right_video: &Path,
+    left_start: f64,
+    right_start: f64,
+    duration_secs: f64,
+    label: &str,
+    interrupted: &AtomicBool,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+) -> Result<DriftProbe, AudioProbeError> {
+    let l0 = left_start.round().max(0.0);
+    let r0 = right_start.round().max(0.0);
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(AudioProbeError::Cancelled);
+    }
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::AudioSync,
+        format!("Extracting left audio ({label})"),
+    );
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(AudioProbeError::Cancelled);
+    }
+    let left =
+        calibration_io::extract_audio_window(left_video, l0, duration_secs, AUDIO_SYNC_SAMPLE_RATE)
+            .map_err(|e| AudioProbeError::Failed(format!("left audio window @{l0:.0}s: {e}")))?;
+
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(AudioProbeError::Cancelled);
+    }
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::AudioSync,
+        format!("Extracting right audio ({label})"),
+    );
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(AudioProbeError::Cancelled);
+    }
+    let right = calibration_io::extract_audio_window(
+        right_video,
+        r0,
+        duration_secs,
+        AUDIO_SYNC_SAMPLE_RATE,
+    )
+    .map_err(|e| AudioProbeError::Failed(format!("right audio window @{r0:.0}s: {e}")))?;
+
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(AudioProbeError::Cancelled);
+    }
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::AudioSync,
+        format!("Correlating audio ({label})"),
+    );
+    if interrupted.load(Ordering::Relaxed) {
+        return Err(AudioProbeError::Cancelled);
+    }
+    let res = audio_sync::estimate_audio_offset_i16(
+        &left.samples,
+        &right.samples,
+        AUDIO_SYNC_SAMPLE_RATE,
+    )
+    .map_err(|e| AudioProbeError::Failed(format!("GCC-PHAT @{l0:.0}s/{r0:.0}s: {e}")))?;
+    let sr = f64::from(AUDIO_SYNC_SAMPLE_RATE);
+    let left_dur_s = left.samples.len() as f64 / sr;
+    let right_dur_s = right.samples.len() as f64 / sr;
+    let ov_left_start = left.start_secs + (-res.offset_secs).max(0.0);
+    let ov_left_end =
+        (left.start_secs + left_dur_s).min(left.start_secs + right_dur_s - res.offset_secs);
+    Ok(DriftProbe {
+        // Exact midpoint of the overlapping region in the left recording's video timeline.
+        time_secs: 0.5 * (ov_left_start + ov_left_end),
+        offset_secs: (right.start_secs - left.start_secs) + res.offset_secs,
+        confidence: res.confidence,
+    })
+}
+
+/// Primary audio sync:
+/// 1. Locks the global offset on a wide window (up to 60 s, detecting offsets up to ±58 s
+///    without being fooled by unaligned 15 s windows or camera electrical combs).
+/// 2. On longer shared overlaps, runs a pre-aligned 15 s late probe (and a 3rd midpoint
+///    probe when SNR is modest or drift exceeds half a frame) so clock drift is measured
+///    with ~100% window overlap regardless of initial offset magnitude.
+fn sync_from_audio(
+    pipeline: &mut CalibrationPipeline,
+    left_video: &Path,
+    right_video: &Path,
+    interrupted: &AtomicBool,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+) -> Result<(), CalibrateVideosError> {
+    let left_dur = pipeline.left_duration_secs();
+    let right_dur = pipeline.right_duration_secs();
+    let dur = left_dur.min(right_dur);
+    let fps = pipeline.fps();
+
+    // Step 1: Wide initial lock (up to 60 s).
+    check_interrupted(interrupted)?;
+    let init_win = dur.clamp(1.0, INITIAL_LOCK_WINDOW_SECS);
+    let first_probe = match probe_audio_window(
+        left_video,
+        right_video,
+        0.0,
+        0.0,
+        init_win,
+        "initial sync",
+        interrupted,
+        on_progress,
+    ) {
+        Ok(p) => p,
+        Err(AudioProbeError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
+        Err(AudioProbeError::Failed(first_err))
+            if dur > INITIAL_LOCK_WINDOW_SECS + DRIFT_PROBE_WINDOW_SECS =>
+        {
+            log::debug!("Initial 0..{init_win:.0}s audio probe skipped: {first_err}");
+            check_interrupted(interrupted)?;
+            let retry_start = (0.25 * dur).min(dur - INITIAL_LOCK_WINDOW_SECS).max(0.0);
+            match probe_audio_window(
+                left_video,
+                right_video,
+                retry_start,
+                retry_start,
+                INITIAL_LOCK_WINDOW_SECS,
+                "retry sync",
+                interrupted,
+                on_progress,
+            ) {
+                Ok(p) => p,
+                Err(AudioProbeError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
+                Err(AudioProbeError::Failed(e)) => {
+                    log::warn!("Audio sync failed: {e}");
+                    return Err(CalibrateVideosError::TimingRequired);
+                }
+            }
+        }
+        Err(AudioProbeError::Failed(e)) => {
+            log::warn!("Audio sync failed: {e}");
+            return Err(CalibrateVideosError::TimingRequired);
+        }
+    };
+
+    let mut probes = Vec::with_capacity(3);
+    probes.push(first_probe);
+
+    // Step 2: Pre-aligned late drift probe (when shared overlap supports >= 40 s baseline).
+    let coarse_offset = first_probe.offset_secs;
+    let ov_start = (-coarse_offset).max(0.0);
+    let ov_end = left_dur.min(right_dur - coarse_offset);
+    let common_dur = ov_end - ov_start;
+    let late_l = (ov_end - DRIFT_PROBE_WINDOW_SECS - 0.05 * common_dur).floor();
+    let late_r = (late_l + coarse_offset).round();
+    let late_valid = late_l >= first_probe.time_secs + 40.0
+        && late_l >= 0.0
+        && late_r >= 0.0
+        && late_l + DRIFT_PROBE_WINDOW_SECS <= left_dur
+        && late_r + DRIFT_PROBE_WINDOW_SECS <= right_dur;
+
+    if late_valid {
+        check_interrupted(interrupted)?;
+        match probe_audio_window(
+            left_video,
+            right_video,
+            late_l,
+            late_r,
+            DRIFT_PROBE_WINDOW_SECS,
+            "late drift check",
+            interrupted,
+            on_progress,
+        ) {
+            Ok(late_probe) => {
+                probes.push(late_probe);
+                let need_mid = probes.iter().any(|p| p.confidence < LOW_SNR_RETRY_PSR)
+                    || (late_probe.offset_secs - first_probe.offset_secs).abs() > 0.5 / fps;
+                if need_mid {
+                    let mid_l = (0.5 * (first_probe.time_secs + late_l)).round();
+                    let mid_r = (mid_l + coarse_offset).round();
+                    if mid_l >= 0.0
+                        && mid_r >= 0.0
+                        && mid_l + DRIFT_PROBE_WINDOW_SECS <= left_dur
+                        && mid_r + DRIFT_PROBE_WINDOW_SECS <= right_dur
+                    {
+                        check_interrupted(interrupted)?;
+                        match probe_audio_window(
+                            left_video,
+                            right_video,
+                            mid_l,
+                            mid_r,
+                            DRIFT_PROBE_WINDOW_SECS,
+                            "midpoint drift check",
+                            interrupted,
+                            on_progress,
+                        ) {
+                            Ok(mid_probe) => probes.push(mid_probe),
+                            Err(AudioProbeError::Cancelled) => {
+                                return Err(CalibrateVideosError::Cancelled);
+                            }
+                            Err(AudioProbeError::Failed(e)) => {
+                                log::debug!("Midpoint audio probe skipped: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+            Err(AudioProbeError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
+            Err(AudioProbeError::Failed(e)) => log::debug!("Late audio drift probe skipped: {e}"),
+        }
+    }
+
+    let est = audio_sync::fit_clock_drift(&probes).map_err(|e| {
+        log::warn!(
+            "Audio sync failed across {} valid probe(s): {e}",
+            probes.len()
+        );
+        CalibrateVideosError::TimingRequired
+    })?;
+    pipeline.apply_audio_sync(est);
+    Ok(())
+}
+
+/// Calibrate two video files with a single function call.
+///
+/// Handles the full workflow: video probing, optional supplied optics,
+/// decoupled IMU gravity extraction, temporal sync (audio GCC-PHAT-β primary,
+/// native gyro fallback), frame extraction, and native alignment.
+pub fn calibrate_videos(
+    left_video: &Path,
+    right_video: &Path,
+    options: CalibrateVideosOptions,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<CalibrationResult, CalibrateVideosError> {
+    reco_io::init();
+
+    let config = options.config.unwrap_or_default();
+    config.validate()?;
+    options.framing_override.validate()?;
+
+    check_interrupted(interrupted)?;
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::Probing,
+        "Probing left video metadata",
+    );
+    check_interrupted(interrupted)?;
+    let left_probe = calibration_io::probe_video(left_video)?;
+
+    check_interrupted(interrupted)?;
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::Probing,
+        "Probing right video metadata",
+    );
+    check_interrupted(interrupted)?;
+    let right_probe = calibration_io::probe_video(right_video)?;
+    let fps = left_probe.fps;
+    let left_info = VideoInfo {
+        path: left_video.into(),
+        fps: left_probe.fps,
+        total_frames: left_probe.total_frames,
+    };
+    let right_info = VideoInfo {
+        path: right_video.into(),
+        fps: right_probe.fps,
+        total_frames: right_probe.total_frames,
+    };
+
+    let source_dims = [
+        [left_probe.width, left_probe.height],
+        [right_probe.width, right_probe.height],
+    ];
+    let resolved_field_corners = options
+        .field_corners
+        .as_ref()
+        .map(|fc| fc.resolve(&source_dims))
+        .transpose()?;
+
+    let mut pipeline = CalibrationPipeline::new(left_info, right_info, config)?;
+    pipeline.set_profiles(options.left_params, options.right_params);
+    pipeline.set_field_corners(resolved_field_corners);
+    pipeline.set_framing_override(options.framing_override);
+
+    // Always extract IMU gravity (accel/quaternions) regardless of whether sync_offset
+    // is manually supplied or audio sync succeeds.
+    check_interrupted(interrupted)?;
+    pipeline.extract_imu(interrupted, on_progress);
+    check_interrupted(interrupted)?;
+
+    if let Some(offset) = options.sync_offset {
+        CalibrationProgress::emit(
+            on_progress,
+            CalibrationStep::AudioSync,
+            format!("Using manual sync offset ({offset} frames)"),
+        );
+        check_interrupted(interrupted)?;
+        pipeline.set_sync_offset(offset);
+    } else {
+        match sync_from_audio(
+            &mut pipeline,
+            left_video,
+            right_video,
+            interrupted,
+            on_progress,
+        ) {
+            Ok(()) => {}
+            Err(CalibrateVideosError::Cancelled) => return Err(CalibrateVideosError::Cancelled),
+            Err(audio_err) => {
+                check_interrupted(interrupted)?;
+                if let Some(frames) = pipeline.apply_gyro_sync_fallback(interrupted, on_progress) {
+                    log::info!(
+                        "Audio sync unavailable; fell back to native IMU gyro sync ({frames} frames)"
+                    );
+                    CalibrationProgress::emit(
+                        on_progress,
+                        CalibrationStep::AudioSync,
+                        format!("Synchronized via IMU gyro fallback ({frames} frames)"),
+                    );
+                } else {
+                    check_interrupted(interrupted)?;
+                    return Err(audio_err);
+                }
+            }
+        }
+    }
+
+    check_interrupted(interrupted)?;
+    let (left_indices, right_indices) = pipeline.frame_indices();
+    if left_indices.is_empty() {
+        return Err(CalibrateVideosError::NoFrames);
+    }
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::ExtractingFrames,
+        format!("Extracting {} frame pairs", left_indices.len()),
+    );
+    check_interrupted(interrupted)?;
+    log::info!(
+        "extracting {} frames (fps: {fps:.1}, sync_offset: {}, sync_drift_ppm: {:+.2})",
+        left_indices.len(),
+        pipeline
+            .sync_offset()
+            .ok_or(CalibrateVideosError::TimingRequired)?,
+        pipeline.sync_drift_ppm(),
+    );
+
+    let left_frames = calibration_io::extract_luma_frames(
+        left_video,
+        &left_indices,
+        crate::direct::ANALYSIS_SIDE,
+        |done, total| {
+            CalibrationProgress::emit(
+                on_progress,
+                CalibrationStep::ExtractingFrames,
+                format!("Extracting left camera frames ({done}/{total})"),
+            );
+        },
+    )?;
+    check_interrupted(interrupted)?;
+    let right_frames = calibration_io::extract_luma_frames(
+        right_video,
+        &right_indices,
+        crate::direct::ANALYSIS_SIDE,
+        |done, total| {
+            CalibrationProgress::emit(
+                on_progress,
+                CalibrationStep::ExtractingFrames,
+                format!("Extracting right camera frames ({done}/{total})"),
+            );
+        },
+    )?;
+    let luma_from_image = |img: calibration_io::LumaImage| crate::LumaFrame {
+        y: img.y,
+        width: img.width,
+        height: img.height,
+        timestamp_us: img.timestamp_us,
+    };
+    let frame_pairs: Vec<_> = left_frames
+        .into_iter()
+        .map(luma_from_image)
+        .zip(right_frames.into_iter().map(luma_from_image))
+        .collect();
+
+    check_interrupted(interrupted)?;
+    CalibrationProgress::emit(
+        on_progress,
+        CalibrationStep::Optimizing,
+        "Fitting and verifying image alignment",
+    );
+    check_interrupted(interrupted)?;
+    let mut result = match pipeline.calibrate(interrupted, &frame_pairs, on_progress) {
+        Ok(result) => result,
+        Err(_) if interrupted.load(Ordering::Relaxed) => {
+            return Err(CalibrateVideosError::Cancelled);
+        }
+        Err(err) => return Err(CalibrateVideosError::Calibrate(err)),
+    };
+    let analysis_dims = [
+        [frame_pairs[0].0.width, frame_pairs[0].0.height],
+        [frame_pairs[0].1.width, frame_pairs[0].1.height],
+    ];
+    rescale_calibration_to_sources(&mut result.calibration, analysis_dims, source_dims)
+        .map_err(|e| CalibrateVideosError::Calibrate(CalibrateError::Alignment(e)))?;
+    Ok(result)
+}
+
+/// Target calibration lens dimensions for a probed video stream.
+///
+/// Preserves exact source dimensions up to [`reco_core::calibration::MAX_DIM`]
+/// and scales proportionally to fit within `MAX_DIM` for ultra-high-resolution
+/// (>8K) sources so the saved calibration remains valid and aspect-preserving.
+fn target_lens_dimensions(width: u32, height: u32) -> [u32; 2] {
+    let max_dim = reco_core::calibration::MAX_DIM;
+    let largest = width.max(height);
+    if largest <= max_dim {
+        return [width, height];
+    }
+    let largest64 = u64::from(largest);
+    let max64 = u64::from(max_dim);
+    [
+        ((u64::from(width) * max64 + largest64 / 2) / largest64).max(1) as u32,
+        ((u64::from(height) * max64 + largest64 / 2) / largest64).max(1) as u32,
+    ]
+}
+
+fn rescale_calibration_to_sources(
+    calibration: &mut reco_core::calibration::Calibration,
+    analysis_dims: [[u32; 2]; 2],
+    source_dims: [[u32; 2]; 2],
+) -> Result<(), String> {
+    let mut changed = false;
+    for (idx, lens) in calibration.lenses.iter_mut().enumerate().take(2) {
+        let [aw, ah] = analysis_dims[idx];
+        let [tw, th] = target_lens_dimensions(source_dims[idx][0], source_dims[idx][1]);
+        if lens.width == aw && lens.height == ah && [tw, th] != [aw, ah] {
+            *lens = lens.rescaled(tw, th).map_err(|e| e.to_string())?;
+            changed = true;
+        }
+    }
+    if changed {
+        calibration.validate().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "reco-cal-video-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_prng_wav(path: &Path, sample_rate: u32, duration_secs: usize, mut seed: u32) {
+        let num_samples = sample_rate as usize * duration_secs;
+        let data_bytes = (num_samples * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for _ in 0..num_samples {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let s = ((seed >> 16) as i16) / 2;
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, buf).expect("write wav");
+    }
+
+    #[test]
+    fn audio_sync_recovers_exact_offset_with_nonzero_audio_start_pts() {
+        // Requires ffmpeg CLI only to mux the synthetic container with -itsoffset; skip if absent.
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let dir = TestDir::new("nonzero-apts");
+        let wav = dir.0.join("noise.wav");
+        let left = dir.0.join("left.mkv");
+        let right = dir.0.join("right.mkv");
+        write_prng_wav(&wav, 16_000, 12, 777);
+
+        // Left: 12s 30fps video starting at 0.0s, audio starting at 0.0s.
+        let status_l = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=12",
+                "-i",
+                wav.to_str().unwrap(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+                "-shortest",
+                left.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run ffmpeg for left");
+        assert!(status_l.success());
+
+        // Right: 12s 30fps video starting at 0.0s, identical audio track delayed by +0.500s
+        // via container audio-track start PTS (-itsoffset 0.5). True video offset = +15 frames.
+        let status_r = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=12",
+                "-itsoffset",
+                "0.5",
+                "-i",
+                wav.to_str().unwrap(),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+                "-t",
+                "12",
+                right.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run ffmpeg for right");
+        assert!(status_r.success());
+
+        let probe = match probe_audio_window(
+            &left,
+            &right,
+            0.0,
+            0.0,
+            12.0,
+            "test",
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ) {
+            Ok(p) => p,
+            Err(AudioProbeError::Failed(e)) => panic!("probe failed: {e}"),
+            Err(AudioProbeError::Cancelled) => panic!("unexpected cancel"),
+        };
+        assert!(
+            (probe.offset_secs - 0.5).abs() < 0.01,
+            "expected +0.500s offset with nonzero audio start PTS, got {:.4}s",
+            probe.offset_secs
+        );
+
+        let left_probe = calibration_io::probe_video(&left).unwrap();
+        let right_probe = calibration_io::probe_video(&right).unwrap();
+        let mut pipeline = CalibrationPipeline::new(
+            VideoInfo {
+                path: left.clone(),
+                fps: left_probe.fps,
+                total_frames: left_probe.total_frames,
+            },
+            VideoInfo {
+                path: right.clone(),
+                fps: right_probe.fps,
+                total_frames: right_probe.total_frames,
+            },
+            CalibrationConfig::default(),
+        )
+        .unwrap();
+        let interrupted = AtomicBool::new(false);
+        let mut sync_events = Vec::new();
+        sync_from_audio(&mut pipeline, &left, &right, &interrupted, &mut |p| {
+            sync_events.push((p.step, p.detail.clone()));
+        })
+        .unwrap();
+        assert!(
+            sync_events.len() >= 3
+                && sync_events
+                    .iter()
+                    .all(|(s, d)| *s == CalibrationStep::AudioSync && !d.is_empty()),
+            "expected AudioSync heartbeats, got {sync_events:?}"
+        );
+        assert_eq!(
+            pipeline.sync_offset(),
+            Some(15),
+            "expected exact +15 frames at 30 fps for 500 ms nonzero audio-track start PTS"
+        );
+    }
+
+    #[test]
+    fn audio_sync_recovers_zero_offset_despite_512ms_internal_packet_gap() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = TestDir::new("internal-audio-gap");
+        let wav = dir.0.join("src.wav");
+        let left = dir.0.join("left.mkv");
+        let right = dir.0.join("right_gapped.mkv");
+        write_prng_wav(&wav, 16_000, 12, 919);
+
+        // Left: clean 12s 30fps video + 16 kHz PCM audio.
+        let status_l = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=12",
+                "-i",
+                wav.to_str().unwrap(),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+                "-shortest",
+                left.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run ffmpeg for left");
+        assert!(status_l.success());
+
+        // Right: identical 12s clip with a 512 ms internal audio packet gap [4.0s, 4.512s)
+        // dropped while preserving post-gap packet PTS.
+        let status_r = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30:d=12",
+                "-i",
+                wav.to_str().unwrap(),
+                "-filter_complex",
+                "[1:a]asetnsamples=n=512:p=0,aselect='not(between(t,4.0,4.512))'[aout]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+                "-t",
+                "12",
+                right.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run ffmpeg for gapped right");
+        assert!(status_r.success());
+
+        let probe = match probe_audio_window(
+            &left,
+            &right,
+            0.0,
+            0.0,
+            12.0,
+            "test",
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ) {
+            Ok(p) => p,
+            Err(AudioProbeError::Failed(e)) => panic!("probe failed: {e}"),
+            Err(AudioProbeError::Cancelled) => panic!("unexpected cancel"),
+        };
+        assert!(
+            probe.offset_secs.abs() < 0.01,
+            "512 ms internal packet gap became false offset {:.4}s",
+            probe.offset_secs
+        );
+
+        let left_probe = calibration_io::probe_video(&left).unwrap();
+        let right_probe = calibration_io::probe_video(&right).unwrap();
+        let mut pipeline = CalibrationPipeline::new(
+            VideoInfo {
+                path: left.clone(),
+                fps: left_probe.fps,
+                total_frames: left_probe.total_frames,
+            },
+            VideoInfo {
+                path: right.clone(),
+                fps: right_probe.fps,
+                total_frames: right_probe.total_frames,
+            },
+            CalibrationConfig::default(),
+        )
+        .unwrap();
+        sync_from_audio(
+            &mut pipeline,
+            &left,
+            &right,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            pipeline.sync_offset(),
+            Some(0),
+            "512 ms internal audio gap must not produce a nonzero sync offset"
+        );
+    }
+
+    #[test]
+    fn rescale_calibration_to_sources_restores_full_and_ultra_high_res_lenses() {
+        use reco_core::calibration::{Calibration, Framing, Lens, MAX_DIM};
+        use reco_core::projection::CameraRig;
+
+        // 8K UHD (7680x4320) and 12K (12288x6480) target dimensions.
+        assert_eq!(target_lens_dimensions(7680, 4320), [7680, 4320]);
+        assert_eq!(target_lens_dimensions(8192, 8192), [8192, 8192]);
+        assert_eq!(target_lens_dimensions(12288, 6480), [MAX_DIM, 4320]);
+
+        let dist = [0.16, 0.08, -0.04, -0.01];
+        let mut cal = Calibration::new(
+            vec![
+                Lens::fisheye(960, 540, 372.5, 372.5, 480.0, 264.0, dist),
+                Lens::fisheye(960, 506, 360.0, 360.0, 480.0, 253.0, dist),
+            ],
+            CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+            Framing::default(),
+        );
+        rescale_calibration_to_sources(
+            &mut cal,
+            [[960, 540], [960, 506]],
+            [[7680, 4320], [12288, 6480]],
+        )
+        .unwrap();
+
+        assert_eq!((cal.lenses[0].width, cal.lenses[0].height), (7680, 4320));
+        assert!((cal.lenses[0].fx - 2980.0).abs() < 1e-9);
+        assert!((cal.lenses[0].fy - 2980.0).abs() < 1e-9);
+        assert!((cal.lenses[0].cx - 3840.0).abs() < 1e-9);
+        assert!((cal.lenses[0].cy - 2112.0).abs() < 1e-9);
+        assert_eq!(cal.lenses[0].distortion, dist);
+
+        assert_eq!((cal.lenses[1].width, cal.lenses[1].height), (MAX_DIM, 4320));
+        assert_eq!(cal.lenses[1].distortion, dist);
+        cal.validate().unwrap();
+    }
+
+    #[test]
+    fn calibrate_videos_emits_monotonic_intra_step_heartbeats_and_honors_cancel() {
+        use reco_core::calibration::{Calibration, Framing, Lens};
+        use reco_core::projection::CameraRig;
+        use reco_core::sink::{OutputFrame, OutputSink, PixelFormat};
+        use reco_io::ffmpeg::encoder::{EncoderConfig, VideoEncoder};
+
+        reco_io::init();
+        let dir = TestDir::new("progress-heartbeats");
+        let left_path = dir.0.join("left.mkv");
+        let right_path = dir.0.join("right.mkv");
+
+        let (w, h) = (160u32, 120u32);
+        let sep = 60.0_f64.to_radians();
+        let lens = Lens::fisheye(w, h, 100.0, 100.0, 80.0, 60.0, [0.0; 4]);
+        let truth = Calibration::new(
+            vec![lens.clone(), lens.clone()],
+            CameraRig::dual_yaw(sep, 0.05),
+            Framing::default(),
+        );
+        let rev = truth.source_correspondence(1, 0).unwrap();
+        let texture = |[u, v]: [f64; 2]| -> u8 {
+            let val = 0.5
+                + 0.22 * (23.0 * u + 19.0 * v).sin()
+                + 0.18 * (41.0 * u - 31.0 * v).cos()
+                + 0.10 * (13.0 * u * v + 53.0 * v).sin();
+            (val.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        let mut left_nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        let mut right_nv12 = vec![128u8; (w * h * 3 / 2) as usize];
+        for i in 0..(w * h) as usize {
+            let uv = [
+                ((i as u32 % w) as f64 + 0.5) / f64::from(w),
+                ((i as u32 / w) as f64 + 0.5) / f64::from(h),
+            ];
+            left_nv12[i] = texture(uv);
+            right_nv12[i] = rev.map(uv).map_or(128, texture);
+        }
+
+        let enc_cfg = EncoderConfig {
+            encoder_name: Some("ffv1".into()),
+            container: reco_io::output::Container::Mkv,
+            gop_size: Some(1),
+            ..Default::default()
+        };
+        for (path, pixels) in [(&left_path, &left_nv12), (&right_path, &right_nv12)] {
+            let mut enc = VideoEncoder::open_rendered(path, w, h, (30, 1), &enc_cfg).unwrap();
+            for _ in 0..30 {
+                enc.consume(OutputFrame {
+                    data: pixels,
+                    width: w,
+                    height: h,
+                    format: PixelFormat::Nv12,
+                    pts_us: None,
+                })
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        // Full run: verify strictly monotonic step transitions and intra-step heartbeats.
+        let mut events: Vec<(CalibrationStep, String)> = Vec::new();
+        let interrupted = AtomicBool::new(false);
+        let result = calibrate_videos(
+            &left_path,
+            &right_path,
+            CalibrateVideosOptions {
+                config: Some(CalibrationConfig {
+                    num_frames: 3,
+                    skip_start_secs: 0.0,
+                    skip_end_secs: 0.0,
+                }),
+                left_params: Some(lens.clone()),
+                right_params: Some(lens.clone()),
+                sync_offset: Some(0),
+                ..Default::default()
+            },
+            &mut |p| events.push((p.step, p.detail.clone())),
+            &interrupted,
+        )
+        .expect("synthetic stereo calibration should succeed");
+        assert_eq!(result.frames_used, 1);
+        assert_eq!(result.overlap_checks.len(), 2);
+
+        assert!(
+            events.iter().all(|(_, d)| !d.is_empty()),
+            "all progress details must be non-empty"
+        );
+        assert!(
+            events.windows(2).all(|w| w[0].0 <= w[1].0),
+            "progress steps must be monotonically non-decreasing: {events:?}"
+        );
+        let mut unique_steps: Vec<CalibrationStep> = events.iter().map(|(s, _)| *s).collect();
+        unique_steps.dedup();
+        assert_eq!(
+            unique_steps,
+            vec![
+                CalibrationStep::Probing,
+                CalibrationStep::AudioSync,
+                CalibrationStep::ExtractingFrames,
+                CalibrationStep::Optimizing,
+            ]
+        );
+
+        let count_step = |step: CalibrationStep| events.iter().filter(|(s, _)| *s == step).count();
+        assert!(
+            count_step(CalibrationStep::Probing) >= 4,
+            "expected per-camera probing + telemetry heartbeats, got {events:?}"
+        );
+        assert!(
+            count_step(CalibrationStep::ExtractingFrames) >= 7,
+            "expected initial + 3 left + 3 right frame extraction heartbeats, got {events:?}"
+        );
+        assert!(
+            count_step(CalibrationStep::Optimizing) >= 5,
+            "expected discovery + refinement + 2 verification heartbeats, got {events:?}"
+        );
+
+        // Cancellation inside ExtractingFrames callback stops cleanly before Optimizing.
+        let cancel_flag = AtomicBool::new(false);
+        let mut cancel_steps = Vec::new();
+        let err = calibrate_videos(
+            &left_path,
+            &right_path,
+            CalibrateVideosOptions {
+                config: Some(CalibrationConfig {
+                    num_frames: 3,
+                    skip_start_secs: 0.0,
+                    skip_end_secs: 0.0,
+                }),
+                left_params: Some(lens.clone()),
+                right_params: Some(lens.clone()),
+                sync_offset: Some(0),
+                ..Default::default()
+            },
+            &mut |p| {
+                cancel_steps.push(p.step);
+                if p.step == CalibrationStep::ExtractingFrames {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel_flag,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CalibrateVideosError::Cancelled),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(cancel_steps.windows(2).all(|w| w[0] <= w[1]));
+        cancel_steps.dedup();
+        assert_eq!(
+            cancel_steps,
+            vec![
+                CalibrationStep::Probing,
+                CalibrationStep::AudioSync,
+                CalibrationStep::ExtractingFrames,
+            ]
+        );
+
+        // Cancellation inside an Optimizing heartbeat also yields CalibrateVideosError::Cancelled.
+        let opt_cancel = AtomicBool::new(false);
+        let mut opt_steps = Vec::new();
+        let opt_err = calibrate_videos(
+            &left_path,
+            &right_path,
+            CalibrateVideosOptions {
+                config: Some(CalibrationConfig {
+                    num_frames: 3,
+                    skip_start_secs: 0.0,
+                    skip_end_secs: 0.0,
+                }),
+                left_params: Some(lens.clone()),
+                right_params: Some(lens),
+                sync_offset: Some(0),
+                ..Default::default()
+            },
+            &mut |p| {
+                opt_steps.push(p.step);
+                if p.step == CalibrationStep::Optimizing
+                    && opt_steps
+                        .iter()
+                        .filter(|&&s| s == CalibrationStep::Optimizing)
+                        .count()
+                        >= 2
+                {
+                    opt_cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &opt_cancel,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(opt_err, CalibrateVideosError::Cancelled),
+            "expected Cancelled during Optimizing, got {opt_err:?}"
+        );
+        assert!(opt_steps.contains(&CalibrationStep::Optimizing));
+    }
+}

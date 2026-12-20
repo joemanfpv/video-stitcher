@@ -31,10 +31,14 @@ serde_json = "1"
 thiserror = "2"
 tracing = { version = "0.1", optional = true }
 reco-io = { path = "../reco-io", optional = true }
+# Upstream Reco's direct (pixel-overlap) calibrator, vendored in
+# third_party/reco-upstream (see its README). Behind the `direct` feature.
+upstream-calibrate = { package = "upstream-reco-calibrate", path = "../../third_party/reco-upstream/crates/reco-calibrate", optional = true }
 
 [features]
 profiling = ["dep:tracing", "reco-core/profiling"]
 io = ["dep:reco-io"]
+direct = ["dep:upstream-calibrate"]
 
 [dev-dependencies]
 approx = "0.5"

@@ -33,6 +33,15 @@ const EPSILON: f64 = 1e-6;
 /// Errors produced by [`MatchCalibration::validate`].
 #[derive(Debug, Error)]
 pub enum CalibrationError {
+    /// A [`RigLayout`] needs both cameras at the same resolution.
+    #[error("rig layout needs both cameras the same size, got {left:?} and {right:?}")]
+    RigSizeMismatch {
+        /// Left camera `(width, height)`.
+        left: (u32, u32),
+        /// Right camera `(width, height)`.
+        right: (u32, u32),
+    },
+
     /// A required dimension (width or height) is zero.
     #[error("{camera} camera {field} must be > 0, got {value}")]
     ZeroDimension {
@@ -383,6 +392,104 @@ pub struct MatchCalibration {
     /// previous hard-coded renderer default.
     #[serde(default = "default_blend_width")]
     pub blend_width: f32,
+
+    /// Shared-viewpoint camera layout. When present the renderer places
+    /// the cameras by these rotations and ignores [`layout`](Self::layout).
+    ///
+    /// Absent in calibrations that use the two-plane layout, including all
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rig: Option<RigLayout>,
+}
+
+/// Shared-viewpoint camera layout: both cameras treated as sitting at one
+/// point, each turned its own way.
+///
+/// Each rotation is an axis-angle (Rodrigues) vector in radians taking
+/// rig-frame rays into that camera's frame. Both frames are `+X` right,
+/// `+Y` up, `-Z` forward, the convention of upstream Reco's `camera-rig`
+/// projection, so its calibrations carry over unchanged (see
+/// [`MatchCalibration::from_camera_rig_json`]). Rig tilt and roll
+/// ([`MatchCalibration::rig_tilt`], [`MatchCalibration::rig_roll`]) level
+/// the rig frame as they level the plane layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RigLayout {
+    /// Left camera rotation, rig frame to camera frame.
+    pub left_rotation: [f64; 3],
+    /// Right camera rotation, rig frame to camera frame.
+    pub right_rotation: [f64; 3],
+}
+
+impl RigLayout {
+    /// Matrix of an axis-angle `rotation` (rig frame to camera frame).
+    pub fn rotation_matrix(rotation: [f64; 3]) -> nalgebra::Matrix3<f64> {
+        nalgebra::Rotation3::new(nalgebra::Vector3::from(rotation)).into_inner()
+    }
+}
+
+/// Plane layout stored alongside a [`RigLayout`]. Unused while the rig is
+/// set; it only keeps the file readable by builds without rig support.
+const RIG_PLACEHOLDER_LAYOUT: PlaneLayout = PlaneLayout {
+    camera_axis_offset: 0.25,
+    intersect: 0.5,
+    x_ty: 0.0,
+    x_rz: 0.0,
+    z_rx: 0.0,
+    x_rx: 0.0,
+    z_rz: 0.0,
+};
+
+/// Upstream Reco calibration document (schema v3), the parts read by
+/// [`MatchCalibration::from_camera_rig_json`]. Unknown fields are ignored.
+#[derive(Deserialize)]
+struct RigFile {
+    schema_version: u32,
+    lenses: Vec<RigFileLens>,
+    projection: RigFileProjection,
+    #[serde(default)]
+    framing: RigFileFraming,
+    #[serde(default)]
+    sync_offset: i64,
+    #[serde(default)]
+    sync_drift_ppm: f64,
+}
+
+#[derive(Deserialize)]
+struct RigFileLens {
+    width: u32,
+    height: u32,
+    fx: f64,
+    fy: f64,
+    cx: f64,
+    cy: f64,
+    distortion: [f64; 4],
+    #[serde(default = "default_lens_correction_amount")]
+    correction: f32,
+}
+
+#[derive(Deserialize)]
+struct RigFileProjection {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    cameras: Vec<RigFileCamera>,
+}
+
+#[derive(Deserialize)]
+struct RigFileCamera {
+    rotation: [f64; 3],
+    #[serde(default)]
+    seam_bias_rad: f64,
+}
+
+#[derive(Deserialize, Default)]
+struct RigFileFraming {
+    #[serde(default)]
+    yaw: f64,
+    #[serde(default)]
+    tilt: f64,
+    #[serde(default)]
+    roll: f64,
 }
 
 /// Backward-compatible default for [`MatchCalibration::lens_correction_amount`]
@@ -431,7 +538,108 @@ impl MatchCalibration {
             });
         }
 
-        let cal: Self = serde_json::from_str(&json).map_err(CalibrationLoadError::Parse)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&json).map_err(CalibrationLoadError::Parse)?;
+        let cal = if value.get("schema_version").is_some() {
+            Self::from_camera_rig_json(&json)?
+        } else {
+            serde_json::from_value(value).map_err(CalibrationLoadError::Parse)?
+        };
+        cal.validate()?;
+        Ok(cal)
+    }
+
+    /// Read an upstream Reco calibration (schema v3, two-camera
+    /// `camera-rig` projection) as a calibration with a [`RigLayout`].
+    ///
+    /// Takes the lenses, camera rotations, rig tilt and roll, sync offset
+    /// and lens correction. Not carried over, with a warning when set:
+    /// per-camera seam bias (the seam is placed by
+    /// [`projection::seam`](crate::projection::seam)) and clock drift.
+    /// The seam blend width keeps this crate's default, since upstream's is
+    /// in different units.
+    ///
+    /// # Errors
+    ///
+    /// [`CalibrationLoadError::Parse`] for malformed JSON and
+    /// [`CalibrationLoadError::Unsupported`] for documents this layout
+    /// can't represent (other schema versions or projections, camera
+    /// counts other than two, a framing yaw, or per-lens correction
+    /// amounts that differ). The result is validated.
+    pub fn from_camera_rig_json(json: &str) -> Result<Self, CalibrationLoadError> {
+        let file: RigFile = serde_json::from_str(json).map_err(CalibrationLoadError::Parse)?;
+        let unsupported = |why: String| Err(CalibrationLoadError::Unsupported(why));
+        if file.schema_version != 3 {
+            return unsupported(format!(
+                "schema version {} (only 3 is read)",
+                file.schema_version
+            ));
+        }
+        if file.projection.kind != "camera-rig" {
+            return unsupported(format!(
+                "projection '{}' (only 'camera-rig' is read)",
+                file.projection.kind
+            ));
+        }
+        if file.lenses.len() != 2 || file.projection.cameras.len() != 2 {
+            return unsupported(format!(
+                "{} lenses and {} cameras (two of each are needed)",
+                file.lenses.len(),
+                file.projection.cameras.len()
+            ));
+        }
+        if file.framing.yaw != 0.0 {
+            return unsupported(format!(
+                "framing yaw {} (only 0 is supported)",
+                file.framing.yaw
+            ));
+        }
+        if file.lenses[0].correction != file.lenses[1].correction {
+            return unsupported(format!(
+                "different lens correction per camera ({} and {})",
+                file.lenses[0].correction, file.lenses[1].correction
+            ));
+        }
+        if file
+            .projection
+            .cameras
+            .iter()
+            .any(|c| c.seam_bias_rad != 0.0)
+        {
+            log::warn!(
+                "calibration: per-camera seam bias is not used; the seam is placed automatically"
+            );
+        }
+        if file.sync_drift_ppm != 0.0 {
+            log::warn!(
+                "calibration: clock drift ({} ppm) is not used",
+                file.sync_drift_ppm
+            );
+        }
+        let params = |l: &RigFileLens| CameraParams {
+            width: l.width,
+            height: l.height,
+            fx: l.fx,
+            fy: l.fy,
+            cx: l.cx,
+            cy: l.cy,
+            d: l.distortion,
+        };
+        let cal = Self {
+            left: params(&file.lenses[0]),
+            right: params(&file.lenses[1]),
+            layout: RIG_PLACEHOLDER_LAYOUT,
+            rig_tilt: file.framing.tilt,
+            rig_roll: file.framing.roll,
+            sync_offset: file.sync_offset,
+            field_roi: None,
+            lens_correction_amount: file.lenses[0].correction,
+            blend_width: default_blend_width(),
+            rig: Some(RigLayout {
+                left_rotation: file.projection.cameras[0].rotation,
+                right_rotation: file.projection.cameras[1].rotation,
+            }),
+        };
         cal.validate()?;
         Ok(cal)
     }
@@ -461,6 +669,25 @@ impl MatchCalibration {
         validate_camera_params(&self.left, "left")?;
         validate_camera_params(&self.right, "right")?;
         validate_layout(&self.layout)?;
+        if let Some(rig) = &self.rig {
+            for (name, rotation) in [
+                ("rig.left_rotation", rig.left_rotation),
+                ("rig.right_rotation", rig.right_rotation),
+            ] {
+                if let Some(v) = rotation.iter().find(|v| !v.is_finite()) {
+                    return Err(CalibrationError::NonFiniteFloat {
+                        field: name.to_string(),
+                        value: v.to_string(),
+                    });
+                }
+            }
+            if (self.left.width, self.left.height) != (self.right.width, self.right.height) {
+                return Err(CalibrationError::RigSizeMismatch {
+                    left: (self.left.width, self.left.height),
+                    right: (self.right.width, self.right.height),
+                });
+            }
+        }
         if !self.rig_tilt.is_finite() {
             return Err(CalibrationError::NonFiniteFloat {
                 field: "rig_tilt".to_string(),
@@ -529,6 +756,9 @@ pub enum CalibrationLoadError {
     /// Calibration values are invalid.
     #[error("calibration validation failed: {0}")]
     Invalid(#[from] CalibrationError),
+    /// A calibration document this build can't represent.
+    #[error("unsupported calibration: {0}")]
+    Unsupported(String),
 }
 
 /// Validates a single camera's intrinsic parameters.
@@ -847,6 +1077,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 
@@ -1028,6 +1259,7 @@ mod tests {
             // dropped field would change the round-tripped value.
             lens_correction_amount: 0.0,
             blend_width: 0.123,
+            rig: None,
         };
 
         let json = serde_json::to_string(&cal).unwrap();
@@ -1092,5 +1324,55 @@ mod tests {
         cal.sync_offset = 100_001;
         let err = cal.validate().unwrap_err();
         assert!(matches!(err, CalibrationError::SyncOffsetOutOfRange { .. }));
+    }
+
+    /// An upstream camera-rig document (trimmed from a real Game 2 file).
+    const RIG_V3: &str = r#"{"schema_version": 3,
+        "lenses": [
+          {"width": 2688, "height": 1520, "fx": 1547.38, "fy": 1546.98, "cx": 1344.0, "cy": 766.8,
+           "distortion": [-0.1177, -0.0212, 0.0193, -0.0054], "correction": 1.0},
+          {"width": 2688, "height": 1520, "fx": 1523.68, "fy": 1523.28, "cx": 1344.0, "cy": 718.3,
+           "distortion": [-0.0725, -0.0503, 0.0227, -0.0008], "correction": 1.0}],
+        "projection": {"type": "camera-rig", "cameras": [
+          {"rotation": [0.0, -0.6075, 0.0], "seam_bias_rad": 0.0},
+          {"rotation": [0.0044, 0.6075, -0.0039], "seam_bias_rad": 0.0}], "blend_width_rad": 0.05},
+        "framing": {"yaw": 0.0, "tilt": 0.52, "roll": -0.1486},
+        "sync_offset": 3, "sync_drift_ppm": 0.0,
+        "metadata": {"saved_at": "2026-12-19T16:03:01Z"}}"#;
+
+    #[test]
+    fn reads_upstream_camera_rig_calibration() {
+        let cal = MatchCalibration::from_camera_rig_json(RIG_V3).unwrap();
+        let rig = cal.rig.as_ref().unwrap();
+        assert_eq!(rig.left_rotation, [0.0, -0.6075, 0.0]);
+        assert_eq!(rig.right_rotation, [0.0044, 0.6075, -0.0039]);
+        assert_eq!((cal.left.fx, cal.right.cy), (1547.38, 718.3));
+        assert_eq!(
+            (cal.rig_tilt, cal.rig_roll, cal.sync_offset),
+            (0.52, -0.1486, 3)
+        );
+        // Round-trips through this crate's own format.
+        let back: MatchCalibration = serde_json::from_str(&cal.to_json_pretty()).unwrap();
+        assert_eq!(back.rig, cal.rig);
+        // Files without the field keep the plane layout.
+        let plain = serde_json::to_string(&MatchCalibration { rig: None, ..cal }).unwrap();
+        assert!(!plain.contains("\"rig\""));
+    }
+
+    #[test]
+    fn rejects_upstream_documents_it_cannot_represent() {
+        let bad = [
+            RIG_V3.replace("\"schema_version\": 3", "\"schema_version\": 2"),
+            RIG_V3.replace("camera-rig", "panini"),
+            RIG_V3.replace("\"yaw\": 0.0", "\"yaw\": 0.2"),
+            RIG_V3.replacen("\"correction\": 1.0", "\"correction\": 0.5", 1),
+            RIG_V3.replacen("\"width\": 2688", "\"width\": 1920", 1),
+        ];
+        for json in bad {
+            assert!(
+                MatchCalibration::from_camera_rig_json(&json).is_err(),
+                "{json}"
+            );
+        }
     }
 }

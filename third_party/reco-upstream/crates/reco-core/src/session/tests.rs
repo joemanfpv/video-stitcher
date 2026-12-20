@@ -1,0 +1,4597 @@
+//! Consolidated high-signal behavioral and oracle tests for unified [`Session`].
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use std::time::Instant;
+
+use super::*;
+use crate::calibration::{Calibration, Framing, Lens};
+use crate::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+use crate::detect::mapped_detection::MappedDetection;
+use crate::detect::panner::{PanContext, Panner};
+use crate::detect::tracker::{TrackState, TrackedEntity, Tracker, WorldState};
+use crate::geometry::{CameraIndex, RenderPose, WorldPose};
+use crate::projection::{CameraRig, Cylinder};
+use crate::sink::{OutputFrame, OutputSink, PixelFormat, SinkError, SinkInput};
+use crate::source::{
+    CaptureTiming, FrameSet, FrameSource, Nv12Data, SourceError, SourceFrame, SourceInfo,
+    StreamLayout, Yuv420pData,
+};
+#[cfg(feature = "gpu")]
+use crate::stitch::test_support::{gpu_or_skip, tex2d};
+use crate::stitch::test_support::{rp, vp};
+use crate::stitch::{CpuExecutor, Executor};
+use crate::telemetry::{SessionHealthStatus, SinkHealth, TelemetrySink, TelemetrySnapshot};
+
+const W: u32 = 32;
+const H: u32 = 16;
+
+type Captured = Arc<Mutex<Vec<(Vec<u8>, (u32, u32), Option<i64>)>>>;
+type ObservedTicks = Arc<Mutex<Vec<(Vec<usize>, Vec<usize>)>>>;
+type DetCalls = Arc<Mutex<Vec<(usize, u8)>>>;
+
+fn stereo_cal() -> Calibration {
+    Calibration::new(
+        vec![Lens::flat(W, H); 2],
+        CameraRig::dual_yaw(60.0_f64.to_radians(), 0.05),
+        Framing::default(),
+    )
+}
+
+fn cpu_session(cal: Calibration) -> Session {
+    let n = cal.projection.camera_count();
+    Session::with_executor(Executor::Cpu(Box::new(
+        CpuExecutor::new(cal, vp(W, H), vec![(W, H); n], false).unwrap(),
+    )))
+}
+
+fn stereo_session() -> Session {
+    let mut s = cpu_session(stereo_cal());
+    s.set_constrained_look(false);
+    s
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_session(
+    gpu: &crate::gpu::GpuContext,
+    input: crate::render::renderer::InputFormat,
+    output: crate::gpu::OutputFormat,
+) -> Session {
+    let mut s = Session::with_gpu(
+        gpu.clone(),
+        SessionConfig {
+            calibration: stereo_cal(),
+            viewport_size: vp(W, H),
+            stream_layout: StreamLayout::separate(vec![(W, H); 2]),
+            input_format: input,
+            output_format: output,
+        },
+    )
+    .unwrap();
+    s.set_constrained_look(false);
+    s
+}
+
+fn nv12_img(size: (u32, u32), v: u8) -> Nv12Data {
+    let n = (size.0 * size.1) as usize;
+    Nv12Data {
+        size,
+        y: vec![v; n],
+        uv: vec![128; n / 2],
+    }
+}
+
+fn yuv_img(size: (u32, u32), v: u8) -> Yuv420pData {
+    let n = (size.0 * size.1) as usize;
+    Yuv420pData {
+        size,
+        y: vec![v; n],
+        u: vec![128; n / 4],
+        v: vec![128; n / 4],
+    }
+}
+
+fn yuv_frame(markers: &[u8], nv12: bool) -> FrameSet {
+    if nv12 {
+        FrameSet::Nv12(
+            markers
+                .iter()
+                .map(|&v| Arc::new(nv12_img((W, H), v)))
+                .collect(),
+        )
+    } else {
+        FrameSet::Yuv420p(
+            markers
+                .iter()
+                .map(|&v| Arc::new(yuv_img((W, H), v)))
+                .collect(),
+        )
+    }
+}
+
+fn sf(images: FrameSet, pts_us: Option<i64>, capture: Option<CaptureTiming>) -> SourceFrame {
+    SourceFrame {
+        images,
+        pts_us,
+        capture,
+    }
+}
+
+fn ct(times_us: Vec<i64>, at_us: i64, max_age_us: Option<u64>) -> CaptureTiming {
+    CaptureTiming {
+        times_us,
+        at_us,
+        max_age_us,
+    }
+}
+
+fn run_all(s: &mut Session, frames: Vec<SourceFrame>) -> Result<RunResult, SessionError> {
+    s.run(
+        &mut TestSource::from_frames(frames),
+        u64::MAX,
+        &AtomicBool::new(false),
+        None,
+    )
+}
+
+fn attach_sink(
+    s: &mut Session,
+    name: &'static str,
+    opts: SinkOptions,
+) -> (Captured, Arc<AtomicUsize>) {
+    let (sink, cap, fin) = TestSink::new(name);
+    s.add_sink(Box::new(sink), opts).unwrap();
+    (cap, fin)
+}
+
+fn setup_ai_probe(s: &mut Session, interval: u64, depth: usize) -> (DetCalls, ObservedTicks) {
+    let (calls, obs) = (DetCalls::default(), ObservedTicks::default());
+    let (panner, _) = TestPanner::new(WorldPose::default());
+    s.set_detector(Box::new(TestDetector::new(calls.clone())));
+    s.set_player_tracker(Box::new(ObservationProbe {
+        seen: obs.clone(),
+        resets: Arc::default(),
+        calls: 0,
+    }));
+    s.set_panner(Box::new(panner));
+    s.set_detection_interval(interval);
+    s.set_lookahead(depth, usize::MAX);
+    (calls, obs)
+}
+
+fn assert_run_completion(
+    mut make: impl FnMut() -> Session,
+    limit: u64,
+    cancel_mid: u64,
+    check_pan: bool,
+) {
+    for depth in [0, 4] {
+        for cancel_after in [None, Some(0), Some(cancel_mid)] {
+            let mut s = make();
+            let pan = if check_pan {
+                let (p, stats) = TestPanner::new(WorldPose::default());
+                s.set_panner(Box::new(p));
+                Some(stats)
+            } else {
+                None
+            };
+            s.set_lookahead(depth, usize::MAX);
+            let flag = Arc::new(AtomicBool::new(cancel_after == Some(0)));
+            let sig = flag.clone();
+            let cb: ProgressCallback = Box::new(move |p| {
+                if cancel_after == Some(p.frames_completed) {
+                    sig.store(true, Ordering::Relaxed);
+                }
+            });
+            let res = s
+                .run(&mut TestSource::stereo(10), limit, &flag, Some(cb))
+                .unwrap();
+            let exp_c = if cancel_after.is_some() {
+                RunCompletion::Cancelled
+            } else {
+                RunCompletion::Completed
+            };
+            assert_eq!(
+                (res.completion, res.frames_processed),
+                (exp_c, cancel_after.unwrap_or(limit))
+            );
+            if let Some(pan) = pan
+                && cancel_after.is_none()
+            {
+                assert_eq!(pan.updates.load(Ordering::Relaxed), limit as usize);
+                if depth > 0 {
+                    assert_eq!(pan.futures.lock().unwrap()[0], depth);
+                }
+            }
+            s.finish().unwrap();
+        }
+    }
+}
+
+struct TestSource {
+    frames: VecDeque<SourceFrame>,
+    fps: f64,
+    eof_hit: Option<Arc<AtomicBool>>,
+    gpu_resident: bool,
+}
+
+impl TestSource {
+    fn stereo(count: usize) -> Self {
+        let frames = (0..count)
+            .map(|i| {
+                let v = (32 + (i * 17) % 180) as u8;
+                SourceFrame::untimed(yuv_frame(&[v, v.wrapping_add(30)], false))
+            })
+            .collect();
+        Self {
+            frames,
+            fps: 30.0,
+            eof_hit: None,
+            gpu_resident: false,
+        }
+    }
+    fn from_frames(frames: Vec<SourceFrame>) -> Self {
+        Self {
+            frames: frames.into(),
+            fps: 30.0,
+            eof_hit: None,
+            gpu_resident: false,
+        }
+    }
+}
+
+impl FrameSource for TestSource {
+    fn info(&self) -> SourceInfo {
+        SourceInfo {
+            layout: StreamLayout::separate(vec![(W, H); 2]),
+            fps: self.fps,
+            fps_rational: Some((self.fps.round().max(1.0) as i32, 1)),
+            total_frames: Some(self.frames.len() as u64),
+        }
+    }
+    fn is_gpu_resident(&self) -> bool {
+        self.gpu_resident
+    }
+    fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+        let next = self.frames.pop_front();
+        if next.is_none()
+            && let Some(flag) = &self.eof_hit
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        Ok(next)
+    }
+}
+
+struct TestSink {
+    name: &'static str,
+    format: PixelFormat,
+    expected_dims: Option<(u32, u32)>,
+    captured: Captured,
+    fail_on: Option<usize>,
+    cancel_on: Option<usize>,
+    fail_finish: bool,
+    delay: Duration,
+    seen: usize,
+    finish_calls: Arc<AtomicUsize>,
+}
+
+impl TestSink {
+    fn new(name: &'static str) -> (Self, Captured, Arc<AtomicUsize>) {
+        let (captured, finish_calls) = (Captured::default(), Arc::new(AtomicUsize::new(0)));
+        let s = Self {
+            name,
+            format: PixelFormat::Nv12,
+            expected_dims: None,
+            captured: captured.clone(),
+            fail_on: None,
+            cancel_on: None,
+            fail_finish: false,
+            delay: Duration::ZERO,
+            seen: 0,
+            finish_calls: finish_calls.clone(),
+        };
+        (s, captured, finish_calls)
+    }
+}
+
+impl OutputSink for TestSink {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn wants(&self) -> SinkInput {
+        SinkInput::CpuBytes(self.format)
+    }
+    fn expected_dims(&self) -> Option<(u32, u32)> {
+        self.expected_dims
+    }
+    fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+        assert_eq!(frame.format, self.format);
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        let idx = self.seen;
+        self.seen += 1;
+        if self.cancel_on == Some(idx) {
+            return Err(SinkError::Cancelled);
+        }
+        if self.fail_on == Some(idx) {
+            return Err(SinkError::Consume {
+                frame_index: Some(idx as u64),
+                reason: "injected consume error".into(),
+            });
+        }
+        self.captured.lock().unwrap().push((
+            frame.data.to_vec(),
+            (frame.width, frame.height),
+            frame.pts_us,
+        ));
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), SinkError> {
+        self.finish_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_finish {
+            return Err(SinkError::Finish {
+                reason: "injected finish error".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+struct TestDetector {
+    calls: DetCalls,
+    fail_call: Option<(usize, usize)>,
+    unsupported_call: Option<(usize, usize)>,
+    empty_call: Option<usize>,
+    count: usize,
+}
+
+impl TestDetector {
+    fn new(calls: DetCalls) -> Self {
+        Self {
+            calls,
+            fail_call: None,
+            unsupported_call: None,
+            empty_call: None,
+            count: 0,
+        }
+    }
+}
+
+impl Detector for TestDetector {
+    fn name(&self) -> &'static str {
+        "test-detector"
+    }
+    fn detect(
+        &mut self,
+        camera: usize,
+        frame: &DetectorFrame<'_>,
+    ) -> Result<Vec<Detection>, DetectorError> {
+        let marker = match frame {
+            DetectorFrame::Yuv(v) => v.y[0],
+            _ => 255,
+        };
+        let call = self.count;
+        self.count += 1;
+        self.calls.lock().unwrap().push((camera, marker));
+        if self.unsupported_call == Some((call, camera)) {
+            return Err(DetectorError::UnsupportedFrameKind);
+        }
+        if self.fail_call == Some((call, camera)) {
+            return Err(DetectorError::InferenceFailed("transient".into()));
+        }
+        if self.empty_call == Some(call) {
+            return Ok(vec![]);
+        }
+        Ok(vec![Detection {
+            camera,
+            class_id: 0,
+            confidence: 0.9,
+            center_x: 0.5,
+            center_y: 0.5,
+            width: 0.05,
+            height: 0.05,
+        }])
+    }
+}
+
+struct ObservationProbe {
+    seen: ObservedTicks,
+    resets: Arc<AtomicUsize>,
+    calls: u64,
+}
+impl Tracker for ObservationProbe {
+    fn update(
+        &mut self,
+        dets: &[MappedDetection],
+        fresh: &[CameraIndex],
+        _: f64,
+    ) -> Vec<TrackedEntity> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((dets.iter().map(|d| d.camera).collect(), fresh.to_vec()));
+        self.calls += 1;
+        vec![TrackedEntity {
+            id: 1,
+            class_id: 0,
+            yaw: 0.1 * self.calls as f32,
+            pitch: 0.0,
+            confidence: 0.9,
+            state: TrackState::Tracking,
+            age_frames: self.calls,
+            origin: 0,
+        }]
+    }
+    fn reset(&mut self) {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+    }
+    fn class_id(&self) -> u16 {
+        0
+    }
+}
+
+#[derive(Clone, Default)]
+struct PannerStats {
+    updates: Arc<AtomicUsize>,
+    resets: Arc<AtomicUsize>,
+    futures: Arc<Mutex<Vec<usize>>>,
+}
+struct TestPanner(WorldPose, PannerStats);
+impl TestPanner {
+    fn new(pose: WorldPose) -> (Self, PannerStats) {
+        let stats = PannerStats::default();
+        (Self(pose, stats.clone()), stats)
+    }
+}
+impl Panner for TestPanner {
+    fn decide(&mut self, _: &WorldState, _: &PanContext<'_>) -> WorldPose {
+        self.1.updates.fetch_add(1, Ordering::Relaxed);
+        self.1.futures.lock().unwrap().push(0);
+        self.0
+    }
+    fn decide_with_lookahead(
+        &mut self,
+        _: &WorldState,
+        future: &[WorldState],
+        _: &PanContext<'_>,
+    ) -> WorldPose {
+        self.1.updates.fetch_add(1, Ordering::Relaxed);
+        self.1.futures.lock().unwrap().push(future.len());
+        self.0
+    }
+    fn reset(&mut self) {
+        self.1.resets.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct SnapshotRecorder(Arc<Mutex<Vec<TelemetrySnapshot>>>);
+impl TelemetrySink for SnapshotRecorder {
+    fn on_snapshot(&mut self, s: &TelemetrySnapshot) {
+        self.0.lock().unwrap().push(s.clone());
+    }
+}
+
+struct FilterProbe {
+    resets: Arc<AtomicUsize>,
+    retains: Arc<AtomicUsize>,
+}
+impl crate::detect::DetectionFilter for FilterProbe {
+    fn retain(
+        &mut self,
+        _: &Calibration,
+        _: &mut Vec<Detection>,
+    ) -> Result<(), crate::calibration::CalibrationError> {
+        self.retains.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn reset(&mut self) {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct EventRecorder {
+    events: Arc<Mutex<Vec<crate::detect::pipeline_event::PipelineEvent>>>,
+    fail_flush: bool,
+}
+impl crate::detect::pipeline_event::PipelineEventSink for EventRecorder {
+    fn emit(&mut self, event: crate::detect::pipeline_event::PipelineEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.fail_flush {
+            Err(std::io::Error::other("injected event flush failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn sink_runner_fanout_error_policies_backpressure_and_validation() {
+    let mut s = stereo_session();
+    for (fmt, dims) in [
+        (PixelFormat::Rgba8, None),
+        (PixelFormat::P010, None),
+        (PixelFormat::Nv12, Some((W + 16, H))),
+    ] {
+        let (mut bad, _, _) = TestSink::new("bad");
+        (bad.format, bad.expected_dims) = (fmt, dims);
+        assert!(
+            s.add_sink(Box::new(bad), SinkOptions::inline_lossy())
+                .is_err()
+        );
+    }
+
+    let (inline_ok, inline_cap, inline_fin) = TestSink::new("inline");
+    let (mut threaded_ok, threaded_cap, threaded_fin) = TestSink::new("threaded");
+    threaded_ok.delay = Duration::from_millis(15);
+    let (mut flaky, _, flaky_fin) = TestSink::new("flaky");
+    flaky.fail_on = Some(1);
+    s.set_telemetry_sink(Box::new(SnapshotRecorder(Arc::default())), 1);
+    let inline_abort = SinkOptions {
+        delivery: SinkDelivery::Inline,
+        on_error: SinkErrorPolicy::Abort,
+    };
+    s.add_sink(Box::new(inline_ok), inline_abort).unwrap();
+    s.add_sink(Box::new(threaded_ok), SinkOptions::threaded(1))
+        .unwrap();
+    s.add_sink(Box::new(flaky), SinkOptions::inline_lossy())
+        .unwrap();
+    for i in 0..4i64 {
+        let f = yuv_frame(&[(40 + i * 20) as u8, 120], false);
+        s.render_frame(&f, RenderPose::default(), Some(i * 33_333))
+            .unwrap();
+    }
+    s.finish().unwrap();
+    assert_eq!(*inline_cap.lock().unwrap(), *threaded_cap.lock().unwrap());
+    assert_eq!(inline_cap.lock().unwrap().len(), 4);
+    assert_eq!(
+        [&inline_fin, &threaded_fin, &flaky_fin].map(|c| c.load(Ordering::Relaxed)),
+        [1, 1, 1]
+    );
+    let snap = s.telemetry_snapshot();
+    assert!(
+        snap.health.status == SessionHealthStatus::Degraded && snap.health.recording_unaffected
+    );
+    assert!(
+        snap.sinks
+            .iter()
+            .any(|k| k.name == "flaky" && k.health == SinkHealth::Detached)
+    );
+    let threaded_snap = snap
+        .sinks
+        .iter()
+        .find(|k| k.name == "threaded")
+        .expect("threaded sink telemetry");
+    assert!(threaded_snap.backpressure_stalls > 0 && threaded_snap.backpressure_ms > 0.0);
+
+    // Pre-enqueue malformed frames must be rejected without poisoning threaded delivery.
+    {
+        let (sink, cap, fin) = TestSink::new("strict");
+        let mut runner = sinks::SinkRunner::new(Box::new(sink), SinkOptions::threaded(2), 0);
+        let valid_len = (W * H * 3 / 2) as usize;
+        let valid_buf = vec![77u8; valid_len];
+        for bad in [
+            OutputFrame {
+                data: &valid_buf,
+                width: W,
+                height: H,
+                format: PixelFormat::Rgba8,
+                pts_us: Some(0),
+            },
+            OutputFrame {
+                data: &valid_buf,
+                width: W + 1,
+                height: H,
+                format: PixelFormat::Nv12,
+                pts_us: Some(1),
+            },
+            OutputFrame {
+                data: &valid_buf[..valid_len - 1],
+                width: W,
+                height: H,
+                format: PixelFormat::Nv12,
+                pts_us: Some(2),
+            },
+        ] {
+            assert!(runner.deliver(bad).is_err());
+        }
+        assert_eq!(runner.telemetry().health, SinkHealth::Healthy);
+        runner
+            .deliver(OutputFrame {
+                data: &valid_buf,
+                width: W,
+                height: H,
+                format: PixelFormat::Nv12,
+                pts_us: Some(99),
+            })
+            .unwrap();
+        runner.finish().unwrap();
+        let t = runner.telemetry();
+        assert_eq!(
+            (
+                t.health,
+                t.frames_consumed,
+                t.frames_dropped,
+                fin.load(Ordering::Relaxed)
+            ),
+            (SinkHealth::Finished, 1, 0, 1)
+        );
+        assert_eq!(cap.lock().unwrap().len(), 1);
+    }
+
+    // Inline + Abort consume error must not fabricate a failure during subsequent finish().
+    {
+        let mut s = stereo_session();
+        let (mut failing, _, fin_fail) = TestSink::new("inline-fail");
+        failing.fail_on = Some(0);
+        s.add_sink(Box::new(failing), inline_abort).unwrap();
+        assert!(
+            s.render_frame(&yuv_frame(&[40, 80], false), RenderPose::default(), Some(0))
+                .is_err()
+        );
+        s.finish().unwrap();
+        assert_eq!(fin_fail.load(Ordering::Relaxed), 1);
+        assert!(
+            s.telemetry_snapshot()
+                .sinks
+                .iter()
+                .any(|k| k.name == "inline-fail" && k.health == SinkHealth::Failed)
+        );
+    }
+
+    for cancel in [false, true] {
+        let mut s = stereo_session();
+        let (mut failing, _, fin_fail) = TestSink::new("fail");
+        if cancel {
+            failing.cancel_on = Some(0);
+        } else {
+            failing.fail_on = Some(0);
+        }
+        let (second, _, fin_second) = TestSink::new("second");
+        s.add_sink(Box::new(failing), SinkOptions::threaded(1))
+            .unwrap();
+        s.add_sink(Box::new(second), SinkOptions::inline_lossy())
+            .unwrap();
+        let mut err = None;
+        for i in 0..8 {
+            if let Err(e) = s.render_frame(
+                &yuv_frame(&[80, 140], false),
+                RenderPose::default(),
+                Some(i * 1000),
+            ) {
+                err = Some(e);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let err = err.unwrap_or_else(|| s.finish().unwrap_err());
+        let _ = s.finish();
+        assert!(if cancel {
+            matches!(err, SessionError::Sink(SinkError::Cancelled))
+        } else {
+            err.to_string().contains("injected consume error")
+        });
+        assert_eq!(
+            (
+                fin_fail.load(Ordering::Relaxed),
+                fin_second.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+    }
+
+    let mut s = stereo_session();
+    let (mut f1, _, c1) = TestSink::new("f1");
+    f1.fail_finish = true;
+    let (f2, _, c2) = TestSink::new("f2");
+    s.add_sink(Box::new(f1), inline_abort).unwrap();
+    s.add_sink(Box::new(f2), inline_abort).unwrap();
+    assert!(s.finish_sinks().is_err());
+    assert_eq!(
+        (c1.load(Ordering::Relaxed), c2.load(Ordering::Relaxed)),
+        (1, 1)
+    );
+}
+
+#[test]
+fn live_calibration_hotswap_rollback_reset_and_coverage_motion() {
+    let mono = Calibration::new(
+        vec![Lens::flat(W, H)],
+        Cylinder::symmetric_deg(180.0, 90.0),
+        Framing::default(),
+    );
+    for cal in [stereo_cal(), mono] {
+        let mut s = cpu_session(cal);
+        let trk_resets = Arc::new(AtomicUsize::new(0));
+        let (panner, pan) = TestPanner::new(WorldPose::default());
+        s.set_player_tracker(Box::new(ObservationProbe {
+            seen: Arc::default(),
+            resets: trk_resets.clone(),
+            calls: 0,
+        }));
+        s.set_panner(Box::new(panner));
+        let max_fov = s.prepare_coverage().unwrap();
+        let before = s.calibration().clone();
+        let mut invalid = before.clone();
+        invalid.framing.yaw = f64::NAN;
+        assert!(
+            s.update_calibration(invalid.clone()).is_err()
+                && s.update_calibration_preview(invalid).is_err()
+        );
+        assert_eq!(
+            (
+                s.calibration(),
+                s.coverage_max_fov_degrees(),
+                trk_resets.load(Ordering::Relaxed)
+            ),
+            (&before, Some(max_fov), 0)
+        );
+
+        let mut blend = before.clone();
+        blend.metadata = Some(crate::calibration::CalibrationMetadata {
+            saved_at: "2026-01-01T00:00:00Z".into(),
+            software_version: "test".into(),
+            lens_profile_id: None,
+            source_footage: vec![],
+        });
+        if let Some(rig) = blend.projection.camera_rig_mut() {
+            rig.blend_width_rad = 0.08;
+        }
+        s.update_calibration(blend).unwrap();
+        assert_eq!(
+            (
+                trk_resets.load(Ordering::Relaxed),
+                pan.resets.load(Ordering::Relaxed)
+            ),
+            (0, 0)
+        );
+
+        let mut geom = s.calibration().clone();
+        geom.framing.yaw += 0.1;
+        s.update_calibration(geom).unwrap();
+        assert_eq!(
+            (
+                trk_resets.load(Ordering::Relaxed),
+                pan.resets.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+    }
+
+    // With a DetectionFilter attached, metadata-only edits preserve tracking while blend edits reset it.
+    {
+        let mut s = stereo_session();
+        let trk_resets = Arc::new(AtomicUsize::new(0));
+        let filter_resets = Arc::new(AtomicUsize::new(0));
+        let filter_retains = Arc::new(AtomicUsize::new(0));
+        s.set_detector(Box::new(TestDetector::new(Arc::default())));
+        s.set_player_tracker(Box::new(ObservationProbe {
+            seen: Arc::default(),
+            resets: trk_resets.clone(),
+            calls: 0,
+        }));
+        s.set_detection_filter(Some(Box::new(FilterProbe {
+            resets: filter_resets.clone(),
+            retains: filter_retains.clone(),
+        })));
+        s.run_cpu_detection(&yuv_frame(&[10, 20], false), &[])
+            .unwrap();
+        assert_eq!(filter_retains.load(Ordering::Relaxed), 1);
+
+        let mut meta_only = s.calibration().clone();
+        meta_only.metadata = Some(crate::calibration::CalibrationMetadata {
+            saved_at: "2026-01-01T00:00:00Z".into(),
+            software_version: "test".into(),
+            lens_profile_id: None,
+            source_footage: vec![],
+        });
+        s.update_calibration(meta_only).unwrap();
+        assert_eq!(
+            (
+                trk_resets.load(Ordering::Relaxed),
+                filter_resets.load(Ordering::Relaxed)
+            ),
+            (0, 0)
+        );
+
+        let mut blend_edit = s.calibration().clone();
+        blend_edit
+            .projection
+            .camera_rig_mut()
+            .unwrap()
+            .blend_width_rad = 0.09;
+        s.update_calibration(blend_edit).unwrap();
+        assert_eq!(
+            (
+                trk_resets.load(Ordering::Relaxed),
+                filter_resets.load(Ordering::Relaxed)
+            ),
+            (1, 1)
+        );
+    }
+
+    let mut s = cpu_session(stereo_cal());
+    let clamped = s
+        .constrain_render_pose(RenderPose::default(), rp(2.5, 1.5, 160.0))
+        .unwrap();
+    assert!(clamped.fov_degrees <= s.coverage_max_fov_degrees().unwrap() + 1e-3);
+    assert!(s.advance_render_pose(0.0).is_err());
+    assert!(
+        s.constrain_render_pose(RenderPose::default(), rp(f32::NAN, 0.0, 60.0))
+            .is_err()
+    );
+    assert!(s.coverage_motion.as_ref().unwrap().current().is_none());
+    let _ = s.advance_render_pose(1.0 / 30.0).unwrap();
+    assert!(s.coverage_motion.as_ref().unwrap().current().is_some());
+    assert!(
+        s.coverage_motion
+            .as_ref()
+            .unwrap()
+            .clone_reset()
+            .current()
+            .is_none()
+    );
+
+    let before_cap = s.coverage_max_fov_degrees().unwrap();
+    s.resize(W * 2, H * 2).unwrap();
+    assert_eq!(s.coverage_max_fov_degrees(), Some(before_cap));
+    s.resize_preview(W * 2, H * 4).unwrap();
+    assert!(s.coverage_max_fov_degrees().is_none() && s.prepare_coverage().unwrap() > 0.0);
+    s.resize(W * 2, H * 2).unwrap();
+    assert!(s.coverage_max_fov_degrees().is_some());
+
+    // Mixed automatic + explicit renders must keep coverage clock continuous without
+    // an intervening advance_render_pose, and direct advance_pose must continue cleanly.
+    let mut mix = cpu_session(stereo_cal());
+    let frame = yuv_frame(&[100, 140], false);
+    mix.submit_frame(&frame, 1.0 / 30.0).unwrap();
+    mix.render_frame(&frame, RenderPose::default(), Some(100))
+        .unwrap();
+    mix.submit_frame(&frame, 1.0 / 30.0).unwrap();
+    assert_eq!(mix.frame_count(), 3);
+    let direct_3 = mix
+        .advance_pose(WorldPose::default(), 3, 1.0 / 30.0)
+        .unwrap();
+    assert_eq!(
+        mix.advance_pose(WorldPose::default(), 3, 1.0 / 30.0)
+            .unwrap(),
+        direct_3
+    );
+    assert!(
+        mix.advance_pose(WorldPose::default(), 99, 1.0 / 30.0)
+            .is_err()
+    );
+
+    // Same-frame advance_render_pose remains idempotent.
+    let mut idem = cpu_session(stereo_cal());
+    let p0 = idem.advance_render_pose(1.0 / 30.0).unwrap();
+    assert_eq!(idem.advance_render_pose(1.0 / 30.0).unwrap(), p0);
+
+    // Fixed-dimension sinks must reject incompatible Session::resize calls.
+    let mut fixed = cpu_session(stereo_cal());
+    let (mut fixed_sink, _, _) = TestSink::new("fixed");
+    fixed_sink.expected_dims = Some(fixed.delivery_dims());
+    fixed
+        .add_sink(Box::new(fixed_sink), SinkOptions::inline_lossy())
+        .unwrap();
+    assert!(fixed.resize(W * 2, H * 2).is_none());
+    assert!(fixed.resize(H, W).is_none());
+    assert_eq!(fixed.output_dims(), (W, H));
+    fixed.finish_sinks().unwrap();
+    assert_eq!(fixed.resize(W * 2, H * 2), Some((W * 2, H * 2)));
+
+    let mut broken = s.calibration().clone();
+    broken.lenses.iter_mut().for_each(|l| l.cx = 1e9);
+    s.update_calibration_preview(broken).unwrap();
+    assert!(s.prepare_coverage().is_err() && s.prepare_coverage().is_err());
+    s.update_calibration_preview(stereo_cal()).unwrap();
+    assert!(s.prepare_coverage().is_ok());
+
+    let (sink, _, _) = TestSink::new("rec");
+    s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+        .unwrap();
+    assert!(s.resize_preview(64, 32).is_err());
+    s.finish_sinks().unwrap();
+    s.resize_preview(64, 32).unwrap();
+    assert_eq!(s.output_dims(), (64, 32));
+}
+
+#[test]
+fn unified_batch_loop_lookahead_budget_completion_and_validation() {
+    assert_eq!(
+        (
+            compute_frame_limit(Some(10.0), Some(5), 30.0),
+            compute_frame_limit(Some(2.0), None, 30.0),
+            compute_frame_limit(None, None, 30.0),
+        ),
+        (5, 60, u64::MAX),
+    );
+    assert_run_completion(stereo_session, 7, 3, true);
+
+    let (eof, flag) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut src = TestSource::stereo(5);
+    src.eof_hit = Some(eof.clone());
+    let mut s = stereo_session();
+    s.set_lookahead(4, usize::MAX);
+    let (sig, eof_chk) = (flag.clone(), eof.clone());
+    let res = s
+        .run(
+            &mut src,
+            u64::MAX,
+            &flag,
+            Some(Box::new(move |p| {
+                if p.frames_completed == 4 {
+                    assert!(eof_chk.load(Ordering::Relaxed));
+                    sig.store(true, Ordering::Relaxed);
+                }
+            })),
+        )
+        .unwrap();
+    assert_eq!(
+        (res.completion, res.frames_processed),
+        (RunCompletion::Cancelled, 4)
+    );
+
+    let mut s = stereo_session();
+    s.set_lookahead(4, 1);
+    assert!(matches!(
+        s.run(&mut TestSource::stereo(4), 4, &AtomicBool::new(false), None),
+        Err(SessionError::Config(_))
+    ));
+    s.set_lookahead(4, usize::MAX);
+    assert_eq!(
+        s.run(&mut TestSource::stereo(4), 4, &AtomicBool::new(false), None)
+            .unwrap()
+            .frames_processed,
+        4
+    );
+    assert!(
+        s.set_camera_rotations(&[0, 90]).is_ok() && s.set_camera_rotations(&[180, 270]).is_ok()
+    );
+    assert!(
+        s.set_camera_rotations(&[45, 0]).is_err() && s.set_camera_rotations(&[0, 135]).is_err()
+    );
+
+    let mut bad_fps = TestSource::stereo(2);
+    bad_fps.fps = 0.0;
+    assert!(
+        s.run(&mut bad_fps, 2, &AtomicBool::new(false), None)
+            .is_err()
+    );
+    let bad_pts = vec![
+        sf(yuv_frame(&[50, 50], false), Some(100), None),
+        sf(yuv_frame(&[60, 60], false), Some(100), None),
+    ];
+    assert!(matches!(
+        run_all(&mut s, bad_pts),
+        Err(SessionError::Source(_))
+    ));
+
+    let packed = StreamLayout::stacked_grid(W, H, 2, 1, 2).unwrap();
+    let mut stacked = Session::with_executor(Executor::Cpu(Box::new(
+        CpuExecutor::new(stereo_cal(), vp(W, H), packed, false).unwrap(),
+    )));
+    stacked.set_detector(Box::new(TestDetector::new(Arc::default())));
+    let pf = FrameSet::Yuv420p(vec![Arc::new(yuv_img((W, H * 2), 100))]);
+    assert!(matches!(
+        stacked.run_cpu_detection(&pf, &[]),
+        Err(SessionError::Config(_))
+    ));
+
+    // CPU executor rejects GPU-resident sources.
+    let mut gpu_src = TestSource::stereo(1);
+    gpu_src.gpu_resident = true;
+    assert!(matches!(
+        stereo_session().run(&mut gpu_src, 1, &AtomicBool::new(false), None),
+        Err(SessionError::Config(_))
+    ));
+
+    // Immediate-mode FrameStart timestamp precedes or equals WorldState timestamp,
+    // and Session::finish() propagates event_sink.flush() failures.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut es = stereo_session();
+    setup_ai_probe(&mut es, 1, 0);
+    es.set_event_sink(Box::new(EventRecorder {
+        events: events.clone(),
+        fail_flush: true,
+    }));
+    run_all(
+        &mut es,
+        vec![SourceFrame::untimed(yuv_frame(&[40, 80], false))],
+    )
+    .unwrap();
+    let evs = events.lock().unwrap().clone();
+    let frame_start_ts = evs.iter().find_map(|e| match e {
+        crate::detect::pipeline_event::PipelineEvent::FrameStart { timestamp_ms, .. } => {
+            Some(*timestamp_ms)
+        }
+        _ => None,
+    });
+    let world_ts = evs.iter().find_map(|e| match e {
+        crate::detect::pipeline_event::PipelineEvent::WorldState { timestamp_ms, .. } => {
+            Some(*timestamp_ms)
+        }
+        _ => None,
+    });
+    assert!(frame_start_ts.unwrap() <= world_ts.unwrap());
+    let flush_err = es.finish().unwrap_err();
+    assert!(matches!(
+        flush_err,
+        SessionError::Sink(SinkError::Finish { .. })
+    ));
+    assert!(flush_err.to_string().contains("event output"));
+}
+
+#[test]
+fn push_and_pull_share_ai_and_explicit_pose_skips_ai() {
+    let mut s = stereo_session();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (panner, pan) = TestPanner::new(WorldPose {
+        yaw: 0.25,
+        pitch: 0.0,
+        fov_degrees: 65.0,
+    });
+    s.set_detector(Box::new(TestDetector::new(calls.clone())));
+    s.set_panner(Box::new(panner));
+    let frame = yuv_frame(&[90, 150], false);
+    s.submit_frame_at_pose(&frame, RenderPose::default())
+        .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    assert!(calls.lock().unwrap().is_empty() && pan.updates.load(Ordering::Relaxed) == 0);
+    let wrong = FrameSet::Nv12(vec![
+        Arc::new(nv12_img((W, H), 90)),
+        Arc::new(nv12_img((W * 2, H / 2), 90)),
+    ]);
+    assert!(
+        s.submit_frame(&yuv_frame(&[90], false), 1.0 / 30.0)
+            .is_err()
+            && s.submit_frame(&wrong, 1.0 / 30.0).is_err()
+    );
+    assert!(calls.lock().unwrap().is_empty() && pan.updates.load(Ordering::Relaxed) == 0);
+    s.submit_frame(&frame, 1.0 / 30.0).unwrap();
+    assert_eq!(
+        (
+            calls.lock().unwrap().len(),
+            pan.updates.load(Ordering::Relaxed)
+        ),
+        (2, 1)
+    );
+    s.clear_panner();
+    assert!((s.advance_render_pose(1.0 / 30.0).unwrap().yaw - 0.25).abs() < 1e-4);
+}
+
+fn verify_reused_images(build: impl Fn(bool) -> Session) {
+    let schedule = [
+        ([10, 20], [100, 100]),
+        ([10, 21], [100, 200]),
+        ([10, 21], [100, 200]),
+        ([10, 21], [100, 200]),
+        ([12, 21], [300, 200]),
+        ([12, 21], [300, 200]),
+        ([12, 21], [300, 200]),
+        ([12, 21], [300, 200]),
+        ([12, 21], [300, 200]),
+    ];
+    for nv12 in [false, true] {
+        for depth in [0, 4] {
+            let mut s = build(nv12);
+            let (calls, obs) = setup_ai_probe(&mut s, 3, depth);
+            let frames = schedule
+                .iter()
+                .enumerate()
+                .map(|(i, &(m, t))| {
+                    sf(
+                        yuv_frame(&m, nv12),
+                        Some(i as i64 * 33_333),
+                        Some(ct(t.to_vec(), t[0].max(t[1]), None)),
+                    )
+                })
+                .collect();
+            let res = run_all(&mut s, frames).unwrap();
+            let snap = s.telemetry_snapshot();
+            assert_eq!(
+                (
+                    res.frames_processed,
+                    snap.frames_processed,
+                    snap.total_detections
+                ),
+                (9, 9, 18)
+            );
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![(0, 10), (1, 20), (1, 21), (0, 12)]
+            );
+            {
+                let g = obs.lock().unwrap();
+                assert_eq!(
+                    (&g[0].1, &g[3].1, &g[6].1),
+                    (&vec![0, 1], &vec![1], &vec![0])
+                );
+            }
+            run_all(
+                &mut s,
+                vec![sf(
+                    yuv_frame(&[12, 21], nv12),
+                    Some(0),
+                    Some(ct(vec![300, 200], 300, None)),
+                )],
+            )
+            .unwrap();
+            assert_eq!(calls.lock().unwrap().len(), 6);
+        }
+    }
+}
+
+#[test]
+fn reused_camera_images_are_inferred_once_in_immediate_and_lookahead_sessions() {
+    verify_reused_images(|_| stereo_session());
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = gpu_or_skip() {
+        verify_reused_images(|nv12| {
+            let fmt = if nv12 {
+                crate::render::renderer::InputFormat::Nv12
+            } else {
+                crate::render::renderer::InputFormat::Yuv420p
+            };
+            gpu_session(&gpu, fmt, crate::gpu::OutputFormat::Rgba8Unorm)
+        });
+    }
+}
+
+#[test]
+fn capture_identity_handles_retry_empty_results_and_invalidation() {
+    let mut s = stereo_session();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut det = TestDetector::new(calls.clone());
+    (det.fail_call, det.empty_call) = (Some((0, 0)), Some(2));
+    s.set_detector(Box::new(det));
+    let frame = yuv_frame(&[10, 20], false);
+    s.run_cpu_detection(&frame, &[100, 100]).unwrap();
+    assert_eq!(
+        (&s.detected_capture_times, s.last_detections.len()),
+        (&vec![None, Some(100)], 1)
+    );
+    s.fresh_cameras.clear();
+    s.run_cpu_detection(&frame, &[100, 100]).unwrap();
+    assert_eq!(
+        (
+            calls.lock().unwrap().len(),
+            &s.detected_capture_times,
+            &s.fresh_cameras,
+            s.last_detections.len()
+        ),
+        (3, &vec![Some(100), Some(100)], &vec![0], 1)
+    );
+    s.fresh_cameras.clear();
+    s.run_cpu_detection(&frame, &[100, 100]).unwrap();
+    assert!(calls.lock().unwrap().len() == 3 && s.fresh_cameras.is_empty());
+    s.run_cpu_detection(&frame, &[]).unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 5);
+    assert!(s.run_cpu_detection(&frame, &[100]).is_err() && calls.lock().unwrap().len() == 5);
+
+    let valid = ct(vec![100, 100], 100, Some(50));
+    for depth in [0, 4] {
+        for invalid in [
+            ct(vec![100, 100], 99, Some(50)),
+            ct(vec![100, 100], 151, Some(50)),
+            valid.clone(),
+            ct(vec![100, 100], 101, None),
+            ct(vec![101], 101, Some(50)),
+        ] {
+            let mut s = stereo_session();
+            s.set_lookahead(depth, usize::MAX);
+            s.set_detection_interval(10);
+            let c = Arc::new(Mutex::new(Vec::new()));
+            s.set_detector(Box::new(TestDetector::new(c.clone())));
+            let fs = vec![
+                sf(yuv_frame(&[10, 20], false), Some(0), Some(valid.clone())),
+                sf(yuv_frame(&[10, 20], false), Some(1), Some(invalid)),
+            ];
+            assert!(
+                matches!(run_all(&mut s, fs), Err(SessionError::Source(_)))
+                    && c.lock().unwrap().len() == 2
+            );
+        }
+    }
+
+    // UnsupportedFrameKind propagates in both immediate and lookahead runs, and retains peer camera measurements.
+    for depth in [0, 4] {
+        let mut s = stereo_session();
+        s.set_lookahead(depth, usize::MAX);
+        let mut det = TestDetector::new(Arc::default());
+        det.unsupported_call = Some((0, 0));
+        s.set_detector(Box::new(det));
+        let err = run_all(
+            &mut s,
+            vec![SourceFrame::untimed(yuv_frame(&[10, 20], false))],
+        )
+        .unwrap_err();
+        assert!(matches!(err, SessionError::Config(ref msg) if msg.contains("does not support")));
+    }
+    let mut s = stereo_session();
+    let mut det = TestDetector::new(Arc::default());
+    det.unsupported_call = Some((0, 0));
+    s.set_detector(Box::new(det));
+    let err = s
+        .run_cpu_detection(&yuv_frame(&[10, 20], false), &[500, 500])
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Config(ref msg) if msg.contains("does not support")));
+    assert_eq!(
+        (&s.detected_capture_times, s.last_detections.len()),
+        (&vec![None, Some(500)], 1)
+    );
+}
+
+#[test]
+fn observation_expiry_uses_source_age_before_immediate_and_lookahead_tracking() {
+    for depth in [0, 4] {
+        for rev in [false, true] {
+            let mut s = stereo_session();
+            let (calls, obs) = setup_ai_probe(&mut s, 4, depth);
+            let frames = [100_000, 133_333, 166_666, 233_335, 266_668]
+                .into_iter()
+                .enumerate()
+                .map(|(i, at)| {
+                    let mut t = vec![at - 100_000, at];
+                    if rev {
+                        t.reverse();
+                    }
+                    sf(
+                        yuv_frame(&[10 + i as u8, 20 + i as u8], false),
+                        Some(at - 100_000),
+                        Some(ct(t, at, Some(100_000))),
+                    )
+                })
+                .collect();
+            run_all(&mut s, frames).unwrap();
+            assert_eq!(
+                *obs.lock().unwrap(),
+                vec![
+                    (vec![0, 1], vec![0, 1]),
+                    (vec![0, 1], vec![]),
+                    (vec![0, 1], vec![]),
+                    (vec![usize::from(!rev)], vec![]),
+                    (vec![0, 1], vec![0, 1]),
+                ]
+            );
+            assert_eq!(calls.lock().unwrap().len(), 4);
+        }
+    }
+}
+
+#[test]
+fn expiry_preserves_identity_and_cannot_revive_an_old_measurement() {
+    let mut s = stereo_session();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    s.set_detector(Box::new(TestDetector::new(calls.clone())));
+    let frame = yuv_frame(&[10, 20], false);
+    s.run_cpu_detection(&frame, &[0, 0]).unwrap();
+    let cap = ct(vec![1_000_000; 2], 1_000_000, Some(0));
+    s.expire_observations(Some(&cap), 1.0 / 30.0).unwrap();
+    assert!(
+        s.last_detections.is_empty()
+            && s.fresh_cameras.is_empty()
+            && s.detected_capture_times == [Some(0), Some(0)]
+    );
+    s.run_cpu_detection(&frame, &[0, 0]).unwrap();
+    assert!(calls.lock().unwrap().len() == 2 && s.last_detections.is_empty());
+    assert!(s.expire_observations(Some(&cap), f32::NAN).is_err());
+    assert!(
+        s.expire_observations(
+            Some(&ct(vec![1_000_000; 2], 1_000_000, Some(u64::MAX))),
+            1.0
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_host_images_survive_source_release_and_match_owned_delivery() {
+    fn verify<T: Send + Sync + Clone + 'static>(images: [T; 2], wrap: fn(Vec<Arc<T>>) -> FrameSet) {
+        let [left, right] = images.map(Arc::new);
+        let weak = [Arc::downgrade(&left), Arc::downgrade(&right)];
+        let mut baseline = None;
+        for shared in [false, true] {
+            for depth in [0, 1, 8] {
+                let frames: Vec<_> = (0..4)
+                    .map(|_| {
+                        let cams = if shared {
+                            vec![left.clone(), right.clone()]
+                        } else {
+                            vec![Arc::new((*left).clone()), Arc::new((*right).clone())]
+                        };
+                        SourceFrame::untimed(wrap(cams))
+                    })
+                    .collect();
+                let mut src = TestSource::from_frames(frames);
+                let mut s = stereo_session();
+                s.set_lookahead(depth, usize::MAX);
+                let (cap, _) = attach_sink(&mut s, "cap", SinkOptions::threaded(1));
+                assert_eq!(
+                    s.run(&mut src, u64::MAX, &AtomicBool::new(false), None)
+                        .unwrap()
+                        .frames_processed,
+                    4
+                );
+                drop(src);
+                s.finish().unwrap();
+                assert_eq!(
+                    (Arc::strong_count(&left), Arc::strong_count(&right)),
+                    (1, 1)
+                );
+                let out = cap.lock().unwrap().clone();
+                if let Some(exp) = &baseline {
+                    assert_eq!(&out, exp);
+                } else {
+                    baseline = Some(out);
+                }
+            }
+        }
+        let f = wrap(vec![left, right]);
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        drop(f);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
+    verify([64, 192].map(|v| nv12_img((W, H), v)), FrameSet::Nv12);
+    verify([64, 192].map(|v| yuv_img((W, H), v)), FrameSet::Yuv420p);
+}
+
+fn verify_source_times(mut s: Session, count: usize, depth: usize, threaded: bool) {
+    let opts = if threaded {
+        SinkOptions::threaded(2)
+    } else {
+        SinkOptions::inline_lossy()
+    };
+    let (cap, _) = attach_sink(&mut s, "times", opts);
+    s.set_lookahead(depth, usize::MAX);
+    let pts: Vec<Option<i64>> = (0..count).map(|i| Some(i as i64 * 33_333 + 100)).collect();
+    let frames = pts
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            sf(
+                yuv_frame(&[(40 + i * 25) as u8, (180 - i * 20) as u8], true),
+                p,
+                None,
+            )
+        })
+        .collect();
+    assert_eq!(
+        run_all(&mut s, frames).unwrap().frames_processed,
+        count as u64
+    );
+    s.finish().unwrap();
+    let got = cap.lock().unwrap();
+    assert!(
+        got.iter().map(|f| f.2).collect::<Vec<_>>() == pts
+            && got.windows(2).all(|w| w[0].0 != w[1].0)
+    );
+}
+
+#[test]
+fn cpu_output_times_stay_with_images_across_delivery_lookahead_and_resize() {
+    for threaded in [false, true] {
+        for (count, depth) in [(5, 0), (5, 3), (2, 5)] {
+            verify_source_times(stereo_session(), count, depth, threaded);
+        }
+        let mut s = stereo_session();
+        let opts = if threaded {
+            SinkOptions::threaded(2)
+        } else {
+            SinkOptions::inline_lossy()
+        };
+        let (c1, _) = attach_sink(&mut s, "r1", opts);
+        s.render_frame(
+            &yuv_frame(&[50, 100], true),
+            RenderPose::default(),
+            Some(10),
+        )
+        .unwrap();
+        s.finish_sinks().unwrap();
+        s.resize(W * 2, H * 2).unwrap();
+        let (c2, _) = attach_sink(&mut s, "r2", opts);
+        s.render_frame(
+            &yuv_frame(&[120, 200], true),
+            RenderPose::default(),
+            Some(20),
+        )
+        .unwrap();
+        s.finish().unwrap();
+        let g2 = c2.lock().unwrap();
+        assert_eq!(
+            (c1.lock().unwrap()[0].1, g2[0].1, g2[0].2),
+            ((W, H), (W * 2, H * 2), Some(20))
+        );
+    }
+}
+
+#[test]
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+fn native_detection_dispatch_preserves_ownership_camera_order_and_capture_retries() {
+    struct Probe(Arc<Mutex<Vec<usize>>>, [std::sync::Weak<()>; 2]);
+    impl Detector for Probe {
+        fn name(&self) -> &'static str {
+            "nvmm-probe"
+        }
+        fn detect(
+            &mut self,
+            cam: usize,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let DetectorFrame::Nvmm(img) = frame else {
+                panic!("expected native")
+            };
+            assert!(
+                (img.info().width, img.info().height) == (4, 2) && self.1[cam].upgrade().is_some()
+            );
+            let mut g = self.0.lock().unwrap();
+            g.push(cam);
+            if g.len() == 1 {
+                Err(DetectorError::InferenceFailed("transient".into()))
+            } else {
+                Ok(vec![])
+            }
+        }
+    }
+    let owners = [Arc::new(()), Arc::new(())];
+    let weak = owners.each_ref().map(Arc::downgrade);
+    let native = crate::source::NativeFrameSet::DmaBuf(
+        owners.map(crate::source::lifetime_test_dmabuf_frame).into(),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut s = stereo_session();
+    s.set_detector(Box::new(Probe(calls.clone(), weak.clone())));
+    for (idx, times) in [[10, 10], [10, 10], [10, 10], [20, 20]]
+        .into_iter()
+        .enumerate()
+    {
+        // Iteration 2 has both cameras cached at capture time 10, so detector.detect() does not run.
+        assert_eq!(
+            s.detect_native(&native, idx as u64, true, &times).unwrap(),
+            idx != 2
+        );
+    }
+    assert_eq!(*calls.lock().unwrap(), [0, 1, 0, 0, 1]);
+    assert!(weak.iter().all(|o| o.upgrade().is_some()));
+    drop(native);
+    assert!(weak.iter().all(|o| o.upgrade().is_none()));
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn present_preview_frame_copy_and_blit_match_render_to_view_and_preserve_pts() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    for usage in [
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    ] {
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Yuv420p,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        let (t_ref, t_pres) = (
+            tex2d(&gpu, W, H, wgpu::TextureFormat::Rgba8Unorm, usage),
+            tex2d(&gpu, W, H, wgpu::TextureFormat::Rgba8Unorm, usage),
+        );
+        let frame = s
+            .prepare_preview_frame(yuv_frame(&[90, 170], false), Default::default(), &[0, 0])
+            .unwrap();
+        let pose = rp(0.1, -0.05, 65.0);
+        s.render_to_view(&frame, pose, &t_ref.create_view(&Default::default()))
+            .unwrap();
+        let expected = crate::gpu::readback_rgba_sync(&gpu, &t_ref, None).unwrap();
+        let (sink, cap, _) = TestSink::new("rec");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        s.present_preview_frame(
+            &frame,
+            pose,
+            &t_pres.create_view(&Default::default()),
+            Some(11_111),
+        )
+        .unwrap();
+        s.render_prepared_frame(&frame, pose, Some(22_222)).unwrap();
+        s.finish_sinks().unwrap();
+        assert_eq!(
+            crate::gpu::readback_rgba_sync(&gpu, &t_pres, None).unwrap(),
+            expected
+        );
+        let got = cap.lock().unwrap();
+        assert_eq!(
+            (got.len(), got[0].2, got[1].2),
+            (2, Some(11_111), Some(22_222))
+        );
+        assert_eq!(got[0].0, got[1].0);
+    }
+}
+
+#[test]
+#[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+fn gpu_four_way_rotations_and_wgpu_nv12_quarter_turn_rejection() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    let y: Vec<u8> = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (20 + x * 4 + y * 6) as u8))
+        .collect();
+    let plane = Arc::new(Nv12Data {
+        size: (W, H),
+        y,
+        uv: vec![128; (W * H / 2) as usize],
+    });
+    let frame = FrameSet::Nv12(vec![plane.clone(), plane]);
+    let mut outputs = Vec::new();
+    for rot in [0i32, 90, 180, 270] {
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Nv12,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        s.set_camera_rotations(&[rot, rot]).unwrap();
+        let (sink, cap, _) = TestSink::new("rot");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        s.render_frame(&frame, RenderPose::default(), None).unwrap();
+        s.finish().unwrap();
+        outputs.push(cap.lock().unwrap()[0].0.clone());
+    }
+    for i in 0..outputs.len() {
+        for j in (i + 1)..outputs.len() {
+            assert_ne!(outputs[i], outputs[j]);
+        }
+    }
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Nv12,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    s.set_detector(Box::new(TestDetector::new(Arc::default())));
+    s.set_camera_rotations(&[90, 0]).unwrap();
+    let mk = |w, h, fmt| {
+        tex2d(&gpu, w, h, fmt, wgpu::TextureUsages::TEXTURE_BINDING)
+            .create_view(&Default::default())
+    };
+    let views = vec![
+        (
+            mk(W, H, wgpu::TextureFormat::R8Unorm),
+            mk(W / 2, H / 2, wgpu::TextureFormat::Rg8Unorm),
+        ),
+        (
+            mk(W, H, wgpu::TextureFormat::R8Unorm),
+            mk(W / 2, H / 2, wgpu::TextureFormat::Rg8Unorm),
+        ),
+    ];
+    assert!(s.run_wgpu_nv12_detection(&views, &[]).is_err());
+}
+
+#[test]
+fn host_session_run_preview_and_cpu_detection_apply_four_way_rotations() {
+    // Non-square asymmetric 4-quadrant source (W=64, H=48): TL=Red, TR=Green, BL=Blue, BR=Yellow.
+    const SW: u32 = 64;
+    const SH: u32 = 48;
+    const QUAD_YUV: [[u8; 3]; 4] = [[82, 90, 240], [145, 54, 34], [41, 240, 110], [210, 16, 146]];
+    let quad_idx = |x: u32, y: u32| usize::from(x >= SW / 2) + 2 * usize::from(y >= SH / 2);
+    let mut y = vec![0u8; (SW * SH) as usize];
+    let mut uv = vec![0u8; (SW * (SH / 2)) as usize];
+    for py in 0..SH {
+        for px in 0..SW {
+            y[(py * SW + px) as usize] = QUAD_YUV[quad_idx(px, py)][0];
+        }
+    }
+    for cy in 0..SH / 2 {
+        for cx in 0..SW / 2 {
+            let q = QUAD_YUV[quad_idx(cx * 2, cy * 2)];
+            uv[(cy * SW + cx * 2) as usize] = q[1];
+            uv[(cy * SW + cx * 2 + 1) as usize] = q[2];
+        }
+    }
+    let plane = Arc::new(Nv12Data {
+        size: (SW, SH),
+        y,
+        uv,
+    });
+
+    struct RotatedHostSource {
+        frame: Option<FrameSet>,
+        rotation: i32,
+    }
+    impl FrameSource for RotatedHostSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(SW, SH)]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(1),
+            }
+        }
+        fn camera_rotations(&self) -> Vec<i32> {
+            vec![self.rotation]
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            Ok(self.frame.take().map(|images| SourceFrame {
+                images,
+                pts_us: Some(0),
+                capture: None,
+            }))
+        }
+    }
+
+    type ObservedDetections = Arc<Mutex<Vec<(u32, u32, [u8; 4])>>>;
+    struct InspectDetector(ObservedDetections);
+    impl Detector for InspectDetector {
+        fn name(&self) -> &'static str {
+            "inspect"
+        }
+        fn detect(
+            &mut self,
+            _camera: CameraIndex,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let DetectorFrame::Yuv(v) = frame else {
+                return Err(DetectorError::UnsupportedFrameKind);
+            };
+            let (w, h) = (v.width as usize, v.height as usize);
+            let corners = [
+                v.y[(h / 4) * w + (w / 4)],
+                v.y[(h / 4) * w + (3 * w / 4)],
+                v.y[(3 * h / 4) * w + (w / 4)],
+                v.y[(3 * h / 4) * w + (3 * w / 4)],
+            ];
+            self.0.lock().unwrap().push((v.width, v.height, corners));
+            Ok(Vec::new())
+        }
+    }
+
+    let cal = Calibration::new(
+        vec![Lens::flat(SW, SH)],
+        crate::projection::Cylinder::symmetric_deg(120.0, 90.0),
+        Framing::default(),
+    );
+    let layout = StreamLayout::separate(vec![(SW, SH)]);
+    let vp = crate::render::viewport::ViewportSize {
+        width: 64,
+        height: 48,
+    };
+    let expected = [
+        (0i32, (SW, SH), [82u8, 145, 41, 210]),
+        (90, (SH, SW), [41, 82, 210, 145]),
+        (180, (SW, SH), [210, 41, 145, 82]),
+        (270, (SH, SW), [145, 210, 82, 41]),
+    ];
+
+    let mut cpu_runs = Vec::new();
+    for (rot, exp_dims, exp_luma) in expected {
+        // 1. CPU Session::run (host source with camera_rotations() = [rot]) + CPU detection.
+        let mut s = Session::with_executor(Executor::Cpu(Box::new(
+            CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), false).unwrap(),
+        )));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        s.set_detector(Box::new(InspectDetector(seen.clone())));
+        let (sink, cap, _) = TestSink::new("cpu");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        let mut src = RotatedHostSource {
+            frame: Some(FrameSet::Nv12(vec![plane.clone()])),
+            rotation: rot,
+        };
+        s.run(&mut src, 1, &AtomicBool::new(false), None).unwrap();
+        s.finish().unwrap();
+        let got_det = seen.lock().unwrap().clone();
+        assert_eq!(
+            got_det,
+            vec![(exp_dims.0, exp_dims.1, exp_luma)],
+            "CPU detect at {rot}°"
+        );
+        let cpu_nv12 = cap.lock().unwrap()[0].0.clone();
+
+        // Preconfigured executor passed to Session::with_executor + direct submit_frame().
+        let mut pre_exec =
+            CpuExecutor::new(cal.clone(), vp.clone(), layout.clone(), false).unwrap();
+        pre_exec.set_camera_rotations(&[rot]).unwrap();
+        let mut pre_s = Session::with_executor(Executor::Cpu(Box::new(pre_exec)));
+        let pre_seen = Arc::new(Mutex::new(Vec::new()));
+        pre_s.set_detector(Box::new(InspectDetector(pre_seen.clone())));
+        pre_s
+            .submit_frame(&FrameSet::Nv12(vec![plane.clone()]), 1.0 / 30.0)
+            .unwrap();
+        assert_eq!(
+            pre_seen.lock().unwrap().clone(),
+            vec![(exp_dims.0, exp_dims.1, exp_luma)],
+            "preconfigured executor detect at {rot}°"
+        );
+
+        // 2. GPU host-upload Session::run AND host prepare_preview_frame must match CPU.
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = gpu_or_skip() {
+            let mut gs = Session::with_gpu(
+                gpu.clone(),
+                SessionConfig {
+                    calibration: cal.clone(),
+                    viewport_size: vp.clone(),
+                    stream_layout: layout.clone(),
+                    input_format: crate::render::renderer::InputFormat::Nv12,
+                    output_format: crate::gpu::OutputFormat::Rgba8Unorm,
+                },
+            )
+            .unwrap();
+            let (gsink, gcap, _) = TestSink::new("gpu-host");
+            gs.add_sink(Box::new(gsink), SinkOptions::inline_lossy())
+                .unwrap();
+            let mut gsrc = RotatedHostSource {
+                frame: Some(FrameSet::Nv12(vec![plane.clone()])),
+                rotation: rot,
+            };
+            gs.run(&mut gsrc, 1, &AtomicBool::new(false), None).unwrap();
+            gs.finish().unwrap();
+            let gpu_nv12 = gcap.lock().unwrap()[0].0.clone();
+            let max_diff = cpu_nv12
+                .iter()
+                .zip(&gpu_nv12)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max_diff <= 10,
+                "GPU host Session::run vs CPU Session::run mismatch at {rot}° (max_diff={max_diff})"
+            );
+
+            let prev = gs
+                .prepare_preview_frame(
+                    FrameSet::Nv12(vec![plane.clone()]),
+                    crate::render::color::YuvColor::default(),
+                    &[rot],
+                )
+                .unwrap();
+            let target = tex2d(
+                &gpu,
+                vp.width,
+                vp.height,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let view = target.create_view(&Default::default());
+            gs.render_to_view(&prev, RenderPose::default(), &view)
+                .unwrap();
+            let prev_rgba = crate::gpu::readback_rgba_sync(&gpu, &target, None).unwrap();
+            let prev_luma: [u8; 4] = [
+                (vp.width / 4, vp.height / 4),
+                (3 * vp.width / 4, vp.height / 4),
+                (vp.width / 4, 3 * vp.height / 4),
+                (3 * vp.width / 4, 3 * vp.height / 4),
+            ]
+            .map(|(px, py)| {
+                let i = ((py * vp.width + px) * 4) as usize;
+                let (r, g, b) = (
+                    f64::from(prev_rgba[i]),
+                    f64::from(prev_rgba[i + 1]),
+                    f64::from(prev_rgba[i + 2]),
+                );
+                // Limited-range BT.709 Y from RGB matches source quadrant luma.
+                (16.0 + (219.0 / 255.0) * (0.2126 * r + 0.7152 * g + 0.0722 * b))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            });
+            for (q, (&actual_y, &exp_y)) in prev_luma.iter().zip(&exp_luma).enumerate() {
+                assert!(
+                    actual_y.abs_diff(exp_y) <= 6,
+                    "host prepare_preview_frame quadrant {q} at {rot}°: got Y={actual_y}, expected {exp_y}"
+                );
+            }
+        }
+
+        cpu_runs.push(cpu_nv12);
+    }
+    for i in 0..cpu_runs.len() {
+        for j in (i + 1)..cpu_runs.len() {
+            assert_ne!(cpu_runs[i], cpu_runs[j]);
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn gpu_p010_session_preserves_format_and_timestamps_through_resize_and_finish() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    if !gpu
+        .device()
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Nv12,
+        crate::gpu::OutputFormat::Rgb10a2Unorm,
+    );
+    let (mut s1, c1, _) = TestSink::new("p010");
+    s1.format = PixelFormat::P010;
+    s.add_sink(Box::new(s1), SinkOptions::inline_lossy())
+        .unwrap();
+    for (m, t) in [([70, 150], 100), ([110, 190], 200)] {
+        s.render_frame(&yuv_frame(&m, true), RenderPose::default(), Some(t))
+            .unwrap();
+    }
+    // Rejected and unchanged resizes must preserve in-flight pending timestamps/frames.
+    assert!(s.resize(0, 0).is_none());
+    s.resize(W, H).unwrap();
+    s.finish_sinks().unwrap();
+    assert_eq!(
+        c1.lock().unwrap().iter().map(|f| f.2).collect::<Vec<_>>(),
+        [Some(100), Some(200)]
+    );
+
+    // An actual dimension change must discard stale in-flight timestamps from the prior ring.
+    let (mut s_stale, c_stale, _) = TestSink::new("p010-stale");
+    s_stale.format = PixelFormat::P010;
+    s.add_sink(Box::new(s_stale), SinkOptions::inline_lossy())
+        .unwrap();
+    for (m, t) in [([50, 120], 250), ([60, 130], 260)] {
+        s.render_frame(&yuv_frame(&m, true), RenderPose::default(), Some(t))
+            .unwrap();
+    }
+    // Note: 2 frames stay in-flight in StagingRing<3> warmup; resizing discards them instead of flushing.
+    assert!(c_stale.lock().unwrap().is_empty());
+    s.resize(W * 2, H * 2).unwrap();
+    s.finish_sinks().unwrap();
+    assert!(c_stale.lock().unwrap().is_empty());
+
+    let (mut s2, c2, _) = TestSink::new("p010-2");
+    s2.format = PixelFormat::P010;
+    s.add_sink(Box::new(s2), SinkOptions::inline_lossy())
+        .unwrap();
+    s.render_frame(
+        &yuv_frame(&[90, 130], true),
+        RenderPose::default(),
+        Some(300),
+    )
+    .unwrap();
+    s.finish().unwrap();
+    let g2 = c2.lock().unwrap();
+    assert_eq!(g2.len(), 1);
+    assert_eq!((g2[0].1, g2[0].2), ((W * 2, H * 2), Some(300)));
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn first_recorded_preview_frame_uses_frame_color_matrix() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    use crate::render::color::{YuvColor, YuvMatrix};
+
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Yuv420p,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    let (sink, captured, _) = TestSink::new("preview-color");
+    s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+        .unwrap();
+    let color = YuvColor {
+        matrix: YuvMatrix::Bt601,
+        ..Default::default()
+    };
+    // In-gamut BT.601 limited-range color whose Y/U shift by ~6 code values if encoded with BT.709.
+    let (in_y, in_u, in_v) = (140u8, 80u8, 185u8);
+    let make_frame = || {
+        FrameSet::Yuv420p(vec![
+            Arc::new(crate::source::Yuv420pData {
+                size: (W, H),
+                y: vec![in_y; (W * H) as usize],
+                u: vec![in_u; ((W / 2) * (H / 2)) as usize],
+                v: vec![in_v; ((W / 2) * (H / 2)) as usize],
+            }),
+            Arc::new(crate::source::Yuv420pData {
+                size: (W, H),
+                y: vec![in_y; (W * H) as usize],
+                u: vec![in_u; ((W / 2) * (H / 2)) as usize],
+                v: vec![in_v; ((W / 2) * (H / 2)) as usize],
+            }),
+        ])
+    };
+    let prepared = s
+        .prepare_preview_frame(make_frame(), color, &[0, 0])
+        .unwrap();
+    s.render_prepared_frame(&prepared, RenderPose::default(), Some(10))
+        .unwrap();
+    // The first frame must initialize delivery with BT.601 immediately (no mismatch left behind).
+    assert!(
+        !s.try_gpu()
+            .unwrap()
+            .delivery_matrix_differs(YuvMatrix::Bt601)
+    );
+    // A subsequent ordinary BT.709 render must flush BT.601 and restore BT.709 delivery
+    // instead of leaking the preview matrix.
+    s.render_frame(&make_frame(), RenderPose::default(), Some(20))
+        .unwrap();
+    assert!(
+        !s.try_gpu()
+            .unwrap()
+            .delivery_matrix_differs(YuvMatrix::Bt709)
+    );
+    s.finish_sinks().unwrap();
+    let frames = captured.lock().unwrap();
+    assert_eq!(frames.len(), 2);
+    let (dw, dh) = s.delivery_dims();
+    for (idx, expected_pts) in [(0, Some(10)), (1, Some(20))] {
+        assert_eq!(frames[idx].2, expected_pts);
+        let nv12 = &frames[idx].0;
+        let center_y = nv12[((dh / 2) * dw + dw / 2) as usize];
+        let uv_base = (dw * dh) as usize + ((dh / 4) * dw + ((dw / 2) & !1)) as usize;
+        let (center_u, center_v) = (nv12[uv_base], nv12[uv_base + 1]);
+        assert!(
+            center_y.abs_diff(in_y) <= 2
+                && center_u.abs_diff(in_u) <= 2
+                && center_v.abs_diff(in_v) <= 2,
+            "frame {idx} color round-trip drifted: got ({center_y}, {center_u}, {center_v}), expected ({in_y}, {in_u}, {in_v})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires GPU; exercised by CI gpu_run_completion filter"]
+#[cfg(feature = "gpu")]
+fn gpu_run_completion_with_and_without_lookahead() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    assert_run_completion(
+        || {
+            gpu_session(
+                &gpu,
+                crate::render::renderer::InputFormat::Yuv420p,
+                crate::gpu::OutputFormat::Rgba8Unorm,
+            )
+        },
+        6,
+        2,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires GPU; exercised by CI gpu_output_times_stay_with_images filter"]
+#[cfg(feature = "gpu")]
+fn gpu_output_times_stay_with_images() {
+    let Some(gpu) = gpu_or_skip() else { return };
+    for (count, depth) in [(5, 0), (5, 3), (2, 5)] {
+        verify_source_times(
+            gpu_session(
+                &gpu,
+                crate::render::renderer::InputFormat::Nv12,
+                crate::gpu::OutputFormat::Rgba8Unorm,
+            ),
+            count,
+            depth,
+            true,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires GPU staging and readback; exercised by CI nvmm_ filter"]
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+fn nvmm_staged_pixels_survive_capture_reuse() {
+    use crate::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
+    struct Recorder(Arc<Mutex<Vec<(u8, u8)>>>);
+    impl StackedReplayGpuRecorder for Recorder {
+        fn record_atlas(&mut self, a: &StackedAtlas<'_>) {
+            self.0.lock().unwrap().push((a.y[0], a.y[(W * H) as usize]));
+        }
+    }
+    let Some(gpu) = gpu_or_skip() else { return };
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Nv12,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    let usage = wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::TEXTURE_BINDING;
+    let textures: [wgpu::Texture; 4] = std::array::from_fn(|i| {
+        if i % 2 == 1 {
+            tex2d(&gpu, W / 2, H / 2, wgpu::TextureFormat::Rg8Unorm, usage)
+        } else {
+            tex2d(&gpu, W, H, wgpu::TextureFormat::R8Unorm, usage)
+        }
+    });
+    let upload = |vals: [u8; 4]| {
+        for (t, v) in textures.iter().zip(vals) {
+            gpu.queue().write_texture(
+                t.as_image_copy(),
+                &vec![v; (W * t.height()) as usize],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W),
+                    rows_per_image: None,
+                },
+                t.size(),
+            );
+        }
+    };
+    s.gpu_exec()
+        .create_lookahead_pool(1, &[crate::render::renderer::GpuPixelFormat::Nv12; 2])
+        .unwrap();
+    let mut all = Vec::new();
+    for staged in [false, true] {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (sink, cap, _) = TestSink::new("pixels");
+        s.enable_gpu_stacked_replay(
+            StackGridLayout::vstack(W, H, 2).unwrap(),
+            OutputTileSize::unscaled(W, H),
+        )
+        .unwrap();
+        s.set_stacked_gpu_recorder(Box::new(Recorder(recorded.clone())));
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        for i in 0..4u8 {
+            let pts = Some([0, 33_333, 133_333, 141_667][i as usize]);
+            upload([64 + i * 20, 100, 180 - i * 10, 150]);
+            if staged {
+                let exec = s.gpu_exec();
+                let slot = exec
+                    .importer
+                    .stage_textures_to_pool(
+                        &exec.gpu,
+                        &[(&textures[0], &textures[1]), (&textures[2], &textures[3])],
+                    )
+                    .unwrap()
+                    .unwrap();
+                upload([0; 4]);
+                s.current_vram_slot = Some(slot);
+                s.finish_step_render(
+                    None,
+                    pts,
+                    1.0 / 30.0,
+                    Default::default(),
+                    Instant::now(),
+                    Instant::now(),
+                    &mut None,
+                    None,
+                )
+                .unwrap();
+                s.gpu_exec().importer.release_staged_slot(slot);
+                s.current_vram_slot = None;
+            } else {
+                let pose = s.advance_render_pose(1.0 / 30.0).unwrap();
+                let [ly, lu, ry, ru] = textures
+                    .each_ref()
+                    .map(|t| t.create_view(&Default::default()));
+                s.render_frame_imported_nv12(&[(&ly, &lu), (&ry, &ru)], pose, pts)
+                    .unwrap();
+            }
+        }
+        s.clear_stacked_gpu_recorder();
+        s.finish().unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            [(64, 180), (84, 170), (104, 160), (124, 150)]
+        );
+        all.extend(cap.lock().unwrap().iter().cloned());
+    }
+    assert!(all.len() == 8 && all[0].0 != all[1].0 && all[..4] == all[4..]);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_stacked_replay_applies_per_stream_orientations() {
+    use crate::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+
+    // Asymmetric quadrants on WxH (32x16): TL=40, TR=100, BL=160, BR=220.
+    let mut y = vec![0u8; (W * H) as usize];
+    for r in 0..H as usize {
+        for c in 0..W as usize {
+            y[r * W as usize + c] = match (r < (H / 2) as usize, c < (W / 2) as usize) {
+                (true, true) => 40,
+                (true, false) => 100,
+                (false, true) => 160,
+                (false, false) => 220,
+            };
+        }
+    }
+    let plane = Arc::new(crate::source::Nv12Data {
+        size: (W, H),
+        y,
+        uv: vec![128u8; (W * H / 2) as usize],
+    });
+
+    type CapturedAtlases = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
+    struct AtlasCapture(CapturedAtlases);
+    impl StackedReplayGpuRecorder for AtlasCapture {
+        fn record_atlas(&mut self, atlas: &StackedAtlas<'_>) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((atlas.width, atlas.height, atlas.y.to_vec()));
+        }
+        fn flush(&mut self) {}
+        fn finish(&mut self) {}
+    }
+
+    for (rot, (tw, th), expected) in [
+        (180i32, (W, H), [220u8, 160, 100, 40]),
+        (90, (H, W), [160, 40, 220, 100]),
+        (270, (H, W), [100, 220, 40, 160]),
+    ] {
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Nv12,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        s.set_camera_rotations(&[rot, rot]).unwrap();
+        s.enable_gpu_stacked_replay(
+            StackGridLayout::vstack(tw, th, 2).unwrap(),
+            OutputTileSize::unscaled(tw, th),
+        )
+        .unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        s.set_stacked_gpu_recorder(Box::new(AtlasCapture(captured.clone())));
+        s.submit_frame(
+            &FrameSet::Nv12(vec![plane.clone(), plane.clone()]),
+            1.0 / 30.0,
+        )
+        .unwrap();
+        s.clear_stacked_gpu_recorder();
+        s.finish().unwrap();
+
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 1, "expected 1 replay atlas at {rot}°");
+        let (aw, ah, ref ay) = frames[0];
+        assert_eq!((aw, ah), (tw, th * 2));
+        let (w, h) = (tw as usize, th as usize);
+        for tile in 0..2 {
+            let y0 = tile * h;
+            let sample = |r: usize, c: usize| ay[(y0 + r) * w + c];
+            let got = [
+                sample(h / 4, w / 4),
+                sample(h / 4, 3 * w / 4),
+                sample(3 * h / 4, w / 4),
+                sample(3 * h / 4, 3 * w / 4),
+            ];
+            assert_eq!(got, expected, "GPU replay tile {tile} mismatch at {rot}°");
+        }
+    }
+}
+
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+#[test]
+fn mixed_p010_and_nv12_vram_lookahead_replay_and_wgpu_detection() {
+    use crate::detect::detector::{Detection, Detector, DetectorError, DetectorFrame};
+    use crate::gpu::yuv_stack_packer::{OutputTileSize, StackGridLayout, StackedAtlas};
+    use crate::render::renderer::GpuPixelFormat;
+    use crate::stitch::test_support::{gpu_or_skip, tex2d};
+
+    let Some(gpu) = gpu_or_skip() else { return };
+    if !gpu
+        .device()
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+
+    struct AtlasRecorder(Arc<Mutex<Vec<(u8, u8)>>>);
+    impl StackedReplayGpuRecorder for AtlasRecorder {
+        fn record_atlas(&mut self, a: &StackedAtlas<'_>) {
+            self.0.lock().unwrap().push((a.y[0], a.y[(W * H) as usize]));
+        }
+        fn flush(&mut self) {}
+        fn finish(&mut self) {}
+    }
+
+    struct FormatInspectingDetector(
+        Arc<Mutex<Vec<(usize, wgpu::TextureFormat, wgpu::TextureFormat)>>>,
+    );
+    impl Detector for FormatInspectingDetector {
+        fn name(&self) -> &'static str {
+            "format-inspector"
+        }
+        fn detect(
+            &mut self,
+            camera: usize,
+            frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            let DetectorFrame::WgpuNv12 {
+                y_view,
+                uv_view,
+                width,
+                height,
+                ..
+            } = frame
+            else {
+                panic!("expected WgpuNv12 detector frame");
+            };
+            assert_eq!((*width, *height), (W, H));
+            self.0.lock().unwrap().push((
+                camera,
+                y_view.texture().format(),
+                uv_view.texture().format(),
+            ));
+            Ok(Vec::new())
+        }
+    }
+
+    let usage = wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::TEXTURE_BINDING;
+
+    for formats in [
+        [GpuPixelFormat::P010, GpuPixelFormat::Nv12],
+        [GpuPixelFormat::Nv12, GpuPixelFormat::P010],
+    ] {
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Nv12,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        let textures: Vec<[wgpu::Texture; 2]> = formats
+            .iter()
+            .map(|&fmt| {
+                [
+                    tex2d(&gpu, W, H, fmt.y_format(), usage),
+                    tex2d(&gpu, W / 2, H / 2, fmt.uv_format(), usage),
+                ]
+            })
+            .collect();
+
+        let upload = |cam_vals: [(u8, u8, u8); 2]| {
+            for ((pair, &fmt), (y, u, v)) in textures.iter().zip(&formats).zip(cam_vals) {
+                let bps = fmt.bytes_per_sample() as u32;
+                let y_bytes: Vec<u8> = if fmt == GpuPixelFormat::P010 {
+                    // Exact limited-range 8-bit -> 10-bit code scaling (4x << 6 = << 8).
+                    (u16::from(y) << 8).to_le_bytes().repeat((W * H) as usize)
+                } else {
+                    vec![y; (W * H) as usize]
+                };
+                let uv_bytes: Vec<u8> = if fmt == GpuPixelFormat::P010 {
+                    let mut pair_b = Vec::with_capacity(4);
+                    pair_b.extend_from_slice(&(u16::from(u) << 8).to_le_bytes());
+                    pair_b.extend_from_slice(&(u16::from(v) << 8).to_le_bytes());
+                    pair_b.repeat((W * H / 4) as usize)
+                } else {
+                    [u, v].repeat((W * H / 4) as usize)
+                };
+                gpu.queue().write_texture(
+                    pair[0].as_image_copy(),
+                    &y_bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * bps),
+                        rows_per_image: None,
+                    },
+                    pair[0].size(),
+                );
+                gpu.queue().write_texture(
+                    pair[1].as_image_copy(),
+                    &uv_bytes,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * bps),
+                        rows_per_image: None,
+                    },
+                    pair[1].size(),
+                );
+            }
+        };
+
+        s.gpu_exec().create_lookahead_pool(1, &formats).unwrap();
+        let swapped = [formats[1], formats[0]];
+        assert!(
+            s.gpu_exec_ref()
+                .importer
+                .validate_lookahead_pool(&[(W, H); 2], 1, &swapped)
+                .is_err()
+        );
+        // Staging textures in the wrong camera format order must error cleanly without leaking slots.
+        assert!(
+            s.gpu_exec()
+                .importer
+                .stage_textures_to_pool(
+                    &gpu,
+                    &[
+                        (&textures[1][0], &textures[1][1]),
+                        (&textures[0][0], &textures[0][1]),
+                    ],
+                )
+                .is_err()
+        );
+
+        let detected = Arc::new(Mutex::new(Vec::new()));
+        s.set_detector(Box::new(FormatInspectingDetector(detected.clone())));
+
+        let mut outputs = Vec::new();
+        for staged in [false, true] {
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let (sink, cap, _) = TestSink::new("mixed_vram");
+            s.enable_gpu_stacked_replay(
+                StackGridLayout::vstack(W, H, 2).unwrap(),
+                OutputTileSize::unscaled(W, H),
+            )
+            .unwrap();
+            s.set_stacked_gpu_recorder(Box::new(AtlasRecorder(recorded.clone())));
+            s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+                .unwrap();
+
+            for i in 0..3u8 {
+                let pts = Some(i64::from(i) * 33_333);
+                let cam0 = (64 + i * 24, 96, 176);
+                let cam1 = (180 - i * 16, 168, 104);
+                upload([cam0, cam1]);
+                if staged {
+                    let exec = s.gpu_exec();
+                    let slot = exec
+                        .importer
+                        .stage_textures_to_pool(
+                            &exec.gpu,
+                            &[
+                                (&textures[0][0], &textures[0][1]),
+                                (&textures[1][0], &textures[1][1]),
+                            ],
+                        )
+                        .unwrap()
+                        .unwrap();
+                    // Overwrite source textures to verify staged isolation.
+                    upload([(16, 128, 128), (16, 128, 128)]);
+                    let [[ly, lu], [ry, ru]] =
+                        s.gpu_exec_ref().importer.staged_stereo_views(slot).unwrap();
+                    s.run_wgpu_nv12_detection(&[(ly, lu), (ry, ru)], &[])
+                        .unwrap();
+                    s.current_vram_slot = Some(slot);
+                    s.finish_step_render(
+                        None,
+                        pts,
+                        1.0 / 30.0,
+                        Default::default(),
+                        Instant::now(),
+                        Instant::now(),
+                        &mut None,
+                        None,
+                    )
+                    .unwrap();
+                    s.gpu_exec().importer.release_staged_slot(slot);
+                    s.current_vram_slot = None;
+                } else {
+                    let pose = s.advance_render_pose(1.0 / 30.0).unwrap();
+                    let ly = textures[0][0].create_view(&Default::default());
+                    let lu = textures[0][1].create_view(&Default::default());
+                    let ry = textures[1][0].create_view(&Default::default());
+                    let ru = textures[1][1].create_view(&Default::default());
+                    s.render_frame_imported_nv12(&[(&ly, &lu), (&ry, &ru)], pose, pts)
+                        .unwrap();
+                }
+            }
+            s.clear_stacked_gpu_recorder();
+            s.finish().unwrap();
+            assert_eq!(
+                *recorded.lock().unwrap(),
+                [(64, 180), (88, 164), (112, 148)]
+            );
+            outputs.push(cap.lock().unwrap().clone());
+        }
+        assert_eq!(outputs[0].len(), 3);
+        assert_eq!(outputs[0], outputs[1]);
+        let seen = detected.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        for pair in seen.chunks_exact(2) {
+            assert_eq!(pair[0], (0, formats[0].y_format(), formats[0].uv_format()));
+            assert_eq!(pair[1], (1, formats[1].y_format(), formats[1].uv_format()));
+        }
+    }
+}
+
+#[test]
+fn preconfigured_cpu_color_and_gpu_mid_recording_tonemap_switch_preserve_delivery() {
+    use crate::render::color::{YuvColor, YuvMatrix};
+
+    let bt601 = YuvColor {
+        matrix: YuvMatrix::Bt601,
+        ..Default::default()
+    };
+    let img = Arc::new(Yuv420pData {
+        size: (W, H),
+        y: vec![150; (W * H) as usize],
+        u: vec![64; (W * H / 4) as usize],
+        v: vec![200; (W * H / 4) as usize],
+    });
+    let colored = FrameSet::Yuv420p(vec![img.clone(), img]);
+
+    // Preconfigured CPU executor preserves its delivery matrix when wrapped in Session.
+    let mut cpu_pre = CpuExecutor::new(stereo_cal(), vp(W, H), vec![(W, H); 2], false).unwrap();
+    cpu_pre.set_source_color(bt601);
+    let mut s_pre = Session::with_executor(Executor::Cpu(Box::new(cpu_pre)));
+    s_pre.set_constrained_look(false);
+    let (sink_pre, cap_pre, _) = TestSink::new("pre");
+    s_pre
+        .add_sink(Box::new(sink_pre), SinkOptions::inline_lossy())
+        .unwrap();
+    s_pre
+        .render_frame(&colored, RenderPose::default(), Some(0))
+        .unwrap();
+    s_pre.finish().unwrap();
+
+    let mut s_post = stereo_session();
+    s_post.set_source_color(bt601);
+    let (sink_post, cap_post, _) = TestSink::new("post");
+    s_post
+        .add_sink(Box::new(sink_post), SinkOptions::inline_lossy())
+        .unwrap();
+    s_post
+        .render_frame(&colored, RenderPose::default(), Some(0))
+        .unwrap();
+    s_post.finish().unwrap();
+    assert_eq!(cap_pre.lock().unwrap()[0].0, cap_post.lock().unwrap()[0].0);
+
+    // Switching tone-map mode mid-recording on GPU must flush queued frames, not drop them.
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = gpu_or_skip() {
+        use crate::render::color::{
+            ColorPrimaries, ColorTransfer, OutputColorMode, ToneMapOperator,
+        };
+        let mut s = gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Yuv420p,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        );
+        let hlg = YuvColor {
+            matrix: YuvMatrix::Bt2020Ncl,
+            transfer: ColorTransfer::Hlg,
+            primaries: ColorPrimaries::Bt2020,
+            ..Default::default()
+        };
+        s.set_source_color(hlg);
+        let (sink, cap, _) = TestSink::new("gpu_switch");
+        s.add_sink(Box::new(sink), SinkOptions::inline_lossy())
+            .unwrap();
+        s.render_frame(&colored, RenderPose::default(), Some(0))
+            .unwrap();
+        s.render_frame(&colored, RenderPose::default(), Some(1))
+            .unwrap();
+        s.set_output_color_mode(OutputColorMode::ToneMapSdr(ToneMapOperator::Bt2390));
+        s.render_frame(&colored, RenderPose::default(), Some(2))
+            .unwrap();
+        s.render_frame(&colored, RenderPose::default(), Some(3))
+            .unwrap();
+        s.finish().unwrap();
+        let pts: Vec<Option<i64>> = cap.lock().unwrap().iter().map(|f| f.2).collect();
+        assert_eq!(pts, vec![Some(0), Some(1), Some(2), Some(3)]);
+    }
+}
+
+#[test]
+fn cpu_render_frame_reuses_full_sized_nv12_pool_buffer() {
+    struct PtrSink(Arc<Mutex<Vec<(usize, usize)>>>);
+    impl OutputSink for PtrSink {
+        fn name(&self) -> &str {
+            "ptr-sink"
+        }
+        fn wants(&self) -> crate::sink::SinkInput {
+            crate::sink::SinkInput::CpuBytes(crate::sink::PixelFormat::Nv12)
+        }
+        fn consume(&mut self, frame: crate::sink::OutputFrame<'_>) -> Result<(), SinkError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((frame.data.as_ptr() as usize, frame.data.len()));
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut session = stereo_session();
+    let (dw, dh) = session.delivery_dims();
+    let expected_len = crate::sink::DeliveryFormat::Nv12
+        .frame_bytes(dw, dh)
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    session
+        .add_sink(
+            Box::new(PtrSink(Arc::clone(&seen))),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let img = Arc::new(Yuv420pData {
+        size: (W, H),
+        y: vec![120; (W * H) as usize],
+        u: vec![128; (W * H / 4) as usize],
+        v: vec![128; (W * H / 4) as usize],
+    });
+    let frame = FrameSet::Yuv420p(vec![img.clone(), img]);
+    session
+        .render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    session
+        .render_frame(&frame, RenderPose::default(), Some(1))
+        .unwrap();
+    session.finish().unwrap();
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], (recorded[1].0, expected_len));
+    let mut recycled = session.delivery_pool.checkout(expected_len);
+    assert_eq!(recycled.as_ptr() as usize, recorded[0].0);
+    assert_eq!(recycled.len(), expected_len);
+    // Matching-size checkout preserves the recycled payload without truncating or re-zeroing.
+    assert!(recycled.iter().any(|&b| b != 0));
+    recycled.fill(0xA5);
+    session.delivery_pool.recycle(recycled);
+
+    let reused = session.delivery_pool.checkout(expected_len);
+    assert_eq!(reused.as_ptr() as usize, recorded[0].0);
+    assert_eq!(reused.len(), expected_len);
+    assert!(reused.iter().all(|&b| b == 0xA5));
+
+    // Contrast with `checkout(0)`, which truncates the buffer and forces a full re-zero on resize.
+    session.delivery_pool.recycle(reused);
+    let truncated = session.delivery_pool.checkout(0);
+    assert!(truncated.is_empty());
+}
+
+#[test]
+fn lookahead_borrows_future_world_states_in_order_without_cloning() {
+    use crate::detect::tracker::{TrackState, TrackedEntity, Tracker};
+
+    struct SeqTracker {
+        next_id: u64,
+        ptrs: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Tracker for SeqTracker {
+        fn update(
+            &mut self,
+            _: &[crate::detect::mapped_detection::MappedDetection],
+            _: &[crate::geometry::CameraIndex],
+            _: f64,
+        ) -> Vec<TrackedEntity> {
+            let id = self.next_id;
+            self.next_id += 1;
+            let players = vec![TrackedEntity {
+                id,
+                class_id: 0,
+                yaw: id as f32 * 0.01,
+                pitch: 0.0,
+                confidence: 0.9,
+                state: TrackState::Tracking,
+                age_frames: 1,
+                origin: 0,
+            }];
+            self.ptrs.lock().unwrap().push(players.as_ptr() as usize);
+            players
+        }
+        fn reset(&mut self) {}
+        fn class_id(&self) -> u16 {
+            0
+        }
+    }
+
+    type ObservedWindows = Arc<Mutex<Vec<(u64, Vec<u64>)>>>;
+
+    struct InspectPanner {
+        expected_ptrs: Arc<Mutex<Vec<usize>>>,
+        seen: ObservedWindows,
+    }
+    impl Panner for InspectPanner {
+        fn decide(&mut self, world: &WorldState, _: &PanContext<'_>) -> WorldPose {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((world.players[0].id, Vec::new()));
+            WorldPose::default()
+        }
+        fn decide_with_lookahead(
+            &mut self,
+            world: &WorldState,
+            future: &[WorldState],
+            _: &PanContext<'_>,
+        ) -> WorldPose {
+            let ptrs = self.expected_ptrs.lock().unwrap();
+            let cur_id = world.players[0].id;
+            assert_eq!(
+                world.players.as_ptr() as usize,
+                ptrs[cur_id as usize],
+                "current WorldState players Vec must not be cloned"
+            );
+            let mut fut_ids = Vec::with_capacity(future.len());
+            for f in future {
+                let fid = f.players[0].id;
+                assert_eq!(
+                    f.players.as_ptr() as usize,
+                    ptrs[fid as usize],
+                    "future WorldState players Vec for frame {fid} was cloned instead of borrowed"
+                );
+                fut_ids.push(fid);
+            }
+            self.seen.lock().unwrap().push((cur_id, fut_ids));
+            WorldPose::default()
+        }
+        fn reset(&mut self) {}
+    }
+
+    const LOOKAHEAD: usize = 4;
+    const TOTAL: usize = 25; // Exceeds 2*(LOOKAHEAD+1) to force multiple VecDeque wraparounds.
+    let ptrs = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut s = stereo_session();
+    s.set_player_tracker(Box::new(SeqTracker {
+        next_id: 0,
+        ptrs: Arc::clone(&ptrs),
+    }));
+    s.set_panner(Box::new(InspectPanner {
+        expected_ptrs: Arc::clone(&ptrs),
+        seen: Arc::clone(&seen),
+    }));
+    s.set_lookahead(LOOKAHEAD, 64 * 1024 * 1024);
+
+    let frames = (0..TOTAL)
+        .map(|i| sf(yuv_frame(&[40 + i as u8, 120], false), None, None))
+        .collect();
+    let res = run_all(&mut s, frames).unwrap();
+    assert_eq!(res.frames_processed, TOTAL as u64);
+
+    let observed = seen.lock().unwrap();
+    assert_eq!(observed.len(), TOTAL);
+    for (idx, (cur, futs)) in observed.iter().enumerate() {
+        assert_eq!(*cur, idx as u64);
+        let expected_end = (idx + 1 + LOOKAHEAD).min(TOTAL);
+        let expected_futs: Vec<u64> = ((idx + 1) as u64..expected_end as u64).collect();
+        assert_eq!(*futs, expected_futs, "frame {idx} future window mismatch");
+    }
+}
+
+#[test]
+fn session_reuse_resets_source_liveness_and_paced_sink_excludes_sleep_from_worker_ms() {
+    struct LiveToggleSource {
+        inner: TestSource,
+        live: bool,
+    }
+    impl FrameSource for LiveToggleSource {
+        fn info(&self) -> SourceInfo {
+            self.inner.info()
+        }
+        fn is_live(&self) -> bool {
+            self.live
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            self.inner.next_frame()
+        }
+        fn is_exhausted(&self) -> bool {
+            self.inner.is_exhausted()
+        }
+    }
+
+    struct PacedSink {
+        sleep: Duration,
+        pacing: crate::sink::PacingTracker,
+    }
+    impl OutputSink for PacedSink {
+        fn name(&self) -> &str {
+            "paced"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn pacing_tracker(&self) -> Option<crate::sink::PacingTracker> {
+            Some(self.pacing.clone())
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let _sleep = self.pacing.begin_sleep();
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut s = stereo_session();
+    let stop = AtomicBool::new(false);
+
+    // Run 1: live source enables per-run real-time deadline enforcement.
+    let mut live_src = LiveToggleSource {
+        inner: TestSource::from_frames(vec![sf(yuv_frame(&[80, 120], false), None, None)]),
+        live: true,
+    };
+    s.run(&mut live_src, u64::MAX, &stop, None).unwrap();
+    assert!(s.telemetry_snapshot().realtime_deadline);
+
+    // Run 2: reusing the same session with an offline source clears source_live.
+    let mut offline_src = LiveToggleSource {
+        inner: TestSource::from_frames(vec![sf(yuv_frame(&[80, 120], false), None, None)]),
+        live: false,
+    };
+    s.run(&mut offline_src, u64::MAX, &stop, None).unwrap();
+    assert!(!s.telemetry_snapshot().realtime_deadline);
+
+    // Run 3: explicit streaming deadline + paced sink subtracts intentional sleep from worker ms
+    // so a 25 ms pacing sleep at 60 Hz (16.67 ms period) does NOT trigger Degraded + Sink.
+    let mut s2 = stereo_session();
+    s2.telemetry_mut().set_realtime_deadline(true);
+    s2.add_sink(
+        Box::new(PacedSink {
+            sleep: Duration::from_millis(25),
+            pacing: crate::sink::PacingTracker::new(),
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    let mut paced_src = TestSource::from_frames(
+        (0..4)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    paced_src.fps = 60.0;
+    s2.run(&mut paced_src, u64::MAX, &stop, None).unwrap();
+    let snap = s2.telemetry_snapshot();
+    assert!(snap.realtime_deadline);
+    assert!(
+        snap.avg_encode_worker_ms < 5.0,
+        "intentional pacing sleep leaked into avg_encode_worker_ms: {}",
+        snap.avg_encode_worker_ms
+    );
+    assert_eq!(snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap.health.deadline_misses, 0);
+
+    // Run 4: inline paced sink sleeping 35 ms to pace a 30 fps stream (33.3 ms period)
+    // records pacing_wait separately so total active time has 0 false misses and stays Healthy.
+    let mut s_inline = stereo_session();
+    s_inline.telemetry_mut().set_realtime_deadline(true);
+    s_inline
+        .add_sink(
+            Box::new(PacedSink {
+                sleep: Duration::from_millis(35),
+                pacing: crate::sink::PacingTracker::new(),
+            }),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let mut inline_src = TestSource::from_frames(
+        (0..3)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    inline_src.fps = 30.0;
+    s_inline
+        .run(&mut inline_src, u64::MAX, &stop, None)
+        .unwrap();
+    let inline_snap = s_inline.telemetry_snapshot();
+    assert_eq!(inline_snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(inline_snap.health.deadline_misses, 0);
+    assert_eq!(inline_snap.deadline_miss_pct, 0.0);
+
+    // Run 5: paced sink alongside a stalled unpaced threaded sink must NOT hide the unpaced
+    // sink's backpressure or Sink bottleneck.
+    struct SlowUnpacedSink {
+        sleep: Duration,
+    }
+    impl OutputSink for SlowUnpacedSink {
+        fn name(&self) -> &str {
+            "slow_unpaced"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+    let mut s_mixed = stereo_session();
+    s_mixed.telemetry_mut().set_realtime_deadline(true);
+    s_mixed
+        .add_sink(
+            Box::new(PacedSink {
+                sleep: Duration::from_millis(5),
+                pacing: crate::sink::PacingTracker::new(),
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    s_mixed
+        .add_sink(
+            Box::new(SlowUnpacedSink {
+                sleep: Duration::from_millis(30),
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    let mut mixed_src = TestSource::from_frames(
+        (0..5)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    mixed_src.fps = 60.0;
+    s_mixed.run(&mut mixed_src, u64::MAX, &stop, None).unwrap();
+    let mixed_snap = s_mixed.telemetry_snapshot();
+    assert_eq!(mixed_snap.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(
+        mixed_snap.bottleneck,
+        crate::telemetry::PipelineBottleneck::Sink
+    );
+    assert!(
+        mixed_snap.backpressure_stalls > 0,
+        "expected unpaced threaded sink backpressure stalls to remain visible"
+    );
+    assert!(
+        mixed_snap.avg_sink_wait_ms > 0.0,
+        "expected unpaced sink_wait to remain visible alongside a paced sink"
+    );
+
+    // Run 6: switching 30 -> 60 fps with an active threaded sink resets rolling sink encode
+    // windows so prior 20 ms samples do not degrade the 60 fps run (immediately or on new frames).
+    struct AdjustableUnpacedSink {
+        sleep_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl OutputSink for AdjustableUnpacedSink {
+        fn name(&self) -> &str {
+            "adjustable"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let ms = self.sleep_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+    let sink_sleep_ms = Arc::new(std::sync::atomic::AtomicU64::new(20));
+    let mut s_reuse = stereo_session();
+    s_reuse
+        .add_sink(
+            Box::new(AdjustableUnpacedSink {
+                sleep_ms: Arc::clone(&sink_sleep_ms),
+            }),
+            SinkOptions::threaded(2),
+        )
+        .unwrap();
+    let mut slow_live_30 = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..3)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 30.0;
+            ts
+        },
+        live: true,
+    };
+    s_reuse
+        .run(&mut slow_live_30, u64::MAX, &stop, None)
+        .unwrap();
+    // Wait briefly so the threaded worker completes its 3rd 20 ms frame before sampling.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while s_reuse.telemetry_snapshot().sinks[0].frames_consumed < 3 {
+        assert!(Instant::now() < wait_deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let snap_30 = s_reuse.telemetry_snapshot();
+    assert_eq!(snap_30.health.status, SessionHealthStatus::Healthy);
+    assert!(
+        snap_30.avg_encode_worker_ms >= 15.0,
+        "expected ~20 ms rolling encode worker average, got {}",
+        snap_30.avg_encode_worker_ms
+    );
+    // Switching nominal FPS 30 -> 60 clears rolling encode averages on the still-active sink
+    // instead of immediately degrading on the previous 20 ms window.
+    s_reuse.set_nominal_fps(60.0);
+    let snap_after_60 = s_reuse.telemetry_snapshot();
+    assert_eq!(snap_after_60.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap_after_60.avg_encode_worker_ms, 0.0);
+    assert_eq!(snap_after_60.frames_processed, 3);
+    // Subsequent fast frames at 60 fps stay Healthy (prior 20 ms samples did not leak into average).
+    sink_sleep_ms.store(0, Ordering::Relaxed);
+    let mut fast_live_60_reuse = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..3)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 60.0;
+            ts
+        },
+        live: true,
+    };
+    s_reuse
+        .run(&mut fast_live_60_reuse, u64::MAX, &stop, None)
+        .unwrap();
+    s_reuse.finish_sinks().unwrap();
+    let snap_60_done = s_reuse.telemetry_snapshot();
+    assert_eq!(snap_60_done.health.status, SessionHealthStatus::Healthy);
+    assert!(
+        snap_60_done.avg_encode_worker_ms < 5.0,
+        "stale 20 ms samples leaked into 60 fps encode average: {}",
+        snap_60_done.avg_encode_worker_ms
+    );
+    assert_eq!(snap_60_done.frames_processed, 6);
+
+    // Reusing a session from an offline run with deadline misses into a clean live run starts
+    // with a fresh live rolling health window while preserving cumulative deadline_misses.
+    let mut s_off_live = stereo_session();
+    s_off_live
+        .add_sink(
+            Box::new(SlowUnpacedSink {
+                sleep: Duration::from_millis(25),
+            }),
+            SinkOptions::inline_lossy(),
+        )
+        .unwrap();
+    let mut off_60 = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..2)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 60.0;
+            ts
+        },
+        live: false,
+    };
+    s_off_live.run(&mut off_60, u64::MAX, &stop, None).unwrap();
+    s_off_live.finish_sinks().unwrap();
+    let off_snap = s_off_live.telemetry_snapshot();
+    assert_eq!(off_snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(off_snap.health.deadline_misses, 2);
+
+    let mut fast_live_60 = LiveToggleSource {
+        inner: {
+            let mut ts = TestSource::from_frames(
+                (0..2)
+                    .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+                    .collect(),
+            );
+            ts.fps = 60.0;
+            ts
+        },
+        live: true,
+    };
+    s_off_live
+        .run(&mut fast_live_60, u64::MAX, &stop, None)
+        .unwrap();
+    let live_snap = s_off_live.telemetry_snapshot();
+    assert!(live_snap.realtime_deadline);
+    assert_eq!(live_snap.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(live_snap.deadline_miss_pct, 0.0);
+    assert_eq!(live_snap.health.deadline_misses, 2);
+}
+
+#[test]
+fn paced_threaded_sink_reports_real_stall_without_masking_backpressure() {
+    use std::sync::mpsc;
+
+    struct ConfigurablePacingSink {
+        encode_sleep: Duration,
+        pacing_sleep: Duration,
+        pacing: crate::sink::PacingTracker,
+        pacing_entered_tx: Option<mpsc::Sender<()>>,
+    }
+    impl OutputSink for ConfigurablePacingSink {
+        fn name(&self) -> &str {
+            "paced_net"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn pacing_tracker(&self) -> Option<crate::sink::PacingTracker> {
+            Some(self.pacing.clone())
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            if !self.encode_sleep.is_zero() {
+                std::thread::sleep(self.encode_sleep);
+            }
+            if !self.pacing_sleep.is_zero() {
+                let _sleep = self.pacing.begin_sleep();
+                if let Some(tx) = self.pacing_entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(self.pacing_sleep);
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+
+    // (a) A paced network sink that actually stalls 100 ms in encoding with zero pacing sleep
+    //     must record real sink_wait, backpressure_stalls, Degraded health, and Sink bottleneck.
+    let mut stalled = stereo_session();
+    stalled.telemetry_mut().set_realtime_deadline(true);
+    stalled
+        .add_sink(
+            Box::new(ConfigurablePacingSink {
+                encode_sleep: Duration::from_millis(100),
+                pacing_sleep: Duration::ZERO,
+                pacing: crate::sink::PacingTracker::new(),
+                pacing_entered_tx: None,
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    let mut src_a = TestSource::from_frames(
+        (0..4)
+            .map(|_| sf(yuv_frame(&[80, 120], false), None, None))
+            .collect(),
+    );
+    src_a.fps = 60.0;
+    stalled.run(&mut src_a, u64::MAX, &stop, None).unwrap();
+    stalled.finish_sinks().unwrap();
+    let snap_a = stalled.telemetry_snapshot();
+    assert_eq!(snap_a.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(
+        snap_a.bottleneck,
+        crate::telemetry::PipelineBottleneck::Sink
+    );
+    assert!(
+        snap_a.backpressure_stalls > 0,
+        "100 ms encoder stall with zero pacing sleep must record backpressure_stalls"
+    );
+    assert!(
+        snap_a.avg_sink_wait_ms > 20.0,
+        "100 ms encoder stall must record real avg_sink_wait_ms, got {}",
+        snap_a.avg_sink_wait_ms
+    );
+
+    // (b) Deterministically wait until the worker has popped frame 0 and entered its 25 ms
+    //     pacing sleep before filling the depth-1 queue with frames 1 and 2, so frame 2 is
+    //     guaranteed to block strictly during actual pacing sleep.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let mut paced = stereo_session();
+    paced.set_nominal_fps(60.0);
+    paced.telemetry_mut().set_realtime_deadline(true);
+    paced
+        .add_sink(
+            Box::new(ConfigurablePacingSink {
+                encode_sleep: Duration::ZERO,
+                pacing_sleep: Duration::from_millis(25),
+                pacing: crate::sink::PacingTracker::new(),
+                pacing_entered_tx: Some(entered_tx),
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    let frame = yuv_frame(&[80, 120], false);
+    paced
+        .render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should enter frame 0 pacing sleep");
+    // Frame 1 fills the depth-1 channel; frame 2 blocks until frame 0's 25 ms pacing sleep ends.
+    paced
+        .render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    paced
+        .render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    paced.finish_sinks().unwrap();
+    let snap_b = paced.telemetry_snapshot();
+    assert_eq!(snap_b.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap_b.health.deadline_misses, 0);
+    assert_ne!(
+        snap_b.bottleneck,
+        crate::telemetry::PipelineBottleneck::Sink
+    );
+    assert!(
+        snap_b.backpressure_ms < 5.0,
+        "25 ms pacing sleep must be excluded from backpressure_ms (only tiny return/mutex glue remains), got {}",
+        snap_b.backpressure_ms
+    );
+    assert!(
+        snap_b.avg_sink_wait_ms < 2.0,
+        "25 ms pacing sleep must be excluded from avg_sink_wait_ms, got {}",
+        snap_b.avg_sink_wait_ms
+    );
+    assert!(snap_b.avg_encode_worker_ms < 5.0);
+}
+
+#[test]
+fn post_pacing_real_work_stall_records_backpressure_without_crediting_prior_sleep() {
+    use std::sync::mpsc;
+
+    // Reproduces the exact B2 pacing-credit erasure scenario:
+    // Worker finishes a 20 ms pacing sleep first, then stalls 25 ms on real post-pacing work
+    // (e.g. slow local mux write). Producer blocks strictly during the 25 ms real work and
+    // must record genuine backpressure rather than crediting the already-completed pacing sleep.
+    struct PaceThenStallSink {
+        pacing: crate::sink::PacingTracker,
+        pacing_sleep: Duration,
+        post_pacing_work: Duration,
+        spin_post_work: bool,
+        on_pacing_entered: Option<mpsc::Sender<()>>,
+        on_pacing_finished: Option<mpsc::Sender<()>>,
+    }
+    impl OutputSink for PaceThenStallSink {
+        fn name(&self) -> &str {
+            "pace_then_mux"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn pacing_tracker(&self) -> Option<crate::sink::PacingTracker> {
+            Some(self.pacing.clone())
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            {
+                let _sleep = self.pacing.begin_sleep();
+                if let Some(tx) = self.on_pacing_entered.take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(self.pacing_sleep);
+            }
+            if let Some(tx) = self.on_pacing_finished.take() {
+                let _ = tx.send(());
+            }
+            if !self.post_pacing_work.is_zero() {
+                if self.spin_post_work {
+                    let until = Instant::now() + self.post_pacing_work;
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    std::thread::sleep(self.post_pacing_work);
+                }
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let frame = yuv_frame(&[80, 120], false);
+
+    // (a) Non-overlapping post-pacing stall: pacing ends BEFORE producer blocks.
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.add_sink(
+        Box::new(PaceThenStallSink {
+            pacing: crate::sink::PacingTracker::new(),
+            pacing_sleep: Duration::from_millis(20),
+            post_pacing_work: Duration::from_millis(25),
+            spin_post_work: false,
+            on_pacing_entered: None,
+            on_pacing_finished: Some(done_tx),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    // Wait until frame 0's pacing sleep has finished and real post-pacing work has begun.
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should finish pacing sleep before starting real work");
+    // Frame 1 fills the depth-1 queue; frame 2 blocks strictly during frame 0's 25 ms real work.
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    s.finish_sinks().unwrap();
+    let snap = s.telemetry_snapshot();
+    assert!(
+        snap.backpressure_stalls >= 1,
+        "post-pacing real work stall must record backpressure_stalls, got 0"
+    );
+    assert!(
+        snap.backpressure_ms >= 10.0,
+        "post-pacing real work stall must record non-zero backpressure_ms, got {}",
+        snap.backpressure_ms
+    );
+    assert!(
+        snap.avg_sink_wait_ms > 0.0,
+        "post-pacing real work stall must record non-zero avg_sink_wait_ms, got {}",
+        snap.avg_sink_wait_ms
+    );
+    assert_eq!(snap.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(snap.bottleneck, crate::telemetry::PipelineBottleneck::Sink);
+
+    // (b) Overlapping pacing + genuine sub-millisecond (0.5 ms) post-pacing work:
+    //     producer blocks mid-pacing and stays blocked through 0.5 ms of real work.
+    //     Must NOT silently swallow the < 1 ms residual real wait.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let mut s_sub = stereo_session();
+    s_sub.set_nominal_fps(60.0);
+    s_sub.telemetry_mut().set_realtime_deadline(true);
+    s_sub
+        .add_sink(
+            Box::new(PaceThenStallSink {
+                pacing: crate::sink::PacingTracker::new(),
+                pacing_sleep: Duration::from_millis(20),
+                post_pacing_work: Duration::from_micros(500),
+                spin_post_work: true,
+                on_pacing_entered: Some(entered_tx),
+                on_pacing_finished: None,
+            }),
+            SinkOptions::threaded(1),
+        )
+        .unwrap();
+    s_sub
+        .render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should enter frame 0 pacing sleep");
+    s_sub
+        .render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s_sub
+        .render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    s_sub.finish_sinks().unwrap();
+    let snap_sub = s_sub.telemetry_snapshot();
+    assert!(
+        snap_sub.backpressure_stalls >= 1,
+        "genuine 0.5 ms post-pacing work must not be swallowed when pacing overlapped"
+    );
+    assert!(
+        snap_sub.backpressure_ms >= 0.4 && snap_sub.backpressure_ms < 12.0,
+        "expected ~0.5 ms residual backpressure (excluding 20 ms pacing sleep), got {} ms",
+        snap_sub.backpressure_ms
+    );
+    assert!(snap_sub.avg_sink_wait_ms > 0.0);
+}
+
+#[test]
+fn inflight_threaded_sink_job_from_prior_epoch_does_not_pollute_new_fps_window() {
+    use std::sync::mpsc;
+
+    struct BarrierSink {
+        entered_tx: Option<mpsc::Sender<()>>,
+        release_rx: Option<mpsc::Receiver<()>>,
+        call_index: usize,
+    }
+    impl OutputSink for BarrierSink {
+        fn name(&self) -> &str {
+            "barrier"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let idx = self.call_index;
+            self.call_index += 1;
+            if idx == 0 {
+                // Pre-switch 30-fps job takes >25 ms and blocks until released AFTER 30->60 switch.
+                std::thread::sleep(Duration::from_millis(25));
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+            } else {
+                // Post-switch 60-fps job is healthy (<16.67 ms), e.g. 5 ms.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut s = stereo_session();
+    s.set_nominal_fps(30.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.add_sink(
+        Box::new(BarrierSink {
+            entered_tx: Some(entered_tx),
+            release_rx: Some(release_rx),
+            call_index: 0,
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+
+    // Submit frame 0 under 30 fps epoch and wait until the worker is deterministically mid-consume.
+    let frame = yuv_frame(&[80, 120], false);
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pre-switch job should enter consume");
+
+    // Switch 30 -> 60 fps while frame 0 is still in-flight, then allow frame 0 to complete.
+    s.set_nominal_fps(60.0);
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while s.telemetry_snapshot().sinks[0].frames_consumed < 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Frame 0 belonged to the prior epoch, so it must NOT populate the new 60 fps encode window.
+    let snap_after_inflight = s.telemetry_snapshot();
+    assert_eq!(snap_after_inflight.avg_encode_worker_ms, 0.0);
+    assert_eq!(
+        snap_after_inflight.health.status,
+        SessionHealthStatus::Healthy
+    );
+
+    // Submit frame 1 under the new 60 fps epoch (5 ms encode) and confirm no pollution.
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    s.finish_sinks().unwrap();
+    let snap_final = s.telemetry_snapshot();
+    assert_eq!(snap_final.sinks[0].frames_consumed, 2);
+    assert!(
+        snap_final.avg_encode_worker_ms < 14.0,
+        "pre-switch 25+ ms in-flight job polluted 60 fps encode average: {}",
+        snap_final.avg_encode_worker_ms
+    );
+    assert_eq!(snap_final.health.status, SessionHealthStatus::Healthy);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn prepared_preview_render_syncs_sink_window_epochs() {
+    struct SleepToggleSink {
+        sleep_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl OutputSink for SleepToggleSink {
+        fn name(&self) -> &str {
+            "rec"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            let ms = self.sleep_ms.load(Ordering::Relaxed);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let Some(gpu) = crate::stitch::test_support::gpu_or_skip() else {
+        return;
+    };
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Yuv420p,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    let sleep_ms = Arc::new(std::sync::atomic::AtomicU64::new(25));
+    s.set_nominal_fps(30.0);
+    s.add_sink(
+        Box::new(SleepToggleSink {
+            sleep_ms: Arc::clone(&sleep_ms),
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+
+    let prepared = s
+        .prepare_preview_frame(
+            yuv_frame(&[80, 120], false),
+            crate::render::color::YuvColor::default(),
+            &[0, 0],
+        )
+        .unwrap();
+    // Pump 3 prepared renders at 30 fps so the 2-frame delivery ring emits a 25 ms sample.
+    for i in 0..3i64 {
+        s.render_prepared_frame(&prepared, RenderPose::default(), Some(i * 33_333))
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while s.telemetry_snapshot().sinks[0].frames_consumed < 1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        s.telemetry_snapshot().avg_encode_worker_ms >= 20.0,
+        "expected ~25 ms pre-switch encode average"
+    );
+
+    // Mutate telemetry directly via telemetry_mut() to create an unsynced epoch before rendering.
+    s.telemetry_mut().set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    assert_ne!(s.synced_sink_epoch, s.telemetry.window_epoch());
+
+    // Switch sink to fast post-sync work and verify render_prepared_frame syncs epochs and
+    // clears stale 25 ms pre-switch samples without assuming hardware GPU draw latency.
+    sleep_ms.store(0, Ordering::Relaxed);
+    for i in 3..6i64 {
+        s.render_prepared_frame(&prepared, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    assert_eq!(
+        s.synced_sink_epoch,
+        s.telemetry.window_epoch(),
+        "render_prepared_frame must synchronize sink window epochs"
+    );
+    s.finish_sinks().unwrap();
+    let snap = s.telemetry_snapshot();
+    assert!(snap.sinks[0].frames_consumed >= 4);
+    assert!(
+        snap.avg_encode_worker_ms < 10.0,
+        "stale 25 ms pre-switch encode samples leaked past prepared-render epoch sync: {}",
+        snap.avg_encode_worker_ms
+    );
+}
+
+#[test]
+fn finished_encoder_rolling_metrics_preserve_final_snapshot_and_expire_on_resumed_render() {
+    use crate::telemetry::{PipelineBottleneck, SinkHealth, TelemetrySink, TelemetrySnapshot};
+
+    struct SlowEncoderSink {
+        sleep: Duration,
+    }
+    impl OutputSink for SlowEncoderSink {
+        fn name(&self) -> &str {
+            "slow_rec"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    struct CaptureTelemetry(Arc<Mutex<Vec<TelemetrySnapshot>>>);
+    impl TelemetrySink for CaptureTelemetry {
+        fn on_snapshot(&mut self, snapshot: &TelemetrySnapshot) {
+            self.0.lock().unwrap().push(snapshot.clone());
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.set_telemetry_sink(Box::new(CaptureTelemetry(Arc::clone(&captured))), 100);
+    // Depth-1 queue with 4 frames @ 25 ms each forces genuine render-thread queue
+    // backpressure (`sink_wait > 0`) AND deadline misses (`> 16.67 ms` at 60 fps).
+    s.add_sink(
+        Box::new(SlowEncoderSink {
+            sleep: Duration::from_millis(25),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+
+    let frame = yuv_frame(&[80, 120], false);
+    for i in 0..4i64 {
+        s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    s.finish_sinks().unwrap();
+
+    // (a) Immediately after finish_sinks(), both the emitted final TelemetrySink snapshot
+    //     and telemetry_snapshot() preserve the finished encoder's metrics, backpressure,
+    //     deadline misses, and Degraded/Sink state.
+    let emitted_final = captured
+        .lock()
+        .unwrap()
+        .last()
+        .expect("finish_sinks must emit final snapshot")
+        .clone();
+    let snap_after_finish = s.telemetry_snapshot();
+    for (label, snap) in [
+        ("emitted final", &emitted_final),
+        ("immediate snapshot", &snap_after_finish),
+    ] {
+        assert_eq!(snap.sinks.len(), 1, "{label}");
+        assert_eq!(snap.sinks[0].health, SinkHealth::Finished, "{label}");
+        assert_eq!(snap.sinks[0].frames_consumed, 4, "{label}");
+        assert!(
+            snap.backpressure_stalls >= 1,
+            "{label}: expected genuine queue backpressure stalls, got {}",
+            snap.backpressure_stalls
+        );
+        assert!(
+            snap.backpressure_ms > 0.0,
+            "{label}: expected genuine queue backpressure_ms > 0, got {}",
+            snap.backpressure_ms
+        );
+        assert!(
+            snap.avg_sink_wait_ms > 0.0,
+            "{label}: expected rolling avg_sink_wait_ms > 0, got {}",
+            snap.avg_sink_wait_ms
+        );
+        assert!(
+            snap.deadline_miss_pct > 0.0,
+            "{label}: expected rolling deadline_miss_pct > 0, got {}",
+            snap.deadline_miss_pct
+        );
+        assert!(
+            snap.sinks[0].avg_consume_ms >= 18.0,
+            "{label}: expected preserved ~25 ms avg_consume_ms, got {}",
+            snap.sinks[0].avg_consume_ms
+        );
+        assert!(
+            snap.avg_encode_worker_ms >= 18.0,
+            "{label}: expected preserved ~25 ms avg_encode_worker_ms, got {}",
+            snap.avg_encode_worker_ms
+        );
+        assert_eq!(snap.health.status, SessionHealthStatus::Degraded, "{label}");
+        assert_eq!(snap.bottleneck, PipelineBottleneck::Sink, "{label}");
+    }
+    let expected_stalls = snap_after_finish.backpressure_stalls;
+    let expected_bp_ms = snap_after_finish.backpressure_ms;
+
+    // (b) Resuming sink-free rendering via submit_frame() (which does not record a new
+    //     FrameTiming sample) resets the stale rolling window while keeping lifetime counters.
+    s.submit_frame(&frame, 1.0 / 60.0).unwrap();
+    let snap_after_submit = s.telemetry_snapshot();
+    assert!(snap_after_submit.realtime_deadline);
+    assert_eq!(snap_after_submit.frames_processed, 4);
+    assert_eq!(snap_after_submit.backpressure_stalls, expected_stalls);
+    assert_eq!(snap_after_submit.backpressure_ms, expected_bp_ms);
+    assert_eq!(snap_after_submit.sinks[0].frames_consumed, 4);
+    assert_eq!(snap_after_submit.sinks[0].avg_consume_ms, 0.0);
+    assert!(!snap_after_submit.sinks[0].backpressure_recent);
+    assert_eq!(snap_after_submit.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_after_submit.deadline_miss_pct, 0.0);
+    assert_eq!(snap_after_submit.avg_encode_worker_ms, 0.0);
+    assert_eq!(
+        snap_after_submit.health.status,
+        SessionHealthStatus::Healthy
+    );
+    assert_ne!(snap_after_submit.bottleneck, PipelineBottleneck::Sink);
+
+    // (c) Continued direct render_frame() calls stay Healthy and preserve lifetime counters.
+    for i in 4..7i64 {
+        s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    let snap_resumed = s.telemetry_snapshot();
+    assert!(snap_resumed.realtime_deadline);
+    assert_eq!(snap_resumed.frames_processed, 7);
+    assert_eq!(snap_resumed.backpressure_stalls, expected_stalls);
+    assert_eq!(snap_resumed.backpressure_ms, expected_bp_ms);
+    assert_eq!(snap_resumed.sinks.len(), 1);
+    assert_eq!(snap_resumed.sinks[0].health, SinkHealth::Finished);
+    assert_eq!(snap_resumed.sinks[0].frames_consumed, 4);
+    assert_eq!(snap_resumed.sinks[0].avg_consume_ms, 0.0);
+    assert!(!snap_resumed.sinks[0].backpressure_recent);
+    assert_eq!(snap_resumed.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_resumed.avg_encode_worker_ms, 0.0);
+    assert_eq!(snap_resumed.health.status, SessionHealthStatus::Healthy);
+    assert_ne!(snap_resumed.bottleneck, PipelineBottleneck::Sink);
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn present_preview_frame_after_stalled_recording_expires_rolling_history_and_preserves_lifetimes() {
+    use crate::telemetry::{PipelineBottleneck, SinkHealth, TelemetrySink, TelemetrySnapshot};
+
+    let Some(gpu) = gpu_or_skip() else { return };
+
+    struct SlowEncoderSink {
+        sleep: Duration,
+    }
+    impl OutputSink for SlowEncoderSink {
+        fn name(&self) -> &str {
+            "slow_gpu_rec"
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            std::thread::sleep(self.sleep);
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    struct CaptureTelemetry(Arc<Mutex<Vec<TelemetrySnapshot>>>);
+    impl TelemetrySink for CaptureTelemetry {
+        fn on_snapshot(&mut self, snapshot: &TelemetrySnapshot) {
+            self.0.lock().unwrap().push(snapshot.clone());
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut s = gpu_session(
+        &gpu,
+        crate::render::renderer::InputFormat::Yuv420p,
+        crate::gpu::OutputFormat::Rgba8Unorm,
+    );
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.set_telemetry_sink(Box::new(CaptureTelemetry(Arc::clone(&captured))), 100);
+    s.add_sink(
+        Box::new(SlowEncoderSink {
+            sleep: Duration::from_millis(25),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::COPY_DST;
+    let target = tex2d(&gpu, W, H, wgpu::TextureFormat::Rgba8Unorm, usage);
+    let view = target.create_view(&Default::default());
+    let frame = s
+        .prepare_preview_frame(yuv_frame(&[90, 170], false), Default::default(), &[0, 0])
+        .unwrap();
+    let pose = rp(0.05, -0.02, 65.0);
+
+    // 6 frames saturate the 2-frame GPU staging ring + depth-1 threaded sink queue,
+    // incurring genuine queue backpressure and deadline misses during recording.
+    for i in 0..6i64 {
+        s.present_preview_frame(&frame, pose, &view, Some(i * 16_667))
+            .unwrap();
+    }
+    s.finish_sinks().unwrap();
+
+    let emitted_final = captured
+        .lock()
+        .unwrap()
+        .last()
+        .expect("finish_sinks must emit final snapshot")
+        .clone();
+    let snap_after_finish = s.telemetry_snapshot();
+    for (label, snap) in [
+        ("emitted final", &emitted_final),
+        ("immediate snapshot", &snap_after_finish),
+    ] {
+        assert_eq!(snap.sinks.len(), 1, "{label}");
+        assert_eq!(snap.sinks[0].health, SinkHealth::Finished, "{label}");
+        assert_eq!(snap.sinks[0].frames_consumed, 6, "{label}");
+        assert!(
+            snap.backpressure_stalls >= 1,
+            "{label}: expected genuine queue backpressure stalls, got {}",
+            snap.backpressure_stalls
+        );
+        assert!(
+            snap.backpressure_ms > 0.0,
+            "{label}: expected genuine queue backpressure_ms > 0, got {}",
+            snap.backpressure_ms
+        );
+        assert!(
+            snap.avg_sink_wait_ms > 0.0,
+            "{label}: expected rolling avg_sink_wait_ms > 0, got {}",
+            snap.avg_sink_wait_ms
+        );
+        assert!(
+            snap.deadline_miss_pct > 0.0,
+            "{label}: expected rolling deadline_miss_pct > 0, got {}",
+            snap.deadline_miss_pct
+        );
+        assert!(
+            snap.avg_encode_worker_ms >= 18.0,
+            "{label}: expected preserved ~25 ms avg_encode_worker_ms, got {}",
+            snap.avg_encode_worker_ms
+        );
+        assert_eq!(snap.health.status, SessionHealthStatus::Degraded, "{label}");
+        assert_eq!(snap.bottleneck, PipelineBottleneck::Sink, "{label}");
+    }
+    let expected_stalls = snap_after_finish.backpressure_stalls;
+    let expected_bp_ms = snap_after_finish.backpressure_ms;
+    let expected_frames = snap_after_finish.frames_processed;
+
+    // Sink-free present_preview_frame() calls must expire stale rolling backpressure
+    // and deadline misses while preserving all lifetime counters.
+    for i in 6..9i64 {
+        s.present_preview_frame(&frame, pose, &view, Some(i * 16_667))
+            .unwrap();
+    }
+    let snap_preview = s.telemetry_snapshot();
+    assert!(snap_preview.realtime_deadline);
+    assert_eq!(snap_preview.frames_processed, expected_frames);
+    assert_eq!(snap_preview.backpressure_stalls, expected_stalls);
+    assert_eq!(snap_preview.backpressure_ms, expected_bp_ms);
+    assert_eq!(snap_preview.sinks.len(), 1);
+    assert_eq!(snap_preview.sinks[0].health, SinkHealth::Finished);
+    assert_eq!(snap_preview.sinks[0].frames_consumed, 6);
+    assert_eq!(snap_preview.sinks[0].avg_consume_ms, 0.0);
+    assert!(!snap_preview.sinks[0].backpressure_recent);
+    assert_eq!(snap_preview.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_preview.deadline_miss_pct, 0.0);
+    assert_eq!(snap_preview.avg_encode_worker_ms, 0.0);
+    assert_eq!(snap_preview.health.status, SessionHealthStatus::Healthy);
+    assert_ne!(snap_preview.bottleneck, PipelineBottleneck::Sink);
+}
+
+#[test]
+fn direct_sink_reattachment_after_stalled_finish_expires_rolling_window_and_preserves_lifetimes() {
+    use crate::telemetry::{PipelineBottleneck, SinkHealth};
+
+    struct SleepSink {
+        name: &'static str,
+        sleep: Duration,
+    }
+    impl OutputSink for SleepSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            if !self.sleep.is_zero() {
+                std::thread::sleep(self.sleep);
+            }
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.telemetry_mut().set_realtime_deadline(true);
+    s.add_sink(
+        Box::new(SleepSink {
+            name: "stalled_rec1",
+            sleep: Duration::from_millis(25),
+        }),
+        SinkOptions::threaded(1),
+    )
+    .unwrap();
+
+    let frame = yuv_frame(&[80, 120], false);
+    for i in 0..4i64 {
+        s.render_frame(&frame, RenderPose::default(), Some(i * 16_667))
+            .unwrap();
+    }
+    s.finish_sinks().unwrap();
+
+    let snap_after_finish = s.telemetry_snapshot();
+    assert_eq!(
+        snap_after_finish.health.status,
+        SessionHealthStatus::Degraded
+    );
+    assert_eq!(snap_after_finish.bottleneck, PipelineBottleneck::Sink);
+    assert!(snap_after_finish.backpressure_stalls >= 1);
+    assert!(snap_after_finish.backpressure_ms > 0.0);
+    assert!(snap_after_finish.avg_sink_wait_ms > 0.0);
+    assert!(snap_after_finish.deadline_miss_pct > 0.0);
+    let expected_stalls = snap_after_finish.backpressure_stalls;
+    let expected_bp_ms = snap_after_finish.backpressure_ms;
+
+    // Directly attach a new fast recording sink at unchanged FPS and realtime deadline
+    // mode with NO intervening preview frame.
+    s.add_sink(
+        Box::new(SleepSink {
+            name: "fast_rec2",
+            sleep: Duration::from_millis(2),
+        }),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(4 * 16_667))
+        .unwrap();
+
+    // Wait briefly so fast_rec2's worker records its first frame's consume duration.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let snap_reattached = loop {
+        let snap = s.telemetry_snapshot();
+        if snap.sinks.len() == 1 && snap.sinks[0].frames_consumed == 1 {
+            break snap;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for fast_rec2");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+
+    assert_eq!(snap_reattached.frames_processed, 5);
+    assert_eq!(snap_reattached.sinks.len(), 1);
+    assert_eq!(snap_reattached.sinks[0].name, "fast_rec2");
+    assert_eq!(snap_reattached.sinks[0].health, SinkHealth::Healthy);
+    assert_eq!(snap_reattached.sinks[0].frames_consumed, 1);
+    assert!(
+        snap_reattached.sinks[0].avg_consume_ms >= 1.0
+            && snap_reattached.sinks[0].avg_consume_ms < 15.0,
+        "new sink's first frame metrics must be recorded cleanly, got {} ms",
+        snap_reattached.sinks[0].avg_consume_ms
+    );
+    assert_eq!(snap_reattached.avg_sink_wait_ms, 0.0);
+    assert_eq!(snap_reattached.deadline_miss_pct, 0.0);
+    assert_eq!(snap_reattached.health.status, SessionHealthStatus::Healthy);
+    assert_ne!(snap_reattached.bottleneck, PipelineBottleneck::Sink);
+    assert_eq!(snap_reattached.backpressure_stalls, expected_stalls);
+    assert!(
+        (snap_reattached.backpressure_ms - expected_bp_ms).abs() < 0.01,
+        "lifetime backpressure_ms must be preserved across reattachment: {} vs {}",
+        snap_reattached.backpressure_ms,
+        expected_bp_ms
+    );
+    s.finish_sinks().unwrap();
+}
+
+#[test]
+fn prior_sink_drops_and_abort_failures_stay_in_lifetime_fields_without_poisoning_reattached_health()
+{
+    struct DropOrFailSink {
+        name: &'static str,
+        drops: u64,
+        fail_on_finish: bool,
+    }
+    impl OutputSink for DropOrFailSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn dropped_frames(&self) -> u64 {
+            self.drops
+        }
+        fn consume(&mut self, _frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            if self.fail_on_finish {
+                Err(SinkError::Finish {
+                    reason: "simulated flush failure".into(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let frame = yuv_frame(&[80, 120], false);
+
+    // Case 1: previous optional (Detach) sink dropped 1 frame -> Degraded on finish,
+    // then reattached healthy recording is Healthy while lifetime sink_frames_dropped == 1
+    // and recording_unaffected stays true.
+    let mut s = stereo_session();
+    s.set_nominal_fps(60.0);
+    s.add_sink(
+        Box::new(DropOrFailSink {
+            name: "optional_dropper",
+            drops: 1,
+            fail_on_finish: false,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Detach,
+        },
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    s.finish_sinks().unwrap();
+    let snap1 = s.telemetry_snapshot();
+    assert_eq!(snap1.health.status, SessionHealthStatus::Degraded);
+    assert_eq!(snap1.health.sink_frames_dropped, 1);
+    assert!(snap1.health.recording_unaffected);
+
+    s.add_sink(
+        Box::new(DropOrFailSink {
+            name: "healthy_rec",
+            drops: 0,
+            fail_on_finish: false,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        },
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    let snap2 = s.telemetry_snapshot();
+    assert_eq!(snap2.health.status, SessionHealthStatus::Healthy);
+    assert_eq!(snap2.health.sink_frames_dropped, 1);
+    assert!(snap2.health.recording_unaffected);
+    s.finish_sinks().unwrap();
+
+    // Case 2: previous critical (Abort) sink failed on finish -> Failed immediately,
+    // then reattached healthy recording reports Healthy current status while lifetime
+    // recording_unaffected stays false.
+    let mut s2 = stereo_session();
+    s2.set_nominal_fps(60.0);
+    s2.add_sink(
+        Box::new(DropOrFailSink {
+            name: "failing_abort_rec",
+            drops: 0,
+            fail_on_finish: true,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        },
+    )
+    .unwrap();
+    s2.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+    assert!(s2.finish_sinks().is_err());
+    let fail_snap = s2.telemetry_snapshot();
+    assert_eq!(fail_snap.health.status, SessionHealthStatus::Failed);
+    assert!(!fail_snap.health.recording_unaffected);
+
+    s2.add_sink(
+        Box::new(DropOrFailSink {
+            name: "recovered_rec",
+            drops: 0,
+            fail_on_finish: false,
+        }),
+        SinkOptions {
+            delivery: SinkDelivery::Inline,
+            on_error: SinkErrorPolicy::Abort,
+        },
+    )
+    .unwrap();
+    s2.render_frame(&frame, RenderPose::default(), Some(16_667))
+        .unwrap();
+    let rec_snap = s2.telemetry_snapshot();
+    assert_eq!(rec_snap.health.status, SessionHealthStatus::Healthy);
+    assert!(!rec_snap.health.recording_unaffected);
+    s2.finish_sinks().unwrap();
+}
+
+#[test]
+fn prepared_coverage_install_rejects_stale_geometry_and_aspect() {
+    let mut s = stereo_session();
+    assert!(!s.is_coverage_ready());
+
+    let mut rolled = s.calibration().clone();
+    rolled.framing.roll = 0.12;
+    let stale_geom = super::PreparedCoverage::build(&rolled, &vp(W, H));
+    assert!(!s.install_coverage(stale_geom));
+    assert!(!s.is_coverage_ready());
+
+    // Wrong aspect ratio is rejected.
+    let stale_aspect = super::PreparedCoverage::build(s.calibration(), &vp(W, W));
+    assert!(!s.install_coverage(stale_aspect));
+    assert!(!s.is_coverage_ready());
+
+    // Matching geometry and equivalent aspect (2x scaled) installs cleanly.
+    let mut blend_only = s.calibration().clone();
+    blend_only
+        .projection
+        .camera_rig_mut()
+        .unwrap()
+        .blend_width_rad = 0.15;
+    let matching = super::PreparedCoverage::build(&blend_only, &vp(W * 2, H * 2));
+    assert!(s.install_coverage(matching));
+    assert!(s.is_coverage_ready());
+    assert!(s.coverage_max_fov_degrees().is_some());
+
+    // Seam-only preview edits retain installed coverage.
+    s.update_calibration_preview(blend_only).unwrap();
+    assert!(s.is_coverage_ready());
+
+    // Geometry preview edits invalidate coverage; degenerate coverage installs its cached error.
+    let mut broken = s.calibration().clone();
+    for lens in &mut broken.lenses {
+        lens.cx = 1e9;
+    }
+    s.update_calibration_preview(broken.clone()).unwrap();
+    assert!(!s.is_coverage_ready());
+    let prepared_err = super::PreparedCoverage::build(&broken, &vp(W, H));
+    assert!(s.install_coverage(prepared_err));
+    assert!(!s.is_coverage_ready());
+    assert!(s.has_coverage_error());
+    assert!(s.coverage_max_fov_degrees().is_none());
+    s.set_constrained_look(true);
+    assert!(
+        s.constrain_render_pose(RenderPose::default(), RenderPose::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn lookahead_preflight_matches_runtime_accounting_for_overcapacity_host_frames() {
+    let lookahead = 3usize;
+    let sizes = [(W, H), (W, H)];
+    let exact_per_slot = crate::lookahead::image_bytes(&sizes, 1).unwrap();
+    let exact_budget = crate::lookahead::pool_slots(lookahead).unwrap() * exact_per_slot;
+
+    // Build valid YUV420P frames with 4x spare Vec capacity (simulating pooled/padded buffers).
+    let padded_yuv = || {
+        let mut frames = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let y_len = (W * H) as usize;
+            let uv_len = y_len / 4;
+            let mut y = Vec::with_capacity(y_len * 4);
+            y.resize(y_len, 128u8);
+            let mut u = Vec::with_capacity(uv_len * 4);
+            u.resize(uv_len, 128u8);
+            let mut v = Vec::with_capacity(uv_len * 4);
+            v.resize(uv_len, 128u8);
+            assert!(y.capacity() > y.len());
+            frames.push(Arc::new(Yuv420pData {
+                y,
+                u,
+                v,
+                size: (W, H),
+            }));
+        }
+        FrameSet::Yuv420p(frames)
+    };
+
+    let frames: Vec<SourceFrame> = (0..6)
+        .map(|i| sf(padded_yuv(), Some(i * 33_333), None))
+        .collect();
+    let mut src = TestSource::from_frames(frames);
+    let mut s = stereo_session();
+
+    // 1 byte below exact budget must fail upfront in prepare_lookahead before sinks open.
+    s.set_lookahead(lookahead, exact_budget - 1);
+    assert!(matches!(
+        s.prepare_lookahead(&src),
+        Err(SessionError::Config(_))
+    ));
+
+    // Exact budget must pass BOTH prepare_lookahead and Session::run even with padded Vec capacities.
+    s.set_lookahead(lookahead, exact_budget);
+    s.prepare_lookahead(&src).unwrap();
+    let res = s
+        .run(&mut src, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(res.frames_processed, 6);
+}
+
+struct DelayedFinishSink(Duration);
+impl OutputSink for DelayedFinishSink {
+    fn name(&self) -> &str {
+        "delayed_finish"
+    }
+    fn wants(&self) -> SinkInput {
+        SinkInput::CpuBytes(PixelFormat::Nv12)
+    }
+    fn consume(&mut self, _: OutputFrame<'_>) -> Result<(), SinkError> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), SinkError> {
+        std::thread::sleep(self.0);
+        Ok(())
+    }
+}
+
+fn run_stereo_n(s: &mut Session, frames: usize, max_frames: u64) -> u64 {
+    s.run(
+        &mut TestSource::stereo(frames),
+        max_frames,
+        &AtomicBool::new(false),
+        None,
+    )
+    .unwrap()
+    .frames_processed
+}
+
+#[test]
+fn export_report_counts_clocks_reattached_sinks_and_native_sync() {
+    let run_la = |src_n, max_n| {
+        let mut s = stereo_session();
+        s.set_detector(Box::new(TestDetector::new(DetCalls::default())));
+        s.set_detection_interval(2);
+        s.set_lookahead(4, usize::MAX);
+        let _ = attach_sink(&mut s, "count", SinkOptions::threaded(2));
+        assert_eq!(
+            run_stereo_n(&mut s, src_n, max_n),
+            src_n.min(max_n as usize) as u64
+        );
+        s.finish().unwrap();
+        s
+    };
+
+    // 1. Lookahead discard on frame limit + subsequent manual render + full EOF drain.
+    let mut s = run_la(12, 5);
+    let r = s.export_report();
+    assert!(r.frames_acquired == 9 && r.frames_rendered == 5 && r.frames_discarded_lookahead == 4);
+    assert!(r.frames_submitted == 5 && r.frames_consumed == 5 && r.detection_invocations == 3);
+    assert_eq!(r.stages.detection_per_invocation.samples, 3);
+    let frame = yuv_frame(&[90, 110], false);
+    s.render_frame(&frame, rp(0.0, 0.0, 60.0), Some(5 * 33_333))
+        .unwrap();
+    let r = s.export_report();
+    assert!(r.frames_acquired == 10 && r.frames_rendered == 6 && r.frames_discarded_lookahead == 4);
+
+    let eof = run_la(10, u64::MAX).export_report();
+    assert!(
+        eof.frames_acquired == 10
+            && eof.frames_rendered == 10
+            && eof.frames_discarded_lookahead == 0
+    );
+    assert!(eof.detection_invocations == 5 && eof.stages.stitch.mean_ms > 0.0);
+    assert!(eof.stages.total.mean_ms >= eof.stages.stitch.mean_ms);
+
+    // 2. Deduplicated capture timestamps do not inflate detection_invocations.
+    let calls = DetCalls::default();
+    let mut d = stereo_session();
+    d.set_detector(Box::new(TestDetector::new(calls.clone())));
+    d.set_detection_interval(1);
+    let caps = [
+        (0, 1_000, 1_000),
+        (33_333, 1_000, 34_333),
+        (66_666, 67_666, 67_666),
+        (99_999, 67_666, 100_999),
+    ];
+    let f = caps.map(|(p, c, a)| {
+        sf(
+            yuv_frame(&[80, 120], false),
+            Some(p),
+            Some(ct(vec![c, c], a, None)),
+        )
+    });
+    run_all(&mut d, f.into()).unwrap();
+    d.finish().unwrap();
+    let dr = d.export_report();
+    assert!(
+        calls.lock().unwrap().len() == 4
+            && dr.frames_rendered == 4
+            && dr.detection_invocations == 2
+    );
+
+    // 3. Delayed sink finalization is captured in finalize_ms outside run_ms.
+    let mut fin = stereo_session();
+    fin.add_sink(
+        Box::new(DelayedFinishSink(Duration::from_millis(45))),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    run_stereo_n(&mut fin, 4, u64::MAX);
+    let pre = fin.export_report();
+    assert_eq!(pre.finalize_ms, 0.0);
+    fin.finish().unwrap();
+    let post = fin.export_report();
+    assert!(post.finalize_ms >= 35.0 && (post.run_ms - pre.run_ms).abs() < 0.01);
+    assert!(post.frames_rendered == 4 && post.frames_consumed == 4);
+
+    // 4. native_sync remains separate from readback in finish_step_render.
+    let mut ns = stereo_session();
+    let mut prog = None;
+    let ft = crate::telemetry::FrameTiming {
+        native_sync: Duration::from_millis(7),
+        ..Default::default()
+    };
+    ns.finish_step_render(
+        Some(&frame),
+        Some(0),
+        1.0 / 30.0,
+        ft,
+        Instant::now(),
+        Instant::now(),
+        &mut prog,
+        #[cfg(feature = "gpu")]
+        None,
+    )
+    .unwrap();
+    let nr = ns.export_report();
+    assert!((nr.stages.native_sync.mean_ms - 7.0).abs() < 0.01 && nr.stages.readback.mean_ms < 7.0);
+
+    // 5. Reattached sinks accumulate counts, freeze manual run_ms, and reused run() accumulates run_ms.
+    let mut man = stereo_session();
+    man.set_nominal_fps(30.0);
+    let inline = SinkOptions {
+        delivery: SinkDelivery::Inline,
+        on_error: SinkErrorPolicy::Abort,
+    };
+    let _ = attach_sink(&mut man, "rec1", inline);
+    for i in 0..4i64 {
+        man.render_frame(&frame, RenderPose::default(), Some(i * 33_333))
+            .unwrap();
+    }
+    man.finish_sinks().unwrap();
+    let at_fin = man.export_report();
+    assert!(at_fin.first_output_ms.is_some_and(|ms| ms > 0.0) && at_fin.run_ms > 0.0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!((man.export_report().run_ms - at_fin.run_ms).abs() < 0.001);
+    let _ = attach_sink(&mut man, "rec2", inline);
+    man.render_frame(&frame, RenderPose::default(), Some(4 * 33_333))
+        .unwrap();
+    man.finish_sinks().unwrap();
+    let mr = man.export_report();
+    assert!(
+        mr.frames_rendered == 5
+            && mr.frames_submitted == 5
+            && mr.frames_consumed == 5
+            && mr.sinks.len() == 2
+    );
+
+    let mut reused = stereo_session();
+    let slow = |s: &mut Session| {
+        s.run(
+            &mut TestSource::stereo(2),
+            u64::MAX,
+            &AtomicBool::new(false),
+            Some(Box::new(|_| std::thread::sleep(Duration::from_millis(10)))),
+        )
+        .unwrap();
+    };
+    slow(&mut reused);
+    let r1 = reused.export_report().run_ms;
+    assert!(r1 >= 15.0);
+    slow(&mut reused);
+    assert!(reused.export_report().run_ms >= r1 + 15.0);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_delivery_drain_finalize_ms_and_single_frame_first_output() {
+    let Some(gpu) = gpu_or_skip() else {
+        return;
+    };
+    let new_gpu = || {
+        gpu_session(
+            &gpu,
+            crate::render::renderer::InputFormat::Yuv420p,
+            crate::gpu::OutputFormat::Rgba8Unorm,
+        )
+    };
+    let mut s = new_gpu();
+    s.add_sink(
+        Box::new(DelayedFinishSink(Duration::from_millis(40))),
+        SinkOptions::threaded(2),
+    )
+    .unwrap();
+    run_stereo_n(&mut s, 5, u64::MAX);
+    let pre = s.export_report();
+    assert!(pre.frames_submitted < 5);
+    s.finish().unwrap();
+    let post = s.export_report();
+    assert!(post.frames_rendered == 5 && post.frames_submitted == 5 && post.frames_consumed == 5);
+    assert!(post.finalize_ms >= 30.0 && (post.run_ms - pre.run_ms).abs() < 0.01);
+
+    let mut one = new_gpu();
+    let _ = attach_sink(&mut one, "single_gpu", SinkOptions::threaded(2));
+    run_stereo_n(&mut one, 1, u64::MAX);
+    let pre1 = one.export_report();
+    assert!(
+        pre1.frames_rendered == 1 && pre1.frames_submitted == 0 && pre1.first_output_ms.is_none()
+    );
+    one.finish().unwrap();
+    let post1 = one.export_report();
+    assert!(
+        post1.frames_rendered == 1 && post1.frames_submitted == 1 && post1.frames_consumed == 1
+    );
+    assert!(post1.first_output_ms.is_some());
+}
+
+#[test]
+fn run_loop_subtracts_source_replay_from_source_wait_and_propagates_upstream_stats() {
+    struct ReplayAndUpstreamSource {
+        remaining: usize,
+        last_replay: Duration,
+        upstream: crate::telemetry::UpstreamDecodeStats,
+        emit_upstream: bool,
+    }
+    impl FrameSource for ReplayAndUpstreamSource {
+        fn info(&self) -> SourceInfo {
+            SourceInfo {
+                layout: StreamLayout::separate(vec![(W, H), (W, H)]),
+                fps: 30.0,
+                fps_rational: Some((30, 1)),
+                total_frames: Some(self.remaining as u64),
+            }
+        }
+        fn next_frame(&mut self) -> Result<Option<SourceFrame>, SourceError> {
+            if self.remaining == 0 {
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            std::thread::sleep(Duration::from_millis(8));
+            self.last_replay = Duration::from_millis(6);
+            self.upstream.frames_decoded += 2;
+            self.upstream.decode_ms += 3.0;
+            self.upstream.convert_ms += 0.5;
+            Ok(Some(SourceFrame::untimed(yuv_frame(&[100, 140], false))))
+        }
+        fn take_last_replay_duration(&mut self) -> Duration {
+            std::mem::take(&mut self.last_replay)
+        }
+        fn upstream_stats(&self) -> Option<crate::telemetry::UpstreamDecodeStats> {
+            self.emit_upstream.then_some(self.upstream)
+        }
+    }
+
+    let mut source = ReplayAndUpstreamSource {
+        remaining: 3,
+        last_replay: Duration::ZERO,
+        upstream: crate::telemetry::UpstreamDecodeStats::default(),
+        emit_upstream: true,
+    };
+    let mut s = stereo_session();
+    s.run(&mut source, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    let rep = s.export_report();
+    assert_eq!(rep.frames_rendered, 3);
+    assert_eq!(rep.stages.replay.samples, 3);
+    assert!(
+        (rep.stages.replay.mean_ms - 6.0).abs() < 0.05,
+        "expected ~6ms replay, got {}",
+        rep.stages.replay.mean_ms
+    );
+    assert!(
+        rep.stages.source_wait.mean_ms < rep.stages.replay.mean_ms,
+        "replay should be subtracted from source_wait (src={} ms, replay={} ms)",
+        rep.stages.source_wait.mean_ms,
+        rep.stages.replay.mean_ms
+    );
+    assert_eq!(
+        rep.upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 6,
+            decode_ms: 9.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 1.5,
+        })
+    );
+
+    // Reusing the same cumulative source accumulates only the per-run delta (no double-counting).
+    source.remaining = 2;
+    s.run(&mut source, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(
+        s.export_report().upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 10,
+            decode_ms: 15.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 2.5,
+        })
+    );
+
+    // Running a second separate source accumulates onto prior session totals.
+    let mut second = ReplayAndUpstreamSource {
+        remaining: 3,
+        last_replay: Duration::ZERO,
+        upstream: crate::telemetry::UpstreamDecodeStats::default(),
+        emit_upstream: true,
+    };
+    s.run(&mut second, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(
+        s.export_report().upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 16,
+            decode_ms: 24.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 4.0,
+        })
+    );
+
+    // A subsequent source without upstream stats preserves previously accumulated totals.
+    let mut plain = ReplayAndUpstreamSource {
+        remaining: 1,
+        last_replay: Duration::ZERO,
+        upstream: crate::telemetry::UpstreamDecodeStats::default(),
+        emit_upstream: false,
+    };
+    s.run(&mut plain, u64::MAX, &AtomicBool::new(false), None)
+        .unwrap();
+    assert_eq!(
+        s.export_report().upstream,
+        Some(crate::telemetry::UpstreamDecodeStats {
+            frames_decoded: 16,
+            decode_ms: 24.0,
+            hw_transfer_ms: 0.0,
+            convert_ms: 4.0,
+        })
+    );
+}
+
+#[test]
+fn detector_error_throttles_track_cameras_independently_and_reset_on_recovery() {
+    use crate::detect::detector::{ChromaPlanes, YuvView};
+    use crate::log_throttle::{LogThrottle, ThrottleEmission};
+
+    struct ScriptedDetector {
+        next_err: Arc<Mutex<[Option<&'static str>; 2]>>,
+    }
+
+    impl Detector for ScriptedDetector {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn detect(
+            &mut self,
+            camera: CameraIndex,
+            _frame: &DetectorFrame<'_>,
+        ) -> Result<Vec<Detection>, DetectorError> {
+            match self.next_err.lock().unwrap()[camera] {
+                Some(msg) => Err(DetectorError::InferenceFailed(msg.into())),
+                None => Ok(Vec::new()),
+            }
+        }
+    }
+
+    let mut s = stereo_session();
+    let next_err = Arc::new(Mutex::new([Some("oom"), None]));
+    s.set_detector(Box::new(ScriptedDetector {
+        next_err: next_err.clone(),
+    }));
+
+    let img = nv12_img((W, H), 16);
+    let make_view = || {
+        DetectorFrame::Yuv(YuvView {
+            y: &img.y,
+            chroma: ChromaPlanes::Nv12 { uv: &img.uv },
+            width: W,
+            height: H,
+        })
+    };
+
+    // Camera 0 fails 3 times while camera 1 succeeds each frame.
+    for tick in 1_i64..=3 {
+        let frames = [(0, make_view()), (1, make_view())];
+        s.run_detection_frames(&frames, &[tick * 10, tick * 10])
+            .unwrap();
+    }
+    assert_eq!(s.detector_error_throttles.len(), 2);
+    assert_eq!(s.detector_error_throttles[1], LogThrottle::new());
+
+    // 4th identical failure on camera 0 would emit occurrence=4, suppressed=1.
+    let mut probe_cam0 = s.detector_error_throttles[0];
+    assert_eq!(
+        probe_cam0.record_args(format_args!(
+            "scripted: {}",
+            DetectorError::InferenceFailed("oom".into())
+        )),
+        Some(ThrottleEmission {
+            occurrence: 4,
+            suppressed: 1,
+        })
+    );
+
+    // Camera 0 succeeds -> its throttle resets.
+    next_err.lock().unwrap()[0] = None;
+    let frames = [(0, make_view()), (1, make_view())];
+    s.run_detection_frames(&frames, &[40, 40]).unwrap();
+    assert_eq!(s.detector_error_throttles[0], LogThrottle::new());
+
+    // Failing again starts fresh at occurrence 1 (so a second identical failure emits occurrence 2).
+    next_err.lock().unwrap()[0] = Some("oom");
+    let frames = [(0, make_view()), (1, make_view())];
+    s.run_detection_frames(&frames, &[50, 50]).unwrap();
+    let mut after_reentry = s.detector_error_throttles[0];
+    assert_eq!(
+        after_reentry.record_args(format_args!(
+            "scripted: {}",
+            DetectorError::InferenceFailed("oom".into())
+        )),
+        Some(ThrottleEmission {
+            occurrence: 2,
+            suppressed: 0,
+        })
+    );
+
+    // Message change resets immediately to occurrence 1 for the new message.
+    next_err.lock().unwrap()[0] = Some("timeout");
+    let frames = [(0, make_view()), (1, make_view())];
+    s.run_detection_frames(&frames, &[60, 60]).unwrap();
+    let mut after_change = s.detector_error_throttles[0];
+    assert_eq!(
+        after_change.record_args(format_args!(
+            "scripted: {}",
+            DetectorError::InferenceFailed("timeout".into())
+        )),
+        Some(ThrottleEmission {
+            occurrence: 2,
+            suppressed: 0,
+        })
+    );
+}
+
+#[test]
+fn cpu_session_negotiates_planar_yuv420p_and_falls_back_to_nv12_for_mixed_sinks() {
+    type CapturedFmt = Arc<Mutex<Vec<(PixelFormat, Vec<u8>)>>>;
+    struct CaptureSink {
+        name: &'static str,
+        prefer_yuv420p: bool,
+        frames: CapturedFmt,
+    }
+    impl OutputSink for CaptureSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn wants(&self) -> SinkInput {
+            SinkInput::CpuBytes(PixelFormat::Nv12)
+        }
+        fn prefers_yuv420p(&self) -> bool {
+            self.prefer_yuv420p
+        }
+        fn consume(&mut self, frame: OutputFrame<'_>) -> Result<(), SinkError> {
+            self.frames
+                .lock()
+                .unwrap()
+                .push((frame.format, frame.data.to_vec()));
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let mut s = stereo_session();
+    let planar_out = Arc::new(Mutex::new(Vec::new()));
+    let nv12_out = Arc::new(Mutex::new(Vec::new()));
+    let mut y = vec![0u8; (W * H) as usize];
+    for (i, b) in y.iter_mut().enumerate() {
+        *b = 32 + ((i * 13) % 180) as u8;
+    }
+    let u = vec![96u8; ((W / 2) * (H / 2)) as usize];
+    let v = vec![164u8; ((W / 2) * (H / 2)) as usize];
+    let img = Arc::new(Yuv420pData {
+        size: (W, H),
+        y,
+        u,
+        v,
+    });
+    let frame = FrameSet::Yuv420p(vec![img.clone(), img]);
+
+    // 1. Only a planar-preferring sink attached -> receives PixelFormat::Yuv420p.
+    s.add_sink(
+        Box::new(CaptureSink {
+            name: "planar",
+            prefer_yuv420p: true,
+            frames: planar_out.clone(),
+        }),
+        SinkOptions::threaded(4),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(0))
+        .unwrap();
+
+    // 2. Attach an Nv12-only sink alongside -> both receive PixelFormat::Nv12.
+    s.add_sink(
+        Box::new(CaptureSink {
+            name: "nv12",
+            prefer_yuv420p: false,
+            frames: nv12_out.clone(),
+        }),
+        SinkOptions::threaded(4),
+    )
+    .unwrap();
+    s.render_frame(&frame, RenderPose::default(), Some(33_333))
+        .unwrap();
+    s.finish_sinks().unwrap();
+
+    let p_frames = planar_out.lock().unwrap();
+    let n_frames = nv12_out.lock().unwrap();
+    assert_eq!(p_frames.len(), 2);
+    assert_eq!(n_frames.len(), 1);
+    assert_eq!(p_frames[0].0, PixelFormat::Yuv420p);
+    assert_eq!(p_frames[1].0, PixelFormat::Nv12);
+    assert_eq!(n_frames[0].0, PixelFormat::Nv12);
+
+    // Verify planar Y/U/V bytes match NV12 Y and interleaved UV byte-for-byte.
+    let y_len = (W * H) as usize;
+    let uv_len = y_len / 4;
+    let planar_bytes = &p_frames[0].1;
+    let nv12_bytes = &p_frames[1].1;
+    assert_eq!(&planar_bytes[..y_len], &nv12_bytes[..y_len]);
+    let u_plane = &planar_bytes[y_len..y_len + uv_len];
+    let v_plane = &planar_bytes[y_len + uv_len..];
+    for i in 0..uv_len {
+        assert_eq!(u_plane[i], nv12_bytes[y_len + i * 2]);
+        assert_eq!(v_plane[i], nv12_bytes[y_len + i * 2 + 1]);
+    }
+}

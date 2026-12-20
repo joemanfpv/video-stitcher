@@ -61,6 +61,8 @@ use reco_core::profile_scope;
 pub(crate) mod akaze;
 pub mod audio_sync;
 pub mod defaults;
+#[cfg(feature = "direct")]
+pub mod direct;
 pub mod error;
 pub mod features;
 pub mod filter;
@@ -485,6 +487,7 @@ pub fn calibrate_with(
         field_roi: None,             // set manually or by a future field detection pipeline
         lens_correction_amount: 1.0, // full correction; user-tunable in the GUI
         blend_width: 0.05,           // renderer default; user-tunable in the GUI
+        rig: None,
     };
 
     Ok(CalibrationResult {

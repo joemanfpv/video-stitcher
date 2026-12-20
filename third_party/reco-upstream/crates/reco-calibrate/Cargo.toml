@@ -1,0 +1,32 @@
+# Vendored from reco-project/video-stitcher @ 1fc58cebf416550f65194852c4e086bec44f2e7a.
+# Only this manifest is changed (package name, workspace-free fields, no I/O).
+[package]
+publish = false
+name = "upstream-reco-calibrate"
+version = "0.5.4"
+edition = "2024"
+rust-version = "1.92"
+license = "AGPL-3.0-only"
+repository = "https://github.com/reco-project/video-stitcher"
+description = "Stereo camera calibration from pixel overlap"
+
+[dependencies]
+reco-core = { package = "upstream-reco-core", path = "../reco-core", default-features = false }
+basin = { version = "=1.15.1", default-features = false }
+image = { version = "0.25", default-features = false }
+log = "0.4"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+rayon = "1.12"
+ciborium = "0.2"
+flate2 = "1"
+realfft = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+
+[features]
+profiling = ["reco-core/profiling"]
+
+# `io` is not built here, so its cfg checks are expected to be unknown.
+[lints.rust]
+unexpected_cfgs = "allow"

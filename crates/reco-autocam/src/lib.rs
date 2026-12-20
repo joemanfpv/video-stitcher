@@ -640,10 +640,7 @@ fn with_crop_tracking(
 
         let calibration = target.pipeline().calibration().clone();
         let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
-        let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
-            &calibration.layout,
-            aspect,
-        );
+        let scene = reco_core::render::scene::SceneGeometry::from_calibration(&calibration, aspect);
         let mapper: crop_tracker::CameraMapper = Box::new(move |camera, x, y| {
             use reco_core::detect::detector::CameraId;
             let pos =
@@ -790,10 +787,7 @@ fn panorama_map(
 ) -> impl Fn(CameraId, f32, f32) -> Option<(f32, f32)> + use<> {
     let calibration = calibration.clone();
     let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
-    let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
-        &calibration.layout,
-        aspect,
-    );
+    let scene = reco_core::render::scene::SceneGeometry::from_calibration(&calibration, aspect);
     move |camera, x, y| {
         reco_core::projection::camera_to_panorama(camera, x, y, &calibration, &scene)
             .map(|p| (p.yaw, p.pitch))

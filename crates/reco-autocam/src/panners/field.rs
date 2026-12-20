@@ -1690,7 +1690,7 @@ mod tests {
         use reco_core::projection::CoverageBoundary;
         use reco_core::render::scene::SceneGeometry;
         let cal = cal();
-        let scene = SceneGeometry::from_layout_with_aspect(&cal.layout, 16.0 / 9.0);
+        let scene = SceneGeometry::from_calibration(&cal, 16.0 / 9.0);
         let coverage = CoverageBoundary::from_calibration(&cal, &scene);
         let (_, yaw_max) = coverage.yaw_range();
         let mut p = FieldPanner::with_config(30.0, FieldPannerConfig::ball_led());
@@ -2035,6 +2035,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 

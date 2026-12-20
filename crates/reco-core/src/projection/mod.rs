@@ -245,7 +245,7 @@ const CONVERGENCE_EPS: f64 = 1e-10;
 ///
 /// # fn example(cal: &MatchCalibration) {
 /// let aspect = cal.left.width as f32 / cal.left.height as f32;
-/// let scene = SceneGeometry::from_layout_with_aspect(&cal.layout, aspect);
+/// let scene = SceneGeometry::from_calibration(&cal, aspect);
 /// if let Some(pos) = camera_to_panorama(CameraId::Left, 0.5, 0.5, cal, &scene) {
 ///     println!("Center of left camera maps to yaw={:.3}, pitch={:.3}", pos.yaw, pos.pitch);
 /// }
@@ -732,7 +732,7 @@ mod tests {
 
     fn test_scene(cal: &MatchCalibration) -> SceneGeometry {
         let aspect = cal.left.width as f32 / cal.left.height as f32;
-        SceneGeometry::from_layout_with_aspect(&cal.layout, aspect)
+        SceneGeometry::from_calibration(cal, aspect)
     }
 
     fn test_calibration() -> MatchCalibration {
@@ -770,6 +770,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 

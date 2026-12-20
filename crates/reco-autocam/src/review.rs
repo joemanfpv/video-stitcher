@@ -592,6 +592,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 

@@ -8,6 +8,10 @@ use thiserror::Error;
 /// boundary).
 #[derive(Debug, Clone, Error)]
 pub enum CalibrateError {
+    /// The direct (pixel-overlap) calibrator found no usable alignment.
+    #[error("direct calibration failed: {0}")]
+    Direct(String),
+
     /// No keypoints were detected in a frame.
     #[error("no keypoints detected in {camera} frame {frame_idx}")]
     NoKeypoints {

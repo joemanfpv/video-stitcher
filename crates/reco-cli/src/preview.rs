@@ -131,8 +131,7 @@ pub fn run_preview(
     // The actual CoverageBoundary is computed inside StitchRenderer::new().
     let max_fov = {
         let aspect = info.width as f32 / info.height as f32;
-        let scene =
-            reco_core::render::scene::SceneGeometry::from_layout_with_aspect(&cal.layout, aspect);
+        let scene = reco_core::render::scene::SceneGeometry::from_calibration(&cal, aspect);
         let coverage = reco_core::projection::CoverageBoundary::from_calibration(&cal, &scene);
         coverage.max_fov_degrees().min(FOV_MAX)
     };

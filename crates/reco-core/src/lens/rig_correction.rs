@@ -157,10 +157,7 @@ impl RigLevel {
     /// pipeline builds them.
     pub fn from_calibration(calibration: &crate::calibration::MatchCalibration) -> Self {
         let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
-        let scene = crate::render::scene::SceneGeometry::from_layout_with_aspect(
-            &calibration.layout,
-            aspect,
-        );
+        let scene = crate::render::scene::SceneGeometry::from_calibration(calibration, aspect);
         Self::new(
             &scene.camera_position,
             calibration.rig_tilt as f32,

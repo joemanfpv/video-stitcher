@@ -15,7 +15,7 @@ members = [
 # libfuzzer-sys requires nightly-specific compiler flags that would
 # otherwise constrain the rest of the workspace. Run targets via
 # `cargo +nightly fuzz run <target>` from the fuzz/ directory.
-exclude = ["fuzz"]
+exclude = ["fuzz", "third_party"]
 
 [workspace.package]
 edition = "2024"

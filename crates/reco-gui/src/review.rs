@@ -70,7 +70,7 @@ impl PanoMap {
     pub fn new(calibration: &MatchCalibration) -> Self {
         let aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
         Self {
-            scene: SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect),
+            scene: SceneGeometry::from_calibration(calibration, aspect),
             calibration: calibration.clone(),
         }
     }

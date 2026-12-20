@@ -238,12 +238,10 @@ impl Seam {
             key.extend(c.d.map(f64::to_bits));
         }
         let extra = [scene.plane_aspect, rig_tilt, rig_roll, blend_width];
-        let f32s = scene
-            .left_position
+        let (left, right) = (scene.model_matrix_left(), scene.model_matrix_right());
+        let f32s = left
             .iter()
-            .chain(&scene.left_rotation)
-            .chain(&scene.right_position)
-            .chain(&scene.right_rotation)
+            .chain(right.iter())
             .chain(&scene.camera_position)
             .chain(&extra);
         key.extend(f32s.map(|v| v.to_bits() as u64));
@@ -416,11 +414,12 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 
     fn seam_for(cal: &MatchCalibration) -> (Seam, SceneGeometry) {
-        let scene = SceneGeometry::from_layout_with_aspect(&cal.layout, 3840.0 / 2160.0);
+        let scene = SceneGeometry::from_calibration(cal, 3840.0 / 2160.0);
         let seam = Seam::compute(
             cal,
             &scene,
@@ -603,7 +602,7 @@ mod tests {
         // Pull the planes apart until the images no longer meet.
         cal.layout.intersect = 0.0;
         cal.layout.camera_axis_offset = 0.02;
-        let scene = SceneGeometry::from_layout_with_aspect(&cal.layout, 3840.0 / 2160.0);
+        let scene = SceneGeometry::from_calibration(&cal, 3840.0 / 2160.0);
         if let Some(seam) = Seam::compute(&cal, &scene, 0.0, 0.0, 0.05) {
             let (lo, hi) = band(&seam, &cal, &scene, 0.0);
             assert!(hi > lo, "a seam was placed without an overlap");

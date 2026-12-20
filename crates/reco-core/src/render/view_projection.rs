@@ -59,7 +59,7 @@ impl ViewProjector {
             .map_err(|e| ViewProjectorError::VerticalScale(e.to_string()))?;
         let cam_aspect = calibration.left.width as f32 / calibration.left.height.max(1) as f32;
         Ok(Self {
-            scene: SceneGeometry::from_layout_with_aspect(&calibration.layout, cam_aspect),
+            scene: SceneGeometry::from_calibration(calibration, cam_aspect),
             rig_tilt: calibration.rig_tilt as f32,
             rig_roll: calibration.rig_roll as f32,
             aspect,
@@ -158,6 +158,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 

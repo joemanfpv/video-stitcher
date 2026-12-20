@@ -1,0 +1,35 @@
+# Vendored from reco-project/video-stitcher @ 1fc58cebf416550f65194852c4e086bec44f2e7a.
+# Only this manifest is changed (package name, workspace-free fields, no I/O).
+[package]
+publish = false
+name = "upstream-reco-core"
+version = "0.5.4"
+edition = "2024"
+rust-version = "1.92"
+description = "GPU-accelerated panoramic video stitching engine"
+license = "AGPL-3.0-only"
+repository = "https://github.com/reco-project/video-stitcher"
+readme = "README.md"
+
+[features]
+default = ["gpu"]
+# GPU executor, readback and lens tools. The engine, session,
+# CPU rendering and source/detection/sink traits remain available without it.
+gpu = [
+    "reco-interop/gpu",
+    "dep:wgpu",
+    "dep:bytemuck",
+]
+profiling = ["tracing", "reco-interop/profiling"]
+
+[dependencies]
+reco-interop = { package = "upstream-reco-interop", path = "../reco-interop", default-features = false }
+wgpu = { version = "28", features = ["vulkan-portability"], optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+log = "0.4"
+tracing = { version = "0.1", optional = true }
+

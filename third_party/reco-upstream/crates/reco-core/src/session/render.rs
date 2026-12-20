@@ -1,0 +1,737 @@
+//! Frame submission, packed sink delivery, preview presentation, and GPU stacked replay.
+
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "gpu")]
+use super::sinks::SubmitTiming;
+use super::{Session, SessionError};
+use crate::geometry::RenderPose;
+#[cfg(feature = "gpu")]
+use crate::gpu::yuv_stack_packer::{
+    OutputTileSize, SourceFormat, StackGridLayout, StackedPackSource, YuvStackPacker,
+};
+#[cfg(feature = "gpu")]
+use crate::render::color::effective_delivery_matrix;
+use crate::render::planes::{Nv12Planes, P010Planes, Yuv420pPlanes};
+#[cfg(feature = "gpu")]
+use crate::render::renderer::InputFormat;
+use crate::source::FrameSet;
+use crate::stitch::Executor;
+use crate::telemetry::FrameTiming;
+
+impl Session {
+    /// Submit a CPU-resident frame set, run scheduled detection and pose resolution,
+    /// stitch, and return tightly packed RGBA bytes (`output_width * output_height * 4`).
+    pub fn submit_frame(
+        &mut self,
+        frames: &FrameSet,
+        frame_seconds: f32,
+    ) -> Result<&[u8], SessionError> {
+        if !frames.is_host() {
+            return Err(SessionError::Config(
+                "submit_frame requires CPU-resident YUV420P or NV12 frames".into(),
+            ));
+        }
+        frames
+            .validate_host_images(self.source_sizes())
+            .map_err(SessionError::Config)?;
+        self.anchor_session_start();
+        if self.detection_due(self.frame_count) {
+            self.run_cpu_detection(frames, &[])?;
+        }
+        let requested = self.request_current_pose();
+        let pose = self.advance_pose_for_current_frame(requested, frame_seconds)?;
+        self.submit_frame_at_pose(frames, pose)
+    }
+
+    pub(crate) fn submit_frame_at_pose(
+        &mut self,
+        frames: &FrameSet,
+        pose: RenderPose,
+    ) -> Result<&[u8], SessionError> {
+        frames
+            .validate_host_images(self.source_sizes())
+            .map_err(SessionError::Config)?;
+        self.anchor_session_start();
+        let rgba = match &mut self.executor {
+            Executor::Cpu(_) => self.stitch_cpu_rgba(frames, pose)?,
+            #[cfg(feature = "gpu")]
+            Executor::Gpu(_) => {
+                if !frames.is_host() {
+                    return Err(SessionError::Config(
+                        "submit_frame requires CPU-resident YUV420P or NV12 frames".into(),
+                    ));
+                }
+                let cmd = self.gpu_exec().render_frame_set(frames, pose)?;
+                self.pack_replay_from_pipeline();
+                let gpu = self.gpu_exec_ref();
+                let rgba =
+                    crate::gpu::readback_rgba_sync(&gpu.gpu, gpu.render_target(), Some(cmd))?;
+                gpu.flush_stitch_timestamps();
+                rgba
+            }
+        };
+        self.frame_count += 1;
+        self.expire_finished_sinks();
+        self.rgba_frame = rgba;
+        Ok(&self.rgba_frame)
+    }
+
+    fn stitch_cpu_rgba(
+        &self,
+        frames: &FrameSet,
+        pose: RenderPose,
+    ) -> Result<Vec<u8>, SessionError> {
+        #[allow(clippy::infallible_destructuring_match)]
+        let cpu = match &self.executor {
+            Executor::Cpu(cpu) => cpu,
+            #[cfg(feature = "gpu")]
+            Executor::Gpu(_) => unreachable!("routed from CPU arm"),
+        };
+        match frames {
+            FrameSet::Yuv420p(cams) => {
+                let planes: Vec<Yuv420pPlanes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
+                Ok(cpu.stitch_yuv(&planes, pose)?)
+            }
+            FrameSet::Nv12(cams) => {
+                let planes: Vec<Nv12Planes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
+                Ok(cpu.stitch_nv12(&planes, pose)?)
+            }
+            FrameSet::P010(cams) => {
+                let planes: Vec<P010Planes<'_>> = cams.iter().map(|c| c.as_planes()).collect();
+                Ok(cpu.stitch_p010(&planes, pose)?)
+            }
+            #[cfg(any(
+                target_os = "linux",
+                all(
+                    feature = "gpu",
+                    any(target_os = "macos", target_os = "ios", target_os = "windows")
+                )
+            ))]
+            FrameSet::Native(_) => Err(SessionError::Config(
+                "submit_frame requires CPU-resident YUV420P, NV12, or P010 frames".into(),
+            )),
+        }
+    }
+
+    fn record_direct_render(&mut self, mut timing: FrameTiming, total: Duration) {
+        self.active_lookahead_frames = 0;
+        timing.total = total;
+        self.telemetry.record_frame_acquired();
+        self.telemetry.record_frame(timing);
+        self.publish_telemetry(false);
+    }
+
+    /// Render a frame set at `pose`, deliver packed output to sinks, and pack replay if enabled.
+    ///
+    /// Accepts host `Yuv420p` / `Nv12` frames on all targets, plus Apple Metal native
+    /// frames on macOS/iOS. Use `render_frame_imported_nv12` (under `gpu`) or [`Self::run`]
+    /// for Linux/Windows native GPU frames.
+    pub fn render_frame(
+        &mut self,
+        frame: &FrameSet,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
+        self.expire_finished_sinks();
+        let t0 = Instant::now();
+        self.telemetry.anchor_manual_start(t0);
+        let timing = self.render_frame_timed(frame, pose, pts_us)?;
+        self.record_direct_render(timing, t0.elapsed());
+        Ok(())
+    }
+
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_render_frame")
+    )]
+    pub(super) fn render_frame_timed(
+        &mut self,
+        frame: &FrameSet,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<FrameTiming, SessionError> {
+        #[cfg(feature = "gpu")]
+        if self.executor.gpu().is_some() {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            if let FrameSet::Native(native) = frame {
+                return self.render_native_frame_timed(native, pose, pts_us);
+            }
+            let gpu = self.try_gpu()?;
+            let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
+            self.ensure_gpu_delivery_matrix(matrix)?;
+            let (cmd, upload, stitch) = self.try_gpu_mut()?.render_frame_set_timed(frame, pose)?;
+            let mut timing = self.submit_render_output(cmd, pts_us, upload, stitch)?;
+            timing.replay = self.pack_replay_from_pipeline();
+            return Ok(timing);
+        }
+
+        frame
+            .validate_host_images(self.source_sizes())
+            .map_err(SessionError::Config)?;
+        self.anchor_session_start();
+        let (width, height) = self.delivery_dims();
+        let pixel_format = if !self.sinks.is_empty()
+            && self
+                .sinks
+                .iter()
+                .all(super::sinks::SinkRunner::prefers_yuv420p)
+        {
+            crate::sink::PixelFormat::Yuv420p
+        } else {
+            crate::sink::PixelFormat::Nv12
+        };
+        let frame_len = crate::sink::DeliveryFormat::Nv12
+            .frame_bytes(width, height)
+            .ok_or_else(|| {
+                SessionError::Config(format!(
+                    "output dimensions {width}x{height} are invalid for 4:2:0 delivery"
+                ))
+            })?;
+        let mut out = self.delivery_pool.checkout(frame_len);
+        let stitch_t0 = Instant::now();
+        {
+            #[allow(clippy::infallible_destructuring_match)]
+            let cpu = match &mut self.executor {
+                Executor::Cpu(cpu) => cpu,
+                #[cfg(feature = "gpu")]
+                Executor::Gpu(_) => unreachable!("routed from CPU arm"),
+            };
+            cpu.render_delivery_into(
+                frame,
+                pose,
+                (width, height),
+                self.delivery_color,
+                pixel_format,
+                &mut out,
+            )?;
+        }
+        let stitch = stitch_t0.elapsed();
+        let sub = if self.sinks.is_empty() {
+            self.delivery_pool.recycle(out);
+            super::sinks::SubmitTiming::default()
+        } else {
+            let owned = super::sinks::OwnedOutputFrame {
+                data: self.delivery_pool.share(out),
+                width,
+                height,
+                format: pixel_format,
+                pts_us,
+            };
+            super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &owned)?
+        };
+        self.frame_count += 1;
+        Ok(FrameTiming {
+            stitch,
+            readback: Duration::ZERO,
+            submit: sub.work,
+            sink_wait: sub.wait,
+            pacing_wait: sub.pacing_wait,
+            output_delivered: true,
+            ..Default::default()
+        })
+    }
+
+    /// Render camera-ordered imported Y/UV texture views and deliver packed output to sinks.
+    #[cfg(feature = "gpu")]
+    pub fn render_frame_imported_nv12(
+        &mut self,
+        cameras: &[(&wgpu::TextureView, &wgpu::TextureView)],
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
+        self.expire_finished_sinks();
+        let t0 = Instant::now();
+        self.telemetry.anchor_manual_start(t0);
+        let timing = self.render_frame_imported_nv12_timed(cameras, pose, pts_us)?;
+        self.record_direct_render(timing, t0.elapsed());
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn render_frame_imported_nv12_timed(
+        &mut self,
+        cameras: &[(&wgpu::TextureView, &wgpu::TextureView)],
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<FrameTiming, SessionError> {
+        let gpu = self.try_gpu()?;
+        let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
+        self.ensure_gpu_delivery_matrix(matrix)?;
+        let t0 = Instant::now();
+        let cmd = self.try_gpu_mut()?.render_imported_views(cameras, pose)?;
+        let mut timing = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed())?;
+        if let [(ly, lu), (ry, ru)] = cameras {
+            timing.replay = self.pack_gpu_stacked_replay_from_views(
+                StackedPackSource::Nv12 { y: ly, uv: lu },
+                StackedPackSource::Nv12 { y: ry, uv: ru },
+            );
+        }
+        Ok(timing)
+    }
+
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_render_native")
+    )]
+    #[cfg(all(
+        feature = "gpu",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        )
+    ))]
+    pub(super) fn render_native_frame_timed(
+        &mut self,
+        native: &crate::source::NativeFrameSet,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<FrameTiming, SessionError> {
+        let seq = self.frame_count;
+        let t0 = Instant::now();
+        let exec = self.gpu_exec();
+        let imported = exec
+            .importer
+            .import_for_render(&exec.gpu, &exec.stream_layout.stream_sizes, native, seq)
+            .map_err(SessionError::ZeroCopy)?;
+        let import_time = t0.elapsed();
+        let views = imported.views();
+        let res = self.render_frame_imported_nv12_timed(&views, pose, pts_us);
+        #[cfg(target_os = "windows")]
+        let d3d11_sync = {
+            let crate::source::NativeFrameSet::D3d11(_) = native;
+            self.gpu_exec_ref()
+                .importer
+                .mark_d3d11_sequence_read(seq)
+                .map_err(SessionError::ZeroCopy)
+        };
+        let mut timing = res?;
+        #[cfg(target_os = "windows")]
+        d3d11_sync?;
+        timing.stitch += import_time;
+        Ok(timing)
+    }
+
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_render_staged")
+    )]
+    #[cfg(feature = "gpu")]
+    pub(super) fn render_staged_frame_timed(
+        &mut self,
+        slot: usize,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<FrameTiming, SessionError> {
+        let gpu = self.try_gpu()?;
+        let matrix = effective_delivery_matrix(gpu.color, gpu.output_color_mode);
+        self.ensure_gpu_delivery_matrix(matrix)?;
+        let t0 = Instant::now();
+        let cmd = self
+            .gpu_exec()
+            .render_staged_slot(slot, pose)
+            .map_err(SessionError::ZeroCopy)?;
+        let res = self.submit_render_output(cmd, pts_us, Duration::ZERO, t0.elapsed());
+        let mut replay = Duration::ZERO;
+        if res.is_ok()
+            && self.stacked_atlas_dims().is_some()
+            && let Some([[ly, lu], [ry, ru]]) =
+                self.gpu_exec_ref().importer.staged_stereo_views(slot)
+        {
+            replay = self.pack_gpu_stacked_replay_from_views(
+                StackedPackSource::Nv12 { y: &ly, uv: &lu },
+                StackedPackSource::Nv12 { y: &ry, uv: &ru },
+            );
+        }
+        #[cfg(target_os = "windows")]
+        let d3d11_sync = self
+            .gpu_exec_ref()
+            .importer
+            .mark_d3d11_slot_read(slot)
+            .map_err(SessionError::ZeroCopy);
+        let mut timing = res?;
+        #[cfg(target_os = "windows")]
+        d3d11_sync?;
+        timing.replay = replay;
+        Ok(timing)
+    }
+
+    #[cfg_attr(
+        feature = "profiling",
+        tracing::instrument(skip_all, name = "session_submit_render")
+    )]
+    #[cfg(feature = "gpu")]
+    pub(super) fn submit_render_output(
+        &mut self,
+        render_commands: wgpu::CommandBuffer,
+        pts_us: Option<i64>,
+        upload: Duration,
+        stitch: Duration,
+    ) -> Result<FrameTiming, SessionError> {
+        self.delivery_delay_frames = crate::gpu::yuv_converter::YuvConverter::LATENCY_FRAMES;
+        let t0 = Instant::now();
+        let pool = &self.delivery_pool;
+        let output = self
+            .executor
+            .gpu_mut()
+            .expect("GPU executor")
+            .convert_delivery_into(render_commands, pts_us, |len| pool.checkout(len))?;
+        let readback = t0.elapsed();
+        let output_delivered = output.is_some();
+        let sub = if let Some(out) = output {
+            if self.sinks.is_empty() {
+                self.delivery_pool.recycle(out.data);
+                SubmitTiming::default()
+            } else {
+                let frame = super::sinks::OwnedOutputFrame {
+                    data: self.delivery_pool.share(out.data),
+                    width: out.dims.0,
+                    height: out.dims.1,
+                    format: out.format.pixel_format(),
+                    pts_us: out.pts_us,
+                };
+                super::sinks::deliver_owned_frame(&mut self.sinks, &mut self.retired_sinks, &frame)?
+            }
+        } else {
+            SubmitTiming::default()
+        };
+        self.frame_count += 1;
+        Ok(FrameTiming {
+            upload,
+            stitch,
+            readback,
+            submit: sub.work,
+            sink_wait: sub.wait,
+            pacing_wait: sub.pacing_wait,
+            output_delivered,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn copy_to_vram_pool(
+        &mut self,
+        frame: &FrameSet,
+        produce_index: u64,
+    ) -> Result<Option<usize>, SessionError> {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows"
+        ))]
+        if let FrameSet::Native(native) = frame {
+            let (lookahead, formats) = (self.lookahead_frames, self.gpu_pixel_formats.clone());
+            let exec = self.gpu_exec();
+            return exec
+                .importer
+                .stage_for_lookahead(
+                    &exec.gpu,
+                    &exec.stream_layout.stream_sizes,
+                    native,
+                    produce_index,
+                    lookahead,
+                    &formats,
+                )
+                .map_err(SessionError::ZeroCopy);
+        }
+        let _ = (frame, produce_index);
+        Ok(None)
+    }
+
+    /// Prepare a candidate frame for interactive panorama, lens, and recording draws.
+    #[cfg(feature = "gpu")]
+    pub fn prepare_preview_frame(
+        &mut self,
+        frames: FrameSet,
+        color: crate::render::color::YuvColor,
+        rotations: &[i32],
+    ) -> Result<super::PreviewFrame, SessionError> {
+        Ok(self
+            .try_gpu_mut()?
+            .prepare_preview_frame(frames, color, rotations)?)
+    }
+
+    /// Submit a prepared preview frame straight to a caller-supplied display view without sink delivery.
+    #[cfg(feature = "gpu")]
+    pub fn render_to_view(
+        &self,
+        frame: &super::PreviewFrame,
+        pose: RenderPose,
+        view: &wgpu::TextureView,
+    ) -> Result<wgpu::SubmissionIndex, SessionError> {
+        let gpu = self.try_gpu()?;
+        let cmd = gpu.draw_preview(frame, pose, Some(view))?;
+        let sub = gpu.gpu.queue().submit(Some(cmd));
+        frame.mark_d3d11_read()?;
+        gpu.collect_stitch_timestamps();
+        Ok(sub)
+    }
+
+    /// Render a single prepared camera through KB4 lens undistortion into a fresh texture.
+    #[cfg(feature = "gpu")]
+    pub fn render_lens_preview(
+        &mut self,
+        frame: &super::PreviewFrame,
+        camera: usize,
+        output_size: (u32, u32),
+        lens: &crate::calibration::Lens,
+        output_format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, SessionError> {
+        Ok(self.try_gpu_mut()?.render_lens_preview(
+            frame,
+            camera,
+            output_size,
+            lens,
+            output_format,
+        )?)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn ensure_gpu_delivery_matrix(
+        &mut self,
+        matrix: crate::render::color::YuvMatrix,
+    ) -> Result<(), SessionError> {
+        if self.try_gpu()?.delivery_matrix_differs(matrix) {
+            self.flush_gpu_delivery()?;
+        }
+        self.try_gpu_mut()?.set_delivery_matrix(matrix);
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn submit_preview_render(
+        &mut self,
+        frame: &super::PreviewFrame,
+        pose: RenderPose,
+        present_view: Option<&wgpu::TextureView>,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        self.sync_sink_windows();
+        self.expire_finished_sinks();
+        let total_t0 = Instant::now();
+        self.telemetry.anchor_manual_start(total_t0);
+        let matrix = effective_delivery_matrix(frame.camera(0).1.color, self.output_color_mode());
+        self.ensure_gpu_delivery_matrix(matrix)?;
+        let stitch_t0 = Instant::now();
+        let exec = self.try_gpu_mut()?;
+        let cmd = match present_view {
+            Some(view) => exec.draw_preview_and_present(frame, pose, view)?,
+            None => exec.draw_preview(frame, pose, None)?,
+        };
+        let res = self.submit_render_output(cmd, pts_us, Duration::ZERO, stitch_t0.elapsed());
+        let d3d11_sync = frame.mark_d3d11_read();
+        let timing = res?;
+        d3d11_sync?;
+        self.record_direct_render(timing, total_t0.elapsed());
+        Ok(())
+    }
+
+    /// Present a prepared preview frame to `view`, fanning the same stitched render
+    /// out to attached recording sinks in a single stitch pass when sinks are attached.
+    #[cfg(feature = "gpu")]
+    pub fn present_preview_frame(
+        &mut self,
+        frame: &super::PreviewFrame,
+        pose: RenderPose,
+        view: &wgpu::TextureView,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        if !self.has_sinks() {
+            self.active_lookahead_frames = 0;
+            self.delivery_delay_frames = 0;
+            self.render_to_view(frame, pose, view)?;
+            self.expire_finished_sinks();
+            return Ok(());
+        }
+        self.submit_preview_render(frame, pose, Some(view), pts_us)
+    }
+
+    /// Render a prepared preview frame to the session's internal target and deliver to sinks.
+    #[cfg(feature = "gpu")]
+    pub fn render_prepared_frame(
+        &mut self,
+        frame: &super::PreviewFrame,
+        pose: RenderPose,
+        pts_us: Option<i64>,
+    ) -> Result<(), SessionError> {
+        self.submit_preview_render(frame, pose, None, pts_us)
+    }
+
+    /// Enable the GPU-packed stacked replay path for two equal-sized YUV420P/NV12 cameras.
+    #[cfg(feature = "gpu")]
+    pub fn enable_gpu_stacked_replay(
+        &mut self,
+        layout: StackGridLayout,
+        output_size: OutputTileSize,
+    ) -> Result<(), SessionError> {
+        let gpu = self.executor.gpu().ok_or(SessionError::RequiresGpu)?;
+        let displayed_equal = match gpu.stream_layout.stream_sizes.as_slice() {
+            [l, r] => {
+                let l_ori = gpu.orientations.first().copied().unwrap_or(0);
+                let r_ori = gpu.orientations.get(1).copied().unwrap_or(0);
+                crate::render::displayed_stream_size(*l, l_ori)
+                    == crate::render::displayed_stream_size(*r, r_ori)
+            }
+            _ => false,
+        };
+        if gpu.calibration.projection.camera_count() != 2
+            || gpu.stream_layout.is_packed()
+            || !displayed_equal
+        {
+            return Err(SessionError::Config(
+                "GPU stacked replay requires two separate equal-sized camera streams".into(),
+            ));
+        }
+        let source_format = match gpu.input_format {
+            InputFormat::Yuv420p => SourceFormat::Yuv420p,
+            InputFormat::Nv12 | InputFormat::P010 => SourceFormat::Nv12,
+            InputFormat::Rgba => {
+                return Err(SessionError::Config(
+                    "GPU stacked replay requires YUV420P, NV12, or P010 input".into(),
+                ));
+            }
+        };
+        let packer = YuvStackPacker::new(&gpu.gpu, layout, output_size, source_format)?;
+        let (aw, ah) = packer.atlas_dims();
+        log::info!(
+            "reco-core: replay pack path = GPU shader (tiles {}x{}, N={}, atlas {}x{}, {:?})",
+            output_size.width,
+            output_size.height,
+            layout.capacity(),
+            aw,
+            ah,
+            source_format
+        );
+        self.stacked_packer = Some(packer);
+        Ok(())
+    }
+
+    /// Attach a GPU-packed stacked replay atlas recorder.
+    #[cfg(feature = "gpu")]
+    pub fn set_stacked_gpu_recorder(&mut self, recorder: Box<dyn super::StackedReplayGpuRecorder>) {
+        self.stacked_gpu_recorder = Some(recorder);
+    }
+
+    /// Flush, finalize, and detach the GPU-packed replay recorder.
+    #[cfg(feature = "gpu")]
+    pub fn clear_stacked_gpu_recorder(&mut self) {
+        if let Some(ref mut recorder) = self.stacked_gpu_recorder {
+            if let (Some(packer), Some(exec)) = (&mut self.stacked_packer, self.executor.gpu()) {
+                loop {
+                    match packer.read_oldest(&exec.gpu) {
+                        Ok(Some(atlas)) => recorder.record_atlas(&atlas),
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!(
+                                "GPU stacked replay flush readback failed; discarding remaining buffered frames: {err}"
+                            );
+                            packer.discard_pending();
+                            break;
+                        }
+                    }
+                }
+            }
+            recorder.flush();
+        }
+        if let Some(mut recorder) = self.stacked_gpu_recorder.take() {
+            recorder.finish();
+        }
+    }
+
+    /// Atlas dimensions `(width, height)` when GPU stacked replay is enabled.
+    #[cfg(feature = "gpu")]
+    pub fn stacked_atlas_dims(&self) -> Option<(u32, u32)> {
+        self.stacked_packer.as_ref().map(|p| p.atlas_dims())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn pack_gpu_stacked_replay_from_views(
+        &mut self,
+        left: StackedPackSource<'_>,
+        right: StackedPackSource<'_>,
+    ) -> Duration {
+        crate::profile_scope!("replay_pack_from_views");
+        let Some(ref mut packer) = self.stacked_packer else {
+            return Duration::ZERO;
+        };
+        let t0 = Instant::now();
+        let exec = self
+            .executor
+            .gpu()
+            .expect("stacked packer implies GPU executor");
+        packer.set_full_range(exec.color.full_range);
+        packer.set_orientations(&exec.orientations);
+        let gpu = &exec.gpu;
+        let mut enc = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("session_gpu_stacked_pack_ext"),
+            });
+        let cap = packer.layout().capacity();
+        if cap >= 1 {
+            packer.pack_tile_from_views(gpu, &mut enc, 0, left);
+        }
+        if cap >= 2 {
+            packer.pack_tile_from_views(gpu, &mut enc, 1, right);
+        }
+        {
+            crate::profile_scope!("replay_copy_to_staging");
+            packer.copy_to_staging(&mut enc);
+            let sub = gpu.queue().submit(Some(enc.finish()));
+            packer.record_submission(sub);
+        }
+        {
+            crate::profile_scope!("replay_poll_and_record");
+            match packer.poll_ready(gpu) {
+                Ok(Some(atlas)) => {
+                    if let Some(ref mut rec) = self.stacked_gpu_recorder {
+                        rec.record_atlas(&atlas);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("GPU stacked replay readback failed; dropping frame: {err}");
+                }
+            }
+        }
+        t0.elapsed()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn pack_replay_from_pipeline(&mut self) -> Duration {
+        crate::profile_scope!("replay_drive_pack");
+        if self.stacked_packer.is_none() {
+            return Duration::ZERO;
+        }
+        let exec = self
+            .executor
+            .gpu()
+            .expect("stacked packer implies GPU executor");
+        let ((ly, lu, lv), (ry, ru, rv)) = (exec.plane_views(0), exec.plane_views(1));
+        let (left, right) = match exec.input_format {
+            InputFormat::Yuv420p => (
+                StackedPackSource::Yuv420p {
+                    y: &ly,
+                    u: &lu,
+                    v: &lv,
+                },
+                StackedPackSource::Yuv420p {
+                    y: &ry,
+                    u: &ru,
+                    v: &rv,
+                },
+            ),
+            InputFormat::Nv12 | InputFormat::P010 => (
+                StackedPackSource::Nv12 { y: &ly, uv: &lu },
+                StackedPackSource::Nv12 { y: &ry, uv: &ru },
+            ),
+            InputFormat::Rgba => return Duration::ZERO,
+        };
+        self.pack_gpu_stacked_replay_from_views(left, right)
+    }
+}

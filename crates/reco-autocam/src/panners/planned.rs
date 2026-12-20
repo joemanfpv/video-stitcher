@@ -477,6 +477,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.05,
+            rig: None,
         }
     }
 
@@ -556,10 +557,7 @@ mod tests {
     #[test]
     fn black_edges_let_the_frame_reach_past_the_centre_limit() {
         let cal = calibration();
-        let scene = reco_core::render::scene::SceneGeometry::from_layout_with_aspect(
-            &cal.layout,
-            16.0 / 9.0,
-        );
+        let scene = reco_core::render::scene::SceneGeometry::from_calibration(&cal, 16.0 / 9.0);
         let cov = reco_core::projection::CoverageBoundary::from_calibration(&cal, &scene);
         let level = RigLevel::from_calibration(&cal);
         let at = |fit_coverage| {

@@ -326,6 +326,7 @@ mod tests {
             field_roi: None,
             lens_correction_amount: 1.0,
             blend_width: 0.15,
+            rig: None,
         };
         ExportJob {
             left: reco_io::stitch_job::InputPath::Single(PathBuf::from("games/REC-0012.MP4")),

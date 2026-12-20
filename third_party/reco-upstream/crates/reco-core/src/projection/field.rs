@@ -1,0 +1,223 @@
+//! Calibrated four-corner image support, shared by editors and detection consumers.
+//!
+//! Edges are the minor great-circle arcs between observed virtual-camera rays. They appear straight in a perspective view and generally curved in raw lens images. This defines image support, not a physical field pose or scale.
+
+use nalgebra::{Matrix4, Perspective3, Vector3, Vector4};
+
+use super::{PreparedInput, SourceMapError, SourcePoint};
+use crate::calibration::{Calibration, CalibrationError};
+use crate::geometry::{FAR_PLANE, NEAR_PLANE, RenderPose, view_matrix};
+use crate::render::viewport::ViewportSize;
+
+fn valid_point(point: [f64; 2]) -> bool {
+    point
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
+fn projection(cal: &Calibration, size: &ViewportSize, pose: RenderPose) -> Option<Matrix4<f64>> {
+    if size.width == 0
+        || size.height == 0
+        || ![pose.yaw, pose.pitch, pose.fov_degrees]
+            .iter()
+            .all(|v| v.is_finite())
+        || !(1.0..=179.0).contains(&pose.fov_degrees)
+    {
+        return None;
+    }
+    let view = view_matrix(&cal.virtual_camera(), pose.yaw, pose.pitch, 0.0, 0.0);
+    let perspective = Perspective3::new(
+        size.width as f32 / size.height as f32,
+        pose.render_fov().to_radians(),
+        NEAR_PLANE,
+        FAR_PLANE,
+    );
+    Some((perspective.to_homogeneous() * view).cast())
+}
+
+fn project_ray(matrix: &Matrix4<f64>, ray: &Vector3<f64>) -> Option<[f64; 2]> {
+    let clip = matrix * ray.push(0.0);
+    (clip.w > 1e-9).then(|| [0.5 * (clip.x / clip.w + 1.0), 0.5 * (1.0 - clip.y / clip.w)])
+}
+
+impl Calibration {
+    /// Pick the strongest visible source contributor at a normalized top-left-origin viewport point.
+    ///
+    /// Uses the renderer's surface maps and compositing weights. Unsupported/black points return `None`, never a clamped source coordinate. The calibration must be validated.
+    pub fn pick_source_point(
+        &self,
+        size: &ViewportSize,
+        pose: RenderPose,
+        point: [f64; 2],
+    ) -> Option<SourcePoint> {
+        if !valid_point(point) || projection(self, size, pose).is_none() {
+            return None;
+        }
+        let ndc = [2.0 * point[0] - 1.0, 1.0 - 2.0 * point[1]];
+        let aspect = f64::from(size.aspect_ratio());
+        let ray_w = crate::projection::SphericalMap::Perspective(pose).ndc_to_ray(ndc, aspect)?;
+        PreparedInput::new(self).pick_source(ray_w)
+    }
+
+    /// Project a raw-source observation into a perspective viewport, independently of the field editor.
+    ///
+    /// Returns `None` behind the viewer; finite coordinates outside `[0,1]` remain outside rather than snapping to an edge. This locates an observation, not a guarantee it wins the seam blend. The calibration must be validated.
+    pub fn project_source_point(
+        &self,
+        point: SourcePoint,
+        size: &ViewportSize,
+        pose: RenderPose,
+    ) -> Result<Option<[f64; 2]>, SourceMapError> {
+        if !valid_point(point.position) {
+            return Err(SourceMapError::InvalidPoint);
+        }
+        if point.camera >= self.projection.camera_count() || point.camera >= self.lenses.len() {
+            return Err(SourceMapError::InvalidCamera);
+        }
+        let ray = PreparedInput::new(self)
+            .uv_to_ray(point.camera, point.position)
+            .ok_or(SourceMapError::NoDirection)?;
+        Ok(projection(self, size, pose).and_then(|matrix| project_ray(&matrix, &ray)))
+    }
+
+    /// Prepare the document's tracking boundary for allocation-free source-point tests.
+    ///
+    /// Rebuild after changing corners, optics, projection, framing or blending. `None` means no region. Four supported, distinct observations may be supplied in any order; all four must be vertices of a nondegenerate convex region. Corners need not share the hemisphere centered on their mean ray. The document's observation order is preserved.
+    pub fn field_boundary(&self) -> Result<Option<FieldBoundary>, CalibrationError> {
+        let Some(field) = &self.field_corners else {
+            return Ok(None);
+        };
+        let invalid = |reason: &str| CalibrationError::InvalidFieldRegion(reason.into());
+        if self.lenses.len() != self.projection.camera_count() {
+            return Err(invalid("lens count does not match the projection"));
+        }
+        let input = PreparedInput::new(self);
+        let mut rays = [Vector3::zeros(); 4];
+        for (ray, point) in rays.iter_mut().zip(field.corners) {
+            if !valid_point(point.position) {
+                return Err(invalid("corners must be within their source images"));
+            }
+            *ray = input
+                .uv_to_ray(point.camera, point.position)
+                .ok_or_else(|| invalid("corner has no supported source ray"))?;
+        }
+        let center = rays
+            .iter()
+            .copied()
+            .sum::<Vector3<f64>>()
+            .try_normalize(1e-9)
+            .ok_or_else(|| invalid("corners do not enclose a finite region"))?;
+        // Four observations have only three distinct cycles up to rotation and
+        // reversal. Test supporting great-circle edges directly, without a
+        // perspective chart that would exclude wide fields. Every observation
+        // must remain a vertex; never turn an interior point into a triangle.
+        let (rays, normals) = [[0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3]]
+            .into_iter()
+            .find_map(|order| {
+                let ordered = order.map(|i| rays[i]);
+                let mut normals = [Vector3::zeros(); 4];
+                for i in 0..4 {
+                    let mut normal = ordered[i]
+                        .cross(&ordered[(i + 1) % 4])
+                        .try_normalize(1e-9)?;
+                    if normal.dot(&center) < 0.0 {
+                        normal = -normal;
+                    }
+                    if (2..4).any(|offset| normal.dot(&ordered[(i + offset) % 4]) <= 1e-8) {
+                        return None;
+                    }
+                    normals[i] = normal;
+                }
+                Some((ordered, normals))
+            })
+            .ok_or_else(|| invalid("select four distinct corners enclosing a convex region"))?;
+        Ok(Some(FieldBoundary {
+            input,
+            rays,
+            normals,
+        }))
+    }
+}
+
+/// Derived common field boundary; no per-camera polygon approximations or image masks.
+pub struct FieldBoundary {
+    input: PreparedInput,
+    rays: [Vector3<f64>; 4],
+    normals: [Vector3<f64>; 4],
+}
+
+impl FieldBoundary {
+    /// Whether this camera is the strongest contributor at the observation's calibrated ray.
+    ///
+    /// Evaluates spherical Voronoi ownership directly on `S²` (supporting arbitrary FOVs
+    /// including >180° and 360° rigs without tangent-plane hemisphere clipping). Test a
+    /// detection's primary anchor once, independently of its other field-containment anchors,
+    /// so boxes crossing the seam are not dropped by both cameras.
+    pub fn owns(&self, point: SourcePoint) -> bool {
+        if !valid_point(point.position) {
+            return false;
+        }
+        let Some(ray) = self.input.uv_to_ray(point.camera, point.position) else {
+            return false;
+        };
+        self.input
+            .dominant_camera(ray)
+            .is_some_and(|owner| owner == point.camera)
+    }
+
+    /// Test a source observation against all four calibrated edges, including the boundary itself.
+    ///
+    /// Invalid, unsupported and unknown-camera points are outside. This operates on coordinates only, identically for CPU and GPU inference results, without allocations per query.
+    pub fn contains(&self, point: SourcePoint) -> bool {
+        valid_point(point.position)
+            && self
+                .input
+                .uv_to_ray(point.camera, point.position)
+                .is_some_and(|ray| self.normals.iter().all(|normal| normal.dot(&ray) >= -1e-9))
+    }
+
+    /// Clip the outline to the current perspective view using the calibration that prepared this boundary.
+    ///
+    /// Coordinates are normalized with a top-left origin. This display-only result must not be saved as a new ROI. Empty means the region is outside the view. Pan, zoom, aspect and framing affect only this projection.
+    pub fn outline(
+        &self,
+        calibration: &Calibration,
+        size: &ViewportSize,
+        pose: RenderPose,
+    ) -> Vec<[f64; 2]> {
+        let Some(matrix) = projection(calibration, size, pose) else {
+            return vec![];
+        };
+        let mut vertices = self.rays.map(|ray| matrix * ray.push(0.0)).to_vec();
+        // Homogeneous side-plane clipping also rejects rays behind the view without projecting through infinity.
+        for plane in [
+            Vector4::new(1.0, 0.0, 0.0, 1.0),
+            Vector4::new(-1.0, 0.0, 0.0, 1.0),
+            Vector4::new(0.0, 1.0, 0.0, 1.0),
+            Vector4::new(0.0, -1.0, 0.0, 1.0),
+        ] {
+            let mut clipped = Vec::with_capacity(vertices.len() + 1);
+            for i in 0..vertices.len() {
+                let a = vertices[i];
+                let b = vertices[(i + 1) % vertices.len()];
+                let da = plane.dot(&a);
+                let db = plane.dot(&b);
+                if da >= 0.0 {
+                    clipped.push(a);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    clipped.push(a + (b - a) * (da / (da - db)));
+                }
+            }
+            vertices = clipped;
+        }
+        vertices
+            .into_iter()
+            .filter(|p| p.w > 1e-9)
+            .map(|p| [0.5 * (p.x / p.w + 1.0), 0.5 * (1.0 - p.y / p.w)])
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

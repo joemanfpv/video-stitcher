@@ -95,7 +95,7 @@ impl StitchRenderer {
         let render_format = Self::strip_srgb(surface_format);
 
         let aspect = calibration.left.width as f32 / calibration.left.height as f32;
-        let scene = SceneGeometry::from_layout_with_aspect(&calibration.layout, aspect);
+        let scene = SceneGeometry::from_calibration(&calibration, aspect);
         let coverage = CoverageBoundary::from_calibration(&calibration, &scene);
 
         let pipeline = StitchPipeline::with_gpu(
