@@ -2516,11 +2516,10 @@ fn main() -> anyhow::Result<()> {
         let result = Arc::clone(&update_result);
         std::thread::spawn(move || {
             let current = env!("CARGO_PKG_VERSION");
-            let resp = ureq::get(
-                "https://api.github.com/repos/reco-project/video-stitcher/releases/latest",
-            )
-            .header("User-Agent", "reco-gui")
-            .call();
+            let resp =
+                ureq::get("https://api.github.com/repos/joemanfpv/video-stitcher/releases/latest")
+                    .header("User-Agent", "reco-gui")
+                    .call();
             if let Ok(mut resp) = resp
                 && let Ok(body) = resp.body_mut().read_to_string()
                 && let Ok(json) = serde_json::from_str::<serde_json::Value>(&body)
@@ -3294,7 +3293,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     app.on_open_website(|| {
-        let _ = open::that("https://github.com/reco-project/video-stitcher");
+        let _ = open::that("https://github.com/joemanfpv/video-stitcher");
     });
 
     app.on_open_forum(|| {
@@ -5297,7 +5296,7 @@ fn main() -> anyhow::Result<()> {
                 && let Some(app) = app_weak.upgrade()
             {
                         let url = format!(
-                            "https://github.com/reco-project/video-stitcher/releases/tag/{tag}"
+                            "https://github.com/joemanfpv/video-stitcher/releases/tag/{tag}"
                         );
                         s.toasts.push_with_ttl(
                             Severity::Info,

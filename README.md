@@ -1,4 +1,24 @@
-# Reco Video Stitcher
+# Reco Video Stitcher (joemanfpv fork)
+
+> **This is an independent fork of [Reco Video Stitcher](https://github.com/reco-project/video-stitcher)**, based on v0.5.4. The stitching engine, desktop app and most of what you see here are the work of the Reco project and its contributors. This fork is not affiliated with or supported by them. Please report problems with it [here](https://github.com/joemanfpv/video-stitcher/issues), not to Reco.
+>
+> **What this fork adds**
+>
+> - **Ball and player tracking:**
+>   - separate AI models for the ball and the players, plus a close-up ball model that searches around the ball's last position
+>   - uses what happens later in the video to work out where the ball really was, rather than guessing live
+>   - ignores spare balls, balls lying still, and people outside the field mask
+>   - can follow shots above the court around marked basketball hoops
+> - **Planned AI camera:** works out the camera's path ahead of time for fewer and smoother moves, can hold a half-court view, and leads the play across midcourt
+> - **AI camera review:** shows what the AI saw and why it followed it, jumps to moments where the camera left the players, and lets you mark a wrong detection as "not the ball"
+> - **Saved detections:** change the camera settings and export again without rerunning the AI
+> - **Editing:** zoomable timeline, trimming, cutting out sections, and an export queue
+> - **Game log and scoreboard:** a phone companion app logs scores and stoppages, which become cuts and an on-video scoreboard
+> - **Field mask editor inside the app,** with masks that can change during a game
+> - **Camera-rig calibration (optional):** Reco's newer calibrator from its `dev` branch, plus leveling from floor corners
+> - **Picture:** color matching at the seam, tripod sway stabilization, and brightness, contrast and proportion controls
+>
+> It is developed and tested mainly on basketball, with one two-camera setup on Windows. Other sports, cameras and platforms may need work. No trained AI models or ready-to-run downloads are included.
 
 **Open-source GPU-accelerated panoramic sports camera software. Desktop App with AI tracking, CLI, and OBS Plugin.**
 
@@ -159,9 +179,7 @@ Reco collects no usage data, sends no telemetry, and makes no network requests e
 
 ## License
 
-**AGPL-3.0-only.** See [LICENSE](LICENSE). Contributor terms are in [CONTRIBUTING.md](CONTRIBUTING.md#contributor-license-agreement): by submitting a PR you grant the maintainer the right to relicense contributions, which keeps dual-licensing on the table for future commercial distribution.
-
-Questions about commercial licensing can be directed to the project maintainer; there is no public paid tier today.
+**AGPL-3.0-only.** See [LICENSE](LICENSE). Contributions to this fork are accepted under the same license, with no contributor agreement. The agreement in [CONTRIBUTING.md](CONTRIBUTING.md#contributor-license-agreement) applies only to contributions made to the original Reco project.
 
 ## Community
 
