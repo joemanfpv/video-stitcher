@@ -3,7 +3,7 @@
 
 import { Button, VerticalBox, HorizontalBox, Slider, ProgressIndicator, LineEdit, ComboBox, CheckBox, ScrollView, TabWidget, Palette, StyleMetrics } from "std-widgets.slint";
 import { Timeline, CutRange, MomentSpan } from "timeline.slint";
-import { MaskCanvas, MaskPoint, MaskHoop } from "mask_editor.slint";
+import { MaskCanvas, MaskPoint, MaskHoop, MaskCorner } from "mask_editor.slint";
 
 /// Square step button for `NumericSlider`: steps once on press, then
 /// repeats while held (after a short delay). A tooltip says how far one
@@ -1143,6 +1143,15 @@ export component RecoApp inherits Window {
     in-out property <string> mask-right-outline: "";
     in-out property <MaskHoop> mask-left-hoop;
     in-out property <MaskHoop> mask-right-hoop;
+    // Leveling from floor corners (camera-rig calibrations only).
+    in-out property <bool> mask-level-mode: false;
+    in-out property <bool> mask-level-available: false;
+    in-out property <string> mask-level-text: "";
+    in-out property <[MaskCorner]> mask-left-corners: [];
+    in-out property <[MaskCorner]> mask-right-corners: [];
+    callback mask-move-corner(bool, int, float, float);
+    callback mask-remove-corner(bool, int);
+    callback mask-level-apply();
     callback mask-edit-open();
     // `left`: the left camera's image.
     callback mask-add(bool, float, float);
@@ -1382,6 +1391,12 @@ export component RecoApp inherits Window {
     // off because the feature-matching seed is reliable on most footage.
     in-out property <bool> use-imu-seeds: false;
     in-out property <int> calibration-frames: 4;
+    // Auto-calibrate method: true = camera rig (direct pixel-overlap fit,
+    // no lens profiles), false = feature matching.
+    in-out property <bool> cal-method-rig: false;
+    // The loaded calibration uses the camera-rig model, so the flat-panel
+    // layout sliders do nothing.
+    in-out property <bool> cal-rig-model: false;
     in-out property <float> cal-akaze-threshold: 0.0001;
     in-out property <float> cal-detect-y-min: 0.05;
     in-out property <float> cal-detect-y-max: 0.95;
@@ -2081,7 +2096,25 @@ export component RecoApp inherits Window {
                                 }
                             }
 
-                            if root.has-both-videos: VerticalLayout {
+                            if root.has-both-videos: HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: "Method:"; color: #888; font-size: 11px; vertical-alignment: center; }
+                                ComboBox {
+                                    model: ["Camera rig", "Features"];
+                                    current-value: root.cal-method-rig ? "Camera rig" : "Features";
+                                    enabled: !root.calibrating;
+                                    horizontal-stretch: 1;
+                                    selected(v) => { root.cal-method-rig = v == "Camera rig"; }
+                                }
+                            }
+                            if root.has-both-videos && root.cal-method-rig: Text {
+                                text: "Fits both lenses and the camera angles from the picture overlap, starting at the current frame. Level the picture afterwards with Rig tilt and Rig roll.";
+                                color: #777;
+                                font-size: 10px;
+                                wrap: word-wrap;
+                            }
+
+                            if root.has-both-videos && !root.cal-method-rig: VerticalLayout {
                                 spacing: 6px;
 
                                 cal-advanced := SectionHeader {
@@ -2290,8 +2323,8 @@ export component RecoApp inherits Window {
 
                             NumericSlider {
                                 label: "Rig tilt";
-                                minimum: -30;
-                                maximum: 30;
+                                minimum: -60;
+                                maximum: 60;
                                 value <=> root.rig-tilt;
                                 step: 0.1;
                                 suffix: "°";
@@ -3414,7 +3447,14 @@ export component RecoApp inherits Window {
                         expanded: false;
                     }
 
-                    if cal-section.expanded: VerticalLayout {
+                    if cal-section.expanded && root.cal-rig-model: Text {
+                        text: "This calibration uses the camera-rig model: the camera angles come from the calibration itself, so there are no layout sliders. Level the picture with Rig tilt and Rig roll.";
+                        color: #888;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    if cal-section.expanded && !root.cal-rig-model: VerticalLayout {
                         spacing: 8px;
 
                         NumericSlider {
@@ -3768,14 +3808,25 @@ export component RecoApp inherits Window {
                         Button {
                             text: "Outline";
                             checkable: true;
-                            checked: !root.mask-hoop-mode;
-                            clicked => { root.mask-hoop-mode = false; mask-keys.focus(); }
+                            checked: !root.mask-hoop-mode && !root.mask-level-mode;
+                            clicked => { root.mask-hoop-mode = false; root.mask-level-mode = false; mask-keys.focus(); }
                         }
                         Button {
                             text: "Place hoops";
                             checkable: true;
-                            checked: root.mask-hoop-mode;
-                            clicked => { root.mask-hoop-mode = true; mask-keys.focus(); }
+                            checked: root.mask-hoop-mode && !root.mask-level-mode;
+                            clicked => { root.mask-hoop-mode = true; root.mask-level-mode = false; mask-keys.focus(); }
+                        }
+                        if root.mask-level-available: Button {
+                            text: "Level from corners";
+                            checkable: true;
+                            checked: root.mask-level-mode;
+                            clicked => { root.mask-level-mode = true; mask-keys.focus(); }
+                        }
+                        if root.mask-level-mode: Button {
+                            text: "Level picture";
+                            enabled: root.mask-left-corners.length + root.mask-right-corners.length == 4;
+                            clicked => { root.mask-level-apply(); mask-keys.focus(); }
                         }
                         Rectangle { width: 12px; }
                         Button {
@@ -3795,11 +3846,14 @@ export component RecoApp inherits Window {
                         }
                     }
                     Text {
-                        text: root.mask-problem != "" ? root.mask-problem
+                        text: root.mask-level-mode
+                            ? (root.mask-level-text != "" ? root.mask-level-text
+                                : "Click the four corners of a rectangle on the floor - the key works best - in either picture, in any order. Avoid shapes near the picture edges (like the whole court): the lens fit is least accurate there. Drag a corner to move it, right-click to remove it. Then click Level picture.")
+                            : root.mask-problem != "" ? root.mask-problem
                             : root.mask-hoop-mode
                                 ? "Click the hoop (basket) in each camera's image; drag it to move, right-click to remove. The AI camera frames the hoops, and follows the ball around them when that is on."
                                 : "Drag a point to move it. Click on the outline to add a point there, or away from it to add one after the last. Right-click a point to remove it. Ctrl+Z undoes, Esc cancels.";
-                        color: root.mask-problem != "" ? #e6c36a : #aaa;
+                        color: !root.mask-level-mode && root.mask-problem != "" ? #e6c36a : #aaa;
                         font-size: 11px;
                         wrap: word-wrap;
                     }
@@ -3818,6 +3872,10 @@ export component RecoApp inherits Window {
                                 outline: cam ? root.mask-left-outline : root.mask-right-outline;
                                 hoop: cam ? root.mask-left-hoop : root.mask-right-hoop;
                                 hoop-mode: root.mask-hoop-mode;
+                                corner-mode: root.mask-level-mode;
+                                corners: cam ? root.mask-left-corners : root.mask-right-corners;
+                                move-corner(i, x, y) => { root.mask-move-corner(cam, i, x, y); }
+                                remove-corner(i) => { root.mask-remove-corner(cam, i); }
                                 add(x, y) => { root.mask-add(cam, x, y); mask-keys.focus(); }
                                 begin => { root.mask-begin(); mask-keys.focus(); }
                                 move-point(i, x, y) => { root.mask-move-point(cam, i, x, y); }

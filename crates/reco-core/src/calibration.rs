@@ -411,7 +411,9 @@ pub struct MatchCalibration {
 /// projection, so its calibrations carry over unchanged (see
 /// [`MatchCalibration::from_camera_rig_json`]). Rig tilt and roll
 /// ([`MatchCalibration::rig_tilt`], [`MatchCalibration::rig_roll`]) level
-/// the rig frame as they level the plane layout.
+/// the rig frame as they level the plane layout. Tilt has upstream's sign;
+/// roll has the opposite sign of upstream's framing roll (checked on
+/// footage: upstream's roll applied as is rolls the picture the wrong way).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RigLayout {
     /// Left camera rotation, rig frame to camera frame.
@@ -630,7 +632,8 @@ impl MatchCalibration {
             right: params(&file.lenses[1]),
             layout: RIG_PLACEHOLDER_LAYOUT,
             rig_tilt: file.framing.tilt,
-            rig_roll: file.framing.roll,
+            // Upstream's roll turns the other way from ours (see RigLayout).
+            rig_roll: -file.framing.roll,
             sync_offset: file.sync_offset,
             field_roi: None,
             lens_correction_amount: file.lenses[0].correction,
@@ -1349,7 +1352,7 @@ mod tests {
         assert_eq!((cal.left.fx, cal.right.cy), (1547.38, 718.3));
         assert_eq!(
             (cal.rig_tilt, cal.rig_roll, cal.sync_offset),
-            (0.52, -0.1486, 3)
+            (0.52, 0.1486, 3)
         );
         // Round-trips through this crate's own format.
         let back: MatchCalibration = serde_json::from_str(&cal.to_json_pretty()).unwrap();

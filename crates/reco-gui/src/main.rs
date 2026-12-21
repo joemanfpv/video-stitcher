@@ -123,7 +123,17 @@ struct CalibrationOutput {
     total_matches: usize,
     left_lens_profile: Option<LensProfileInfo>,
     right_lens_profile: Option<LensProfileInfo>,
+    /// Camera-rig method only: why its held-out checks did not confirm the
+    /// fit (`None` when confirmed, and always for the feature method).
+    review_note: Option<String>,
+    /// Camera-rig method only: the fit could not level the rig, so tilt and
+    /// roll were carried over or left at 0 and the user should check them.
+    needs_leveling: bool,
 }
+
+/// Frame pairs the camera-rig method extracts: one fits, the rest check
+/// the fit. 8 confirmed most of our test recordings in 10-20 s.
+const DIRECT_CAL_FRAMES: usize = 8;
 
 /// Result sent from the calibration background thread. The error is
 /// the typed [`reco_calibrate::video::CalibrateVideosError`] now that
@@ -1658,6 +1668,28 @@ struct MaskEditor {
     /// The outline points shown, left and right; updated row by row so
     /// a point being dragged keeps its touch area.
     points: [Rc<slint::VecModel<MaskPoint>>; 2],
+    /// Floor corners marked for leveling, in the order clicked (at most 4).
+    corners: Vec<(reco_core::calibration::MarkCamera, [f64; 2])>,
+    /// The corners shown, left and right (as `points`).
+    corner_models: [Rc<slint::VecModel<MaskCorner>>; 2],
+}
+
+/// Most floor corners leveling uses.
+const LEVEL_CORNERS: usize = 4;
+
+/// The `i`-th corner on one camera's image, as an index into
+/// [`MaskEditor::corners`].
+fn corner_index(
+    ed: &MaskEditor,
+    cam: reco_core::calibration::MarkCamera,
+    i: usize,
+) -> Option<usize> {
+    ed.corners
+        .iter()
+        .enumerate()
+        .filter(|(_, (c, _))| *c == cam)
+        .nth(i)
+        .map(|(k, _)| k)
 }
 
 /// The two cameras' frames for the mask editor, decoded off the UI
@@ -1747,6 +1779,11 @@ fn show_mask_editor(s: &mut AppState, app: &RecoApp, frames: MaskFrames) {
     app.set_mask_right_aspect(ra as f32);
     app.set_mask_left_points(ed.points[0].clone().into());
     app.set_mask_right_points(ed.points[1].clone().into());
+    app.set_mask_left_corners(ed.corner_models[0].clone().into());
+    app.set_mask_right_corners(ed.corner_models[1].clone().into());
+    app.set_mask_level_mode(false);
+    app.set_mask_level_text("".into());
+    app.set_mask_level_available(s.calibration.as_ref().is_some_and(|c| c.rig.is_some()));
     app.set_mask_hoop_mode(false);
     app.set_mask_title(format!("Field mask from {}", format_clock(ed.start_secs)).into());
     sync_mask_editor(ed, app);
@@ -1793,6 +1830,30 @@ fn sync_mask_editor(ed: &MaskEditor, app: &RecoApp) {
         } else {
             app.set_mask_right_outline(outline);
             app.set_mask_right_hoop(hoop);
+        }
+    }
+    for (i, left) in [(0usize, true), (1, false)] {
+        let cam = mask_camera(left);
+        let corners: Vec<MaskCorner> = ed
+            .corners
+            .iter()
+            .enumerate()
+            .filter(|(_, (c, _))| *c == cam)
+            .map(|(n, (_, p))| MaskCorner {
+                x: p[0] as f32,
+                y: p[1] as f32,
+                n: n as i32 + 1,
+            })
+            .collect();
+        let model = &ed.corner_models[i];
+        if model.row_count() == corners.len() {
+            for (r, c) in corners.into_iter().enumerate() {
+                if model.row_data(r) != Some(c.clone()) {
+                    model.set_row_data(r, c);
+                }
+            }
+        } else {
+            model.set_vec(corners);
         }
     }
     app.set_mask_can_undo(ed.draft.can_undo());
@@ -1893,6 +1954,11 @@ fn mask_editor_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
                 Rc::new(slint::VecModel::default()),
                 Rc::new(slint::VecModel::default()),
             ],
+            corners: Vec::new(),
+            corner_models: [
+                Rc::new(slint::VecModel::default()),
+                Rc::new(slint::VecModel::default()),
+            ],
         });
         let (tx, rx) = std::sync::mpsc::channel();
         s.mask_frames_rx = Some(rx);
@@ -1935,7 +2001,12 @@ fn mask_editor_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         move |left, x, y| {
             edit(&|ed, app| {
                 let (cam, x, y) = (mask_camera(left), f64::from(x), f64::from(y));
-                if app.get_mask_hoop_mode() {
+                if app.get_mask_level_mode() {
+                    if ed.corners.len() < LEVEL_CORNERS {
+                        ed.corners.push((cam, [x, y]));
+                        app.set_mask_level_text("".into());
+                    }
+                } else if app.get_mask_hoop_mode() {
                     ed.draft.checkpoint();
                     ed.draft.set_hoop(cam, x, y);
                 } else {
@@ -1983,6 +2054,28 @@ fn mask_editor_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
             })
         }
     });
+    app.on_mask_move_corner({
+        let edit = edit.clone();
+        move |left, i, x, y| {
+            edit(&|ed, app| {
+                if let Some(k) = corner_index(ed, mask_camera(left), index(i)) {
+                    ed.corners[k].1 = [f64::from(x).clamp(0.0, 1.0), f64::from(y).clamp(0.0, 1.0)];
+                    app.set_mask_level_text("".into());
+                }
+            })
+        }
+    });
+    app.on_mask_remove_corner({
+        let edit = edit.clone();
+        move |left, i| {
+            edit(&|ed, app| {
+                if let Some(k) = corner_index(ed, mask_camera(left), index(i)) {
+                    ed.corners.remove(k);
+                    app.set_mask_level_text("".into());
+                }
+            })
+        }
+    });
     app.on_mask_clear({
         let edit = edit.clone();
         move |left| edit(&|ed, _| ed.draft.clear_outline(mask_camera(left)))
@@ -1991,6 +2084,59 @@ fn mask_editor_callbacks(app: &RecoApp, state: &Rc<RefCell<AppState>>) {
         edit(&|ed, _| {
             ed.draft.undo();
         })
+    });
+
+    let app_weak = app.as_weak();
+    let state_ref = Rc::clone(state);
+    app.on_mask_level_apply(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let mut s = state_ref.borrow_mut();
+        let (Some(ed), Some(cal)) = (s.mask_editor.as_ref(), s.calibration.as_ref()) else {
+            return;
+        };
+        let Ok(corners) = <[_; LEVEL_CORNERS]>::try_from(ed.corners.clone()) else {
+            app.set_mask_level_text("Mark four corners first.".into());
+            return;
+        };
+        match reco_calibrate::direct::level_from_corners(cal, &corners) {
+            Ok(level) => {
+                let (tilt, roll) = (level.tilt.to_degrees(), level.roll.to_degrees());
+                log::info!(
+                    "Leveled from corners {corners:?}: tilt {tilt:.2} deg, roll {roll:.2} deg, \
+                     rectangle off by {:.2} deg",
+                    level.squareness_error_deg
+                );
+                s.set_rig_tilt(tilt as f32);
+                s.set_rig_roll(roll as f32);
+                app.set_rig_tilt(tilt as f32);
+                app.set_rig_roll(roll as f32);
+                app.set_cal_dirty(true);
+                let check = if level.squareness_error_deg > 5.0 {
+                    format!(
+                        " The corners are {:.0} degrees off a rectangle, so one may be misplaced: check them and level again.",
+                        level.squareness_error_deg
+                    )
+                } else {
+                    String::new()
+                };
+                app.set_mask_level_text(
+                    format!(
+                        "Leveled: rig tilt {tilt:.1} degrees, roll {roll:.1} degrees.{check} \
+                         Close the editor and save the calibration to keep it."
+                    )
+                    .into(),
+                );
+            }
+            Err(e) => {
+                log::warn!("Leveling from corners {corners:?} failed: {e}");
+                app.set_mask_level_text(
+                    format!("Can't level from these corners: {e}. Mark four corners of one rectangle on the floor.")
+                        .into(),
+                );
+            }
+        }
     });
 
     let app_weak = app.as_weak();
@@ -2261,7 +2407,8 @@ fn install_panic_hook() {
 /// Show a plane layout in the Calibration panel sliders.
 ///
 /// Rotations are stored in radians and shown in degrees.
-fn sync_cal_layout_ui(app: &RecoApp, layout: &reco_core::calibration::PlaneLayout) {
+fn sync_cal_layout_ui(app: &RecoApp, layout: &reco_core::calibration::PlaneLayout, rig: bool) {
+    app.set_cal_rig_model(rig);
     app.set_cal_intersect(layout.intersect as f32);
     app.set_cal_camera_axis_offset(layout.camera_axis_offset as f32);
     app.set_cal_x_ty(layout.x_ty as f32);
@@ -3215,6 +3362,9 @@ fn main() -> anyhow::Result<()> {
                     )
                 })
                 .unwrap_or((false, 4, 0.0001, 0.05, 0.95, 0.0));
+        let rig_method = app_weak
+            .upgrade()
+            .is_some_and(|a| a.get_cal_method_rig());
 
         if let Some(app) = app_weak.upgrade() {
             app.set_calibrating(true);
@@ -3254,6 +3404,80 @@ fn main() -> anyhow::Result<()> {
         {
             let mut s = state_ref.borrow_mut();
             s.cal_rx = Some(rx);
+        }
+
+        if rig_method {
+            // The rig fit cannot level the picture without IMU data. Keep the
+            // current tilt and roll when the loaded calibration is already a
+            // rig calibration of these cameras (same model, same meaning);
+            // otherwise start level-at-0 and ask the user to set them.
+            let carried_level = state_ref
+                .borrow()
+                .calibration
+                .as_ref()
+                .filter(|c| c.rig.is_some())
+                .map(|c| (c.rig_tilt, c.rig_roll));
+            let app_weak_bg = app_weak.clone();
+            std::thread::spawn(move || {
+                log::info!(
+                    "Auto-calibrate (camera rig): {DIRECT_CAL_FRAMES} frames, \
+                     skip=[{current_time_secs:.1}s, -{skip_end:.0}s]"
+                );
+                let started = std::time::Instant::now();
+                let result = reco_calibrate::video::calibrate_videos_direct(
+                    &left,
+                    &right,
+                    reco_calibrate::video::DirectVideosOptions {
+                        num_frames: DIRECT_CAL_FRAMES,
+                        skip_start_secs: current_time_secs,
+                        skip_end_secs: skip_end,
+                        sync_offset: None,
+                    },
+                    &mut |progress| {
+                        let detail = progress.detail.clone();
+                        let step_name = format!("{:?}", progress.step);
+                        let weak = app_weak_bg.clone();
+                        slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak.upgrade() {
+                                app.set_calibration_step(step_name.into());
+                                app.set_status_text(format!("Calibrating: {detail}").into());
+                            }
+                        })
+                        .ok();
+                    },
+                    &interrupted,
+                );
+                let cal_result: CalibrationResult = result.map(|r| {
+                    let total_matches = r.checks.iter().map(|c| c.matches).sum();
+                    log::info!(
+                        "Camera-rig calibration in {:.1}s: {} fit pair(s), checks {:?}, {}",
+                        started.elapsed().as_secs_f64(),
+                        r.frames_used,
+                        r.checks,
+                        r.needs_review.as_deref().unwrap_or("confirmed"),
+                    );
+                    let mut calibration = r.calibration;
+                    let leveled = calibration.rig_tilt != 0.0 || calibration.rig_roll != 0.0;
+                    let needs_leveling = !leveled && carried_level.is_none();
+                    if !leveled && let Some((tilt, roll)) = carried_level {
+                        calibration.rig_tilt = tilt;
+                        calibration.rig_roll = roll;
+                    }
+                    CalibrationOutput {
+                        calibration,
+                        // The rig fit has no match-count confidence; its
+                        // verdict is `review_note`.
+                        confidence: 1.0,
+                        total_matches,
+                        left_lens_profile: None,
+                        right_lens_profile: None,
+                        review_note: r.needs_review,
+                        needs_leveling,
+                    }
+                });
+                tx.send(cal_result).ok();
+            });
+            return;
         }
 
         // Run calibration on a background thread. Only Send types
@@ -3316,6 +3540,8 @@ fn main() -> anyhow::Result<()> {
                         total_matches: r.total_matches,
                         left_lens_profile: r.left_lens_profile,
                         right_lens_profile: r.right_lens_profile,
+                        review_note: None,
+                        needs_leveling: false,
                     })
                 }
                 Err(e) => Err(e),
@@ -3732,7 +3958,8 @@ fn main() -> anyhow::Result<()> {
         let mut s = state_ref.borrow_mut();
         s.reset_calibration();
         if let (Some(app), Some(layout)) = (app_weak.upgrade(), s.cal_baseline_layout.as_ref()) {
-            sync_cal_layout_ui(&app, layout);
+            let rig = s.calibration.as_ref().is_some_and(|c| c.rig.is_some());
+            sync_cal_layout_ui(&app, layout, rig);
             app.set_cal_dirty(false);
         }
     });
@@ -6791,6 +7018,73 @@ fn budget_for_lookahead(free_vram: u64, total_vram: u64) -> usize {
     reco_core::session::lookahead_budget_bytes(free_vram, total_vram)
 }
 
+/// Reset the per-match UI and state when the inputs changed (a new pair,
+/// appended segments, or a different clip length): timeline length and
+/// export trim, cuts, masks, framing, sync, game log and picture, then
+/// load the new inputs' edit file. Does nothing for a calibration-only
+/// change, so a manual trim survives it.
+fn reset_for_new_input(
+    s: &mut AppState,
+    app: &RecoApp,
+    prev_total: Option<u64>,
+    prev_edit_source: Option<PathBuf>,
+    total: u64,
+    fps: f64,
+) {
+    let edit_source = s.left_input.as_ref().map(edit_file::path_for);
+    if !((prev_total != Some(total) || edit_source != prev_edit_source) && fps > 0.0) {
+        return;
+    }
+    // Pending edits belong to the previous inputs.
+    if s.edit.dirty_since.get().is_some() {
+        flush_edit_file(s, app);
+    }
+    let clip_secs = total as f32 / fps as f32;
+    app.set_clip_duration_secs(clip_secs);
+    app.set_export_start_secs(0.0);
+    app.set_export_end_secs(clip_secs);
+    // Cuts are times in the old input; drop them too.
+    s.cuts.borrow_mut().clear();
+    sync_cuts(app, &s.cuts.borrow());
+    // Masks and framing belong to the old footage too.
+    s.field_masks.clear();
+    s.not_ball.clear();
+    s.checked_moments.clear();
+    s.training_flags.clear();
+    sync_field_masks(s, app);
+    // The tilt was the old footage's; the views stay.
+    s.camera_framing.pitch_deg = None;
+    s.camera_framing.constrained_look = None;
+    s.use_constrained_look = true;
+    app.set_use_constrained_look(true);
+    sync_framing(s, app);
+    app.set_framing_mode(false);
+    app.set_framing_from_export(false);
+    // So does the sync measured for the old files.
+    if let Some(job) = s.sync_job.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    app.set_sync_running(false);
+    s.recording_sync.clear();
+    sync_recording_rows(s, app);
+    // And the game log placed on them.
+    if let Some(job) = s.game_log_job.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    app.set_game_log_running(false);
+    s.game_log = None;
+    sync_game_log_ui(s, app);
+    // A new match starts with an unchanged picture.
+    s.set_image_adjust(ImageAdjust::NEUTRAL);
+    sync_image_ui(s, app);
+    // The match is in: the file list can make room.
+    app.set_section_files_open(false);
+    log::info!(
+        "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
+    );
+    restore_edit_file(s, app, edit_source);
+}
+
 fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<RecoApp>) {
     let mut s = state.borrow_mut();
     if let Some(app) = app_weak.upgrade() {
@@ -6915,62 +7209,13 @@ fn try_init_and_update(state: &Rc<RefCell<AppState>>, app_weak: &slint::Weak<Rec
                 // duration and silently truncate the export, so refresh it
                 // here. A manual trim survives a calibration-only reload,
                 // where the frame total is unchanged.
-                let edit_source = s.left_input.as_ref().map(edit_file::path_for);
-                if (prev_total != Some(total) || edit_source != prev_edit_source) && fps > 0.0 {
-                    // Pending edits belong to the previous inputs.
-                    if s.edit.dirty_since.get().is_some() {
-                        flush_edit_file(&mut s, &app);
-                    }
-                    let clip_secs = total as f32 / fps as f32;
-                    app.set_clip_duration_secs(clip_secs);
-                    app.set_export_start_secs(0.0);
-                    app.set_export_end_secs(clip_secs);
-                    // Cuts are times in the old input; drop them too.
-                    s.cuts.borrow_mut().clear();
-                    sync_cuts(&app, &s.cuts.borrow());
-                    // Masks and framing belong to the old footage too.
-                    s.field_masks.clear();
-                    s.not_ball.clear();
-                    s.checked_moments.clear();
-                    s.training_flags.clear();
-                    sync_field_masks(&mut s, &app);
-                    // The tilt was the old footage's; the views stay.
-                    s.camera_framing.pitch_deg = None;
-                    s.camera_framing.constrained_look = None;
-                    s.use_constrained_look = true;
-                    app.set_use_constrained_look(true);
-                    sync_framing(&s, &app);
-                    app.set_framing_mode(false);
-                    app.set_framing_from_export(false);
-                    // So does the sync measured for the old files.
-                    if let Some(job) = s.sync_job.take() {
-                        job.cancel.store(true, Ordering::Relaxed);
-                    }
-                    app.set_sync_running(false);
-                    s.recording_sync.clear();
-                    sync_recording_rows(&s, &app);
-                    // And the game log placed on them.
-                    if let Some(job) = s.game_log_job.take() {
-                        job.cancel.store(true, Ordering::Relaxed);
-                    }
-                    app.set_game_log_running(false);
-                    s.game_log = None;
-                    sync_game_log_ui(&s, &app);
-                    // A new match starts with an unchanged picture.
-                    s.set_image_adjust(ImageAdjust::NEUTRAL);
-                    sync_image_ui(&s, &app);
-                    // The match is in: the file list can make room.
-                    app.set_section_files_open(false);
-                    log::info!(
-                        "Export trim and cuts reset to full clip ({clip_secs:.1}s, {total} frames) after input change"
-                    );
-                    restore_edit_file(&mut s, &app, edit_source);
-                }
+                reset_for_new_input(&mut s, &app, prev_total, prev_edit_source, total, fps);
                 if let Some(img) = img {
                     app.set_preview_frame(img);
                 }
                 if let Some(layout) = layout {
-                    sync_cal_layout_ui(&app, &layout);
+                    let rig = s.calibration.as_ref().is_some_and(|c| c.rig.is_some());
+                    sync_cal_layout_ui(&app, &layout, rig);
                     app.set_cal_dirty(false);
                 }
                 if let Some(rt) = rig_tilt_rad {
@@ -7115,6 +7360,8 @@ fn handle_calibration_result(
             }
             let left_profile = output.left_lens_profile.clone();
             let right_profile = output.right_lens_profile.clone();
+            let review_note = output.review_note.clone();
+            let needs_leveling = output.needs_leveling;
             // Either camera resolving to a Fallback profile means no real
             // camera match was found - the user must know, because it is the
             // most common reason calibration looks wrong or fails outright.
@@ -7122,6 +7369,10 @@ fn handle_calibration_result(
                 .into_iter()
                 .flatten()
                 .any(|p| matches!(p.source, ProfileSource::Fallback));
+            // As in `try_init_and_update`: a first calibration of new inputs
+            // must also set up the timeline, trim and edit file.
+            let prev_total = state.playback.total_frames();
+            let prev_edit_source = state.edit.source.clone();
             match state.init_with_calibration(output.calibration) {
                 Ok(true) => {
                     let fps = state.playback.fps();
@@ -7217,6 +7468,7 @@ fn handle_calibration_result(
                             .map(|p| display_name(p))
                             .unwrap_or_else(|| "(auto-calibrated)".into());
                         app.set_files_loaded(true);
+                        reset_for_new_input(state, &app, prev_total, prev_edit_source, total, fps);
                         sync_field_masks(state, &app);
                         app.set_calibration_path(cal_label.into());
                         sync_recent_paths(&state.user_settings, &app);
@@ -7229,7 +7481,8 @@ fn handle_calibration_result(
                             app.set_preview_frame(img);
                         }
                         if let Some(layout) = layout_baseline.as_ref() {
-                            sync_cal_layout_ui(&app, layout);
+                            let rig = state.calibration.as_ref().is_some_and(|c| c.rig.is_some());
+                            sync_cal_layout_ui(&app, layout, rig);
                             app.set_cal_dirty(false);
                         }
                         if let Some(rt) = rig_tilt_rad {
@@ -7268,6 +7521,28 @@ fn handle_calibration_result(
                                      Try recording with more camera overlap.",
                                     confidence * 100.0
                                 ),
+                            );
+                            crate::toast::sync_to_ui(&state.toasts, &app);
+                        }
+                        if let Some(reason) = review_note.as_ref() {
+                            log::warn!("Camera-rig calibration not confirmed: {reason}");
+                            state.toasts.push(
+                                Severity::Warn,
+                                "Check the stitch",
+                                format!(
+                                    "The calibration's own checks did not confirm it ({reason}). \
+                                     Look at the seam on a few frames; if lines are doubled, \
+                                     re-calibrate from another moment."
+                                ),
+                            );
+                            crate::toast::sync_to_ui(&state.toasts, &app);
+                        }
+                        if needs_leveling {
+                            state.toasts.push(
+                                Severity::Info,
+                                "Level the picture",
+                                "The camera-rig calibration can't tell which way is level. \
+                                 Set Rig tilt and Rig roll in the View panel, then save.",
                             );
                             crate::toast::sync_to_ui(&state.toasts, &app);
                         }

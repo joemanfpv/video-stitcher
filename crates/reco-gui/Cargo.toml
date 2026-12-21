@@ -37,7 +37,7 @@ reco-core = { path = "../reco-core" }
 reco-control = { path = "../reco-control" }
 reco-io = { path = "../reco-io", features = ["ffmpeg", "config", "stacked-output"] }
 serde = { version = "1", features = ["derive"] }
-reco-calibrate = { path = "../reco-calibrate", features = ["io"] }
+reco-calibrate = { path = "../reco-calibrate", features = ["io", "direct"] }
 # default-features = false so autocam's own default (ort) doesn't
 # pull ort on Jetson / tensorrt-native builds. Default feature
 # set above re-enables ort for non-Jetson consumers.

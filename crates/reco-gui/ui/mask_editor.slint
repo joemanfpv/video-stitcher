@@ -3,11 +3,19 @@
 // a click adds a point (into the outline's edge when it is near one) or,
 // in hoop mode, places the hoop; right-click removes a point or the hoop.
 // Rust keeps the mask (see src/mask_edit.rs) and sends it back here.
+// In corner mode a click marks a floor corner for leveling instead.
 
 /// A point on the image, `0..1` from the left / top edge.
 export struct MaskPoint {
     x: float,
     y: float,
+}
+
+/// A floor corner marked for leveling: where it is and its number (1-4).
+export struct MaskCorner {
+    x: float,
+    y: float,
+    n: int,
 }
 
 /// The hoop mark on one camera's image.
@@ -26,6 +34,8 @@ export component MaskCanvas inherits Rectangle {
     in property <string> outline;
     in property <MaskHoop> hoop;
     in property <bool> hoop-mode;
+    in property <[MaskCorner]> corners;
+    in property <bool> corner-mode;
     in property <string> label;
     callback add(float, float);
     // A point or the hoop is about to be dragged.
@@ -34,6 +44,8 @@ export component MaskCanvas inherits Rectangle {
     callback remove-point(int);
     callback move-hoop(float, float);
     callback remove-hoop();
+    callback move-corner(int, float, float);
+    callback remove-corner(int);
 
     background: #0c0c0c;
     clip: true;
@@ -52,7 +64,7 @@ export component MaskCanvas inherits Rectangle {
             image-fit: fill;
         }
         TouchArea {
-            mouse-cursor: root.hoop-mode ? MouseCursor.pointer : MouseCursor.crosshair;
+            mouse-cursor: root.hoop-mode && !root.corner-mode ? MouseCursor.pointer : MouseCursor.crosshair;
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                     root.add(self.mouse-x / self.width, self.mouse-y / self.height);
@@ -103,6 +115,42 @@ export component MaskCanvas inherits Rectangle {
                 text: i + 1;
                 color: #ffffff;
                 font-size: 11px;
+            }
+        }
+
+        for c[i] in root.corners: Rectangle {
+            x: c.x * pic.width - 9px;
+            y: c.y * pic.height - 9px;
+            width: 18px;
+            height: 18px;
+            background: cp.pressed || cp.has-hover ? #ffffff : #3ca0ff;
+            border-width: 2px;
+            border-color: #000000;
+            cp := TouchArea {
+                mouse-cursor: move;
+                pointer-event(e) => {
+                    if (e.kind != PointerEventKind.down) { return; }
+                    if (e.button == PointerEventButton.right) {
+                        root.remove-corner(i);
+                    } else if (e.button == PointerEventButton.left) {
+                        root.begin();
+                    }
+                }
+                moved => {
+                    if (self.pressed) {
+                        root.move-corner(i,
+                            (parent.x + 9px + self.mouse-x - self.pressed-x) / pic.width,
+                            (parent.y + 9px + self.mouse-y - self.pressed-y) / pic.height);
+                    }
+                }
+            }
+            Text {
+                x: 20px;
+                y: -14px;
+                text: "Corner " + c.n;
+                color: #3ca0ff;
+                font-size: 12px;
+                font-weight: 700;
             }
         }
 

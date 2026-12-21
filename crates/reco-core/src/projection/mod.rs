@@ -274,6 +274,33 @@ pub fn camera_to_panorama(
     Some(direction_to_yaw_pitch(&dir, &scene.camera_position))
 }
 
+/// The direction a camera pixel saw, in the rig frame of the calibration's
+/// [`RigLayout`](crate::calibration::RigLayout) (+X right, +Y up, -Z
+/// forward, unit length).
+///
+/// `norm_x` / `norm_y` are `[0, 1]` image coordinates, as
+/// [`camera_to_panorama`] takes them; `scene` must be built from
+/// `calibration`. Returns `None` without a rig layout, or when the point
+/// is outside the lens model's range.
+pub fn camera_ray_in_rig(
+    camera: CameraId,
+    norm_x: f64,
+    norm_y: f64,
+    calibration: &MatchCalibration,
+    scene: &SceneGeometry,
+) -> Option<Vector3<f64>> {
+    calibration.rig.as_ref()?;
+    let params = match camera {
+        CameraId::Left => &calibration.left,
+        CameraId::Right => &calibration.right,
+    };
+    let plane_uv = inverse_fisheye(norm_x, norm_y, params)?;
+    let world_point = plane_uv_to_world(plane_uv, camera, scene);
+    let eye = Point3::from(Vector3::from(scene.camera_position));
+    let dir = (world_point - eye).cast::<f64>().try_normalize(1e-12)?;
+    Some(crate::render::scene::rig_to_world().transpose() * dir)
+}
+
 /// Map a panorama position (yaw/pitch) back to a camera pixel coordinate.
 ///
 /// This is the inverse of [`camera_to_panorama`]. Given a position in the
@@ -866,6 +893,59 @@ mod tests {
                         pos.pitch
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn camera_ray_in_rig_follows_the_camera_rotation() {
+        use crate::calibration::RigLayout;
+        let mut cal = test_calibration();
+        let cam = |fx: f64, cy: f64| CameraParams {
+            width: 2688,
+            height: 1520,
+            fx,
+            fy: fx,
+            cx: 1344.0,
+            cy,
+            d: [0.0; 4],
+        };
+        cal.left = cam(1550.0, 768.0);
+        cal.right = cam(1520.0, 720.0);
+        assert!(
+            camera_ray_in_rig(CameraId::Left, 0.5, 0.5, &cal, &test_scene(&cal)).is_none(),
+            "no rig, no rig ray"
+        );
+        let rig = RigLayout {
+            left_rotation: [0.05, -0.6, 0.02],
+            right_rotation: [0.0, 0.6, -0.03],
+        };
+        cal.rig = Some(rig.clone());
+        let scene = test_scene(&cal);
+        for (camera, rotation, p) in [
+            (CameraId::Left, rig.left_rotation, &cal.left),
+            (CameraId::Right, rig.right_rotation, &cal.right),
+        ] {
+            let cam_to_rig = RigLayout::rotation_matrix(rotation).transpose();
+            for (x, y) in [(0.5, 0.5), (0.1, 0.2), (0.9, 0.8)] {
+                // Equidistant fisheye ray (KB4 with d = 0: angle = radius)
+                // in camera coordinates (+X right, +Y up, -Z forward), as
+                // the rig layout uses.
+                let mx = (x * p.width as f64 - p.cx) / p.fx;
+                let my = (y * p.height as f64 - p.cy) / p.fy;
+                let theta = mx.hypot(my);
+                let (sx, sy) = if theta < 1e-12 {
+                    (0.0, 0.0)
+                } else {
+                    (theta.sin() * mx / theta, theta.sin() * my / theta)
+                };
+                let cam_ray = Vector3::new(sx, -sy, -theta.cos());
+                let want = cam_to_rig * cam_ray;
+                let got = camera_ray_in_rig(camera, x, y, &cal, &scene).unwrap();
+                assert!(
+                    (got - want).norm() < 2e-3,
+                    "{camera:?} ({x}, {y}): got {got:?}, want {want:?}"
+                );
             }
         }
     }

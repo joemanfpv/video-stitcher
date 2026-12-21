@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use reco_core::calibration::CameraParams;
 use reco_core::gpu::{GpuContext, GpuError};
+use reco_core::source::YuvFrame;
 use reco_io::ffmpeg::calibration_io::{self, CalibrationIoError};
 
 use crate::error::CalibrateError;
@@ -188,34 +189,7 @@ pub fn calibrate_videos(
     reco_io::init();
 
     let config = options.config.unwrap_or_default();
-
-    // Probe video metadata
-    check_interrupted(interrupted)?;
-    emit_progress(
-        on_progress,
-        CalibrationStep::Probing,
-        "Probing video metadata",
-    );
-    let left_probe = calibration_io::probe_video(left_video)?;
-    let right_probe = calibration_io::probe_video(right_video)?;
-    let fps = left_probe.fps;
-
-    let left_info = VideoInfo {
-        path: left_video.into(),
-        width: left_probe.width,
-        height: left_probe.height,
-        fps: left_probe.fps,
-        total_frames: left_probe.total_frames,
-    };
-    let right_info = VideoInfo {
-        path: right_video.into(),
-        width: right_probe.width,
-        height: right_probe.height,
-        fps: right_probe.fps,
-        total_frames: right_probe.total_frames,
-    };
-
-    let mut pipeline = CalibrationPipeline::new(left_info, right_info, config);
+    let mut pipeline = probe_pipeline(left_video, right_video, config, on_progress, interrupted)?;
 
     // Lens profiles: direct params > path > auto-detect.
     match (options.left_params.clone(), options.right_params.clone()) {
@@ -246,6 +220,144 @@ pub fn calibrate_videos(
         }
     }
 
+    let frame_pairs = synced_frame_pairs(
+        &mut pipeline,
+        left_video,
+        right_video,
+        options.sync_offset,
+        on_progress,
+        interrupted,
+    )?;
+
+    // GPU init + calibrate
+    check_interrupted(interrupted)?;
+    emit_progress(
+        on_progress,
+        CalibrationStep::FeatureMatching,
+        "GPU init and feature matching",
+    );
+    let gpu = GpuContext::new_blocking()?;
+    log::info!("GPU: {}", gpu.gpu_name());
+
+    let result = pipeline.calibrate(&gpu, &frame_pairs)?;
+    Ok(result)
+}
+
+/// Options for [`calibrate_videos_direct`].
+#[cfg(feature = "direct")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectVideosOptions {
+    /// Frame pairs to extract, 2-16: the first fits, the others check the fit.
+    pub num_frames: usize,
+    /// Seconds to skip at the start of the recording.
+    pub skip_start_secs: f64,
+    /// Seconds to skip at the end of the recording.
+    pub skip_end_secs: f64,
+    /// Manual sync offset in frames. Auto-detects via IMU/audio if `None`.
+    pub sync_offset: Option<i64>,
+}
+
+/// Calibrate two video files with the direct (shared-viewpoint) method.
+///
+/// Same probing, sync and frame extraction as [`calibrate_videos`], then
+/// [`crate::direct::calibrate_direct`] instead of feature matching. No lens
+/// profiles are needed. The returned calibration carries the measured
+/// `sync_offset`; its rig tilt and roll are 0 unless upstream could level
+/// the rig, so the caller has to level the picture.
+///
+/// # Errors
+///
+/// [`CalibrateError::InvalidConfig`] (as [`CalibrateVideosError::Calibrate`])
+/// when `num_frames` is outside 2-16, plus the I/O, sync and calibration
+/// errors of [`calibrate_videos`].
+#[cfg(feature = "direct")]
+pub fn calibrate_videos_direct(
+    left_video: &Path,
+    right_video: &Path,
+    options: DirectVideosOptions,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<crate::direct::DirectCalibration, CalibrateVideosError> {
+    if !(2..=16).contains(&options.num_frames) {
+        return Err(CalibrateError::InvalidConfig(format!(
+            "the direct method needs 2-16 frame pairs, got {}",
+            options.num_frames
+        ))
+        .into());
+    }
+    reco_io::init();
+    let config = CalibrationConfig {
+        num_frames: options.num_frames,
+        skip_start_secs: options.skip_start_secs,
+        skip_end_secs: options.skip_end_secs,
+        ..Default::default()
+    };
+    let mut pipeline = probe_pipeline(left_video, right_video, config, on_progress, interrupted)?;
+    let frame_pairs = synced_frame_pairs(
+        &mut pipeline,
+        left_video,
+        right_video,
+        options.sync_offset,
+        on_progress,
+        interrupted,
+    )?;
+
+    check_interrupted(interrupted)?;
+    emit_progress(
+        on_progress,
+        CalibrationStep::Optimizing,
+        format!(
+            "Fitting the camera rig on {} frame pairs",
+            frame_pairs.len()
+        ),
+    );
+    let mut result = crate::direct::calibrate_direct(&frame_pairs, interrupted)?;
+    result.calibration.sync_offset = pipeline.sync_offset();
+    Ok(result)
+}
+
+/// Probe both videos and build a pipeline for them.
+fn probe_pipeline(
+    left_video: &Path,
+    right_video: &Path,
+    config: CalibrationConfig,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<CalibrationPipeline, CalibrateVideosError> {
+    check_interrupted(interrupted)?;
+    emit_progress(
+        on_progress,
+        CalibrationStep::Probing,
+        "Probing video metadata",
+    );
+    let info = |path: &Path| -> Result<VideoInfo, CalibrateVideosError> {
+        let probe = calibration_io::probe_video(path)?;
+        Ok(VideoInfo {
+            path: path.into(),
+            width: probe.width,
+            height: probe.height,
+            fps: probe.fps,
+            total_frames: probe.total_frames,
+        })
+    };
+    Ok(CalibrationPipeline::new(
+        info(left_video)?,
+        info(right_video)?,
+        config,
+    ))
+}
+
+/// Sync the videos (manual, then IMU, then audio) and extract the frame
+/// pairs at the pipeline's sample points.
+fn synced_frame_pairs(
+    pipeline: &mut CalibrationPipeline,
+    left_video: &Path,
+    right_video: &Path,
+    sync_offset: Option<i64>,
+    on_progress: &mut dyn FnMut(&CalibrationProgress),
+    interrupted: &AtomicBool,
+) -> Result<Vec<(YuvFrame, YuvFrame)>, CalibrateVideosError> {
+    let fps = pipeline.left_info().fps;
     // Sync: manual > IMU > audio > default (0)
     check_interrupted(interrupted)?;
     emit_progress(
@@ -253,7 +365,7 @@ pub fn calibrate_videos(
         CalibrationStep::AudioSync,
         "Detecting sync offset",
     );
-    if let Some(offset) = options.sync_offset {
+    if let Some(offset) = sync_offset {
         log::info!("sync: manual override {offset} frames");
         pipeline.set_sync_offset(offset);
     } else {
@@ -270,11 +382,11 @@ pub fn calibrate_videos(
                 log::warn!(
                     "sync: IMU returned no offset (one or both telemetry streams missing); trying audio"
                 );
-                try_audio_sync(&mut pipeline, left_video, right_video);
+                try_audio_sync(pipeline, left_video, right_video);
             }
             Err(e) => {
                 log::warn!("sync: IMU path failed ({e}); trying audio");
-                try_audio_sync(&mut pipeline, left_video, right_video);
+                try_audio_sync(pipeline, left_video, right_video);
             }
         }
     }
@@ -301,18 +413,5 @@ pub fn calibrate_videos(
         return Err(CalibrateVideosError::NoFrames);
     }
 
-    let frame_pairs: Vec<_> = left_frames.into_iter().zip(right_frames).collect();
-
-    // GPU init + calibrate
-    check_interrupted(interrupted)?;
-    emit_progress(
-        on_progress,
-        CalibrationStep::FeatureMatching,
-        "GPU init and feature matching",
-    );
-    let gpu = GpuContext::new_blocking()?;
-    log::info!("GPU: {}", gpu.gpu_name());
-
-    let result = pipeline.calibrate(&gpu, &frame_pairs)?;
-    Ok(result)
+    Ok(left_frames.into_iter().zip(right_frames).collect())
 }

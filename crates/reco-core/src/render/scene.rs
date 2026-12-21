@@ -28,6 +28,17 @@ use nalgebra::{Matrix3, Matrix4, Translation3, UnitQuaternion, Vector3, Vector4}
 /// `VirtualCamera`), the same one the plane layout uses.
 const RIG_EYE: f64 = 0.25;
 
+/// The rotation from a [`RigLayout`]'s rig frame (+X right, +Y up, -Z
+/// forward) to the world frame of a rig scene, whose virtual camera eye
+/// sits at `[RIG_EYE, 0, RIG_EYE]` looking at the origin.
+pub fn rig_to_world() -> Matrix3<f64> {
+    let eye = Vector3::new(RIG_EYE, 0.0, RIG_EYE);
+    let forward = -eye.normalize();
+    let up = Vector3::y();
+    let right_axis = forward.cross(&up).normalize();
+    Matrix3::from_columns(&[right_axis, up, -forward])
+}
+
 /// Computed 3D positions and rotations for the two camera planes.
 ///
 /// Derived from a [`PlaneLayout`] by applying the intersection offset
@@ -134,11 +145,7 @@ impl SceneGeometry {
         aspect: f32,
     ) -> Self {
         let eye = Vector3::new(RIG_EYE, 0.0, RIG_EYE);
-        let forward = -eye.normalize();
-        let up = Vector3::y();
-        let right_axis = forward.cross(&up).normalize();
-        // Rig frame (+X right, +Y up, -Z forward) to world.
-        let rig_to_world = Matrix3::from_columns(&[right_axis, up, -forward]);
+        let rig_to_world = rig_to_world();
 
         let plane = |rotation: [f64; 3], p: &CameraParams| {
             let cam_to_world = rig_to_world * RigLayout::rotation_matrix(rotation).transpose();
