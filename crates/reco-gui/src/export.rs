@@ -1175,8 +1175,10 @@ fn run_pass(p: &ExportParams<'_>, pass: Pass) -> ExportOutcome {
             // Pass 1 only gathers detections: no planning.
             ac.planned.camera_mode = "standard".into();
         }
-        let save = ac.uses_saved_detections();
         let force_record = matches!(pass, Pass::Analyze { .. });
+        // Pass 1 exists to save detections for pass 2, whatever the setting
+        // (its camera mode was just switched off above).
+        let save = force_record || ac.uses_saved_detections();
         // Pass 2 plans from what pass 1 just saved: never re-run the AI.
         let rerun = ac.rerun_ai && pass != Pass::Render;
         let status_report = Arc::clone(report);
